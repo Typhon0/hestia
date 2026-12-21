@@ -1,0 +1,22 @@
+# hestiad-backup.timer — déclenche la sauvegarde SQLite quotidienne vers 03:15.
+# Placé avant la purge interne de 03:30 Europe/Paris exécutée par hestiad.
+#
+# Installation :
+#   install -m 0644 deploy/hestiad-backup.timer /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now hestiad-backup.timer
+
+[Unit]
+Description=hestiad — timer de sauvegarde SQLite quotidienne (vers 03:15)
+Documentation=file:/usr/local/share/hestia/docs/operations.md
+
+[Timer]
+# Tous les jours à 03:15 heure locale du LXC (configuré en Europe/Paris),
+# avec une gigue de 0–5 min pour éviter les coups de boutoir d'horloge.
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=5m
+# Rattrape une sauvegarde manquée si le LXC était éteint à l'heure prévue.
+Persistent=true
+Unit=hestiad-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,2259 @@
+//! Boiler telemetry domain: burner/DHW interval tracking, energy model, cycle
+//! health, short-cycle alerting, condensation estimate and global health.
+//!
+//! Replaces the legacy `vitrocrossal_telemetry.yaml` / `gaz_performance.yaml`
+//! template sensors and the `vitrocrossal_alerte_court_cycle` automation with a
+//! deterministic, restart-persistent evaluation.
+//!
+//! # Invariants
+//!
+//! * **Intervals witness observed edges only.** `burner` and `dhw_charging`
+//!   levels are tracked as persisted [`BinaryInterval`]s. Only `Valid` readings
+//!   drive transitions; invalid readings never fabricate an edge. A level
+//!   already ON at a cold boot is adopted into `last_*` without inventing a
+//!   start timestamp (no phantom start, no fabricated runtime). Because the
+//!   intervals live in the persisted `EngineState`, restarts are transparent.
+//! * **Geometric DHW/heat split.** Per burner interval, DHW time is the
+//!   geometric intersection `burner ∩ dhw` (clipped to the burner window, merged
+//!   disjoint) and heat time is the complement `burner \ dhw`. DHW can therefore
+//!   never exceed burner time — even when a DHW charge outlasts its burner run —
+//!   and heat is a sum of non-negative durations, guaranteed >= 0.
+//! * **Europe/Paris midnight split.** Every portion is split at local calendar
+//!   midnights, so 23 h/25 h DST days are handled by construction. Daily totals
+//!   are keyed by the exact Paris date (`YYYY-MM-DD`).
+//! * **Retention.** Intervals overlapping today or yesterday (Paris) are always
+//!   retained in full, so those daily aggregates are exact; only today's and
+//!   yesterday's `DailyEnergy` entries are rewritten, older dates are final.
+//! * **Field ownership.** Telemetry writes only `burner_starts`,
+//!   `total_burner_s`, `dhw_burner_s`, `heat_burner_s`, `estimated_*`,
+//!   `finalized` and `updated_at_ms`. `avg_dju`, `ref_kwh`, `target_kwh`,
+//!   `gazpar_*` and `converter_factor` belong to the gas domain and are never
+//!   touched here.
+//! * **Energy model (GRDF-calibrated).** `estimated_kwh = heat_h * 8.0 +
+//!   starts * 0.10 + dhw_h * 20.5`; the start term is attributed to heating
+//!   (`estimated_heat_kwh = heat_h * 8.0 + starts * 0.10`,
+//!   `estimated_dhw_kwh = dhw_h * 20.5`).
+//! * **Matrix power.** `P(mod) = 4.5 + ((clamp(mod, 18, 100) - 18) / 82) * 19.1`
+//!   kW PCS when the burner is ON, `0.0` when OFF, and unknown (never phantom
+//!   power) when the level or the modulation is unknown.
+//! * **Missing data stays missing.** Before any burner/DHW level has been
+//!   observed, every optional output is `None` and sensors publish
+//!   `unavailable` rather than a fabricated zero.
+
+use super::model::{EngineState, WorldSnapshot};
+use super::types::{
+    Alert, BinaryInterval, Command, CycleHealth, DailyEnergy, IntervalKind, SensorReading,
+    SensorValue, Severity,
+};
+use chrono::{DateTime, Duration, TimeZone};
+use chrono_tz::Europe::Paris;
+use std::collections::BTreeMap;
+
+/// Sliding window for `starts_last_hour`.
+const LAST_HOUR_MS: i64 = 3_600_000;
+/// Matrix curve floor, kW PCS at 18 % modulation.
+const MATRIX_MIN_KW: f64 = 4.5;
+/// Matrix curve span, kW PCS between 18 % and 100 % modulation.
+const MATRIX_SPAN_KW: f64 = 19.1;
+const MOD_MIN_PCT: f64 = 18.0;
+const MOD_MAX_PCT: f64 = 100.0;
+const MOD_SPAN_PCT: f64 = MOD_MAX_PCT - MOD_MIN_PCT;
+/// GRDF-calibrated energy model coefficients.
+const HEAT_KW: f64 = 8.0;
+const START_KWH: f64 = 0.10;
+const DHW_KW: f64 = 20.5;
+/// Cycle health thresholds on the day's average cycle duration, minutes.
+const CYCLE_OPTIMAL_MIN_MINUTES: f64 = 18.0;
+const CYCLE_MODERATE_MIN_MINUTES: f64 = 10.0;
+/// Short-cycle alert: more than 6 starts/h, sustained 15 min, DHW off >= 10 min,
+/// at most one alert every 2 h (legacy automation conditions).
+const SHORT_CYCLE_STARTS_PER_HOUR: u64 = 6;
+const SHORT_CYCLE_SUSTAIN_MS: i64 = 15 * 60_000;
+const SHORT_CYCLE_ANTIREPEAT_MS: i64 = 2 * 3_600_000;
+const DHW_OFF_GUARD_MS: i64 = 10 * 60_000;
+/// Global health: short-cycle signal (legacy health sensor used >= 5 starts/h
+/// or the short-cycle status).
+const HEALTH_SHORT_CYCLE_STARTS: u64 = 5;
+/// Global health: gas ratio alert threshold, % of the day target.
+const GAS_RATIO_ALERT_PCT: f64 = 130.0;
+/// Global health: low battery / voltage floors.
+const LOW_VOLTAGE_MV: f64 = 2350.0;
+const LOW_BATTERY_PCT: f64 = 20.0;
+/// Unified condensation thresholds, °C on the single supply probe.
+const CONDENSATION_MAX_C: f64 = 54.0;
+const CONDENSATION_PARTIAL_C: f64 = 60.0;
+/// Unified condensation efficiency figures: maximal band 94-98 %, partial band
+/// 88-92 %, out of range below 88 % (legacy point claims ~98/~92/<88 were
+/// majorations; the bands below are the corrected honest ranges).
+const CONDENSATION_MAX_CEILING_PCT: f64 = 98.0;
+const CONDENSATION_MAX_FLOOR_PCT: f64 = 94.0;
+const CONDENSATION_PARTIAL_CEILING_PCT: f64 = 92.0;
+const CONDENSATION_PARTIAL_FLOOR_PCT: f64 = 88.0;
+const CONDENSATION_OUT_OF_RANGE_CEILING_PCT: f64 = 88.0;
+
+/// Outcome of one telemetry evaluation.
+///
+/// `Default` is derived so sibling domains (e.g. gas) can build stub decisions
+/// in their own tests; every field defaults to empty/`None`/`0`.
+#[derive(Debug, Default)]
+pub struct TelemetryDecision {
+    pub commands: Vec<Command>,
+    pub alerts: Vec<Alert>,
+    pub sensors: Vec<SensorValue>,
+    pub starts_last_hour: u64,
+    pub dhw_burner_h_today: Option<f64>,
+    pub daily: Option<DailyEnergy>,
+    pub cycle_health: Option<CycleHealth>,
+    pub burner_power_kw: Option<f64>,
+}
+
+/// Canonical condensation band on the single ViCare supply probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CondensationBand {
+    /// Burner off: no condensation claim.
+    Rest,
+    /// DHW charging: high temperature is normal, no condensation claim.
+    Dhw,
+    /// supply <= 54 °C: maximal condensation, estimated 94-98 %.
+    Maximal,
+    /// supply <= 60 °C: partial condensation, estimated 88-92 %.
+    Partial,
+    /// supply > 60 °C: out of the condensing range, below 88 %.
+    OutOfRange,
+}
+
+impl CondensationBand {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rest => "rest",
+            Self::Dhw => "dhw",
+            Self::Maximal => "maximal",
+            Self::Partial => "partial",
+            Self::OutOfRange => "out_of_range",
+        }
+    }
+
+    /// French dashboard label; [`Self::as_str`] remains the stable machine code.
+    pub fn label_fr(self) -> &'static str {
+        match self {
+            Self::Rest => "Repos",
+            Self::Dhw => "🔵 Production Eau Chaude (T° élevée normale)",
+            Self::Maximal => "🟢 Condensation Maximale (94–98 %)",
+            Self::Partial => "🟡 Condensation Partielle (88–92 %)",
+            Self::OutOfRange => "🟠 Hors plage condensation (< 88 %)",
+        }
+    }
+}
+
+/// Global heating health, highest-priority issue first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthState {
+    ValveLocked,
+    LowBattery,
+    ValveFault,
+    ShortCycles,
+    GasOverconsumption,
+    FrostProtection,
+    Optimal,
+}
+
+impl HealthState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ValveLocked => "valve_locked",
+            Self::LowBattery => "low_battery",
+            Self::ValveFault => "valve_fault",
+            Self::ShortCycles => "short_cycles",
+            Self::GasOverconsumption => "gas_overconsumption",
+            Self::FrostProtection => "frost_protection",
+            Self::Optimal => "optimal",
+        }
+    }
+
+    /// French dashboard label; [`Self::as_str`] remains the stable machine code.
+    pub fn label_fr(self) -> &'static str {
+        match self {
+            Self::ValveLocked => "🔴 Vanne chambre verrouillée",
+            Self::LowBattery => "🟠 Piles sonde/vanne faibles",
+            Self::ValveFault => "🟠 Défaut vanne chambre",
+            Self::ShortCycles => "🔴 Courts-cycles détectés",
+            Self::GasOverconsumption => "🟠 Surconsommation (> +30 % cible)",
+            Self::FrostProtection => "🔵 Antigel A3 actif",
+            Self::Optimal => "🟢 Optimal",
+        }
+    }
+}
+
+/// Per-date aggregation of the retained intervals.
+#[derive(Debug, Default, Clone, Copy)]
+struct DayAggregate {
+    total_burner_s: f64,
+    dhw_burner_s: f64,
+    heat_burner_s: f64,
+    burner_starts: u64,
+}
+
+/// Which part of a burner window a portion belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Portion {
+    Dhw,
+    Heat,
+}
+
+/// A half-open ms time window `[start, end)`.
+type Window = (i64, i64);
+
+/// `(dhw, heat)` portion lists of one burner window.
+type Coverage = (Vec<Window>, Vec<Window>);
+
+/// Evaluates boiler telemetry.
+///
+/// Pure and deterministic: only `snapshot`, `state` and `now_ms` are read.
+pub fn evaluate(
+    snapshot: &WorldSnapshot,
+    state: &mut EngineState,
+    now_ms: i64,
+) -> TelemetryDecision {
+    evaluate_with_metrics(snapshot, state, now_ms, true)
+}
+
+/// Evaluate with an explicit condensation/metrics policy for raw shadow parity.
+pub fn evaluate_with_metrics(
+    snapshot: &WorldSnapshot,
+    state: &mut EngineState,
+    now_ms: i64,
+    corrected_metrics: bool,
+) -> TelemetryDecision {
+    track_level(&snapshot.burner, state, IntervalKind::Burner, now_ms);
+    track_level(
+        &snapshot.dhw_charging,
+        state,
+        IntervalKind::DhwCharging,
+        now_ms,
+    );
+    reconcile_open_intervals(state, now_ms);
+    prune_intervals(state, now_ms);
+
+    let observed = is_observed(state);
+    let burner_on = state.last_burner;
+    let dhw_on = state.last_dhw_charging;
+
+    let frame = paris_day_frame(now_ms);
+    let aggregates = aggregate_by_paris_date(state, now_ms);
+
+    let mut daily_today: Option<DailyEnergy> = None;
+    if observed {
+        if let Some((today, yesterday, _)) = &frame {
+            update_daily_energy(state, &aggregates, today, yesterday, now_ms);
+            daily_today = state.daily_energy.get(today).cloned();
+        }
+    }
+
+    let starts_last_hour = count_starts_last_hour(state, now_ms);
+    let cycle_health = cycle_health(burner_on, daily_today.as_ref());
+    let dhw_burner_h_today = daily_today.as_ref().map(|day| day.dhw_burner_s / 3_600.0);
+    let modulation = snapshot.burner_modulation.valid().copied();
+    let burner_power = burner_power_kw(burner_on, modulation);
+    let avg_cycle_min = avg_cycle_minutes(daily_today.as_ref());
+
+    let mut alerts = Vec::new();
+    if let Some(alert) = short_cycle_alert(state, starts_last_hour, dhw_on, avg_cycle_min, now_ms) {
+        alerts.push(alert);
+    }
+
+    let supply_c = supply_probe_c(snapshot);
+    let band = match burner_on {
+        Some(on) => condensation_band_with_policy(
+            on,
+            matches!(dhw_on, Some(true)),
+            supply_c,
+            corrected_metrics,
+        ),
+        None => None,
+    };
+    let health = global_health(
+        snapshot,
+        state,
+        starts_last_hour,
+        cycle_health,
+        gas_ratio_pct(daily_today.as_ref()),
+    );
+
+    let mut sensors = vec![
+        starts_last_hour_sensor(starts_last_hour),
+        starts_today_sensor(daily_today.as_ref()),
+        avg_cycle_sensor(daily_today.as_ref()),
+        cycle_status_sensor(cycle_health),
+        power_sensor(burner_power),
+        burner_hours_sensor(daily_today.as_ref()),
+        dhw_hours_sensor(daily_today.as_ref()),
+        energy_sensor(daily_today.as_ref()),
+        condensation_sensor(band, supply_c, modulation, corrected_metrics),
+        health_sensor(health),
+    ];
+    sensors.extend(history_sensors(state, daily_today.as_ref(), now_ms));
+
+    TelemetryDecision {
+        // Telemetry is read-only towards actuators: alerts flow to the notify
+        // module, and the thermal-sink reaction belongs to the TRV domain
+        // (which consumes `starts_last_hour`).
+        commands: Vec::new(),
+        alerts,
+        sensors,
+        starts_last_hour,
+        dhw_burner_h_today,
+        daily: daily_today,
+        cycle_health,
+        burner_power_kw: burner_power,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Level tracking
+// ---------------------------------------------------------------------------
+
+/// Tracks one binary level as persisted [`BinaryInterval`]s.
+///
+/// Invariants:
+/// - Only `Valid` readings drive transitions; `Unknown`/`Unavailable`/
+///   `NullAttribute`/`ParseError` never fabricate an edge.
+/// - Intervals witness observed edges only: a level already ON at a cold boot
+///   is adopted into `last_*` without inventing a start timestamp.
+/// - A transition closes any open interval of the kind before opening a new
+///   one, so at most one open interval per kind exists.
+fn track_level(
+    reading: &SensorReading<bool>,
+    state: &mut EngineState,
+    kind: IntervalKind,
+    now_ms: i64,
+) {
+    let current = match reading.valid() {
+        Some(value) => *value,
+        None => return,
+    };
+    match level_of(state, kind) {
+        None => set_level(state, kind, Some(current)),
+        Some(previous) if previous == current => {}
+        Some(_) => {
+            close_open_intervals(state, kind, now_ms);
+            if current {
+                state
+                    .binary_intervals
+                    .push(BinaryInterval::new(kind, now_ms));
+            }
+            set_level(state, kind, Some(current));
+        }
+    }
+}
+
+/// Migration hardening: an open interval must imply "level currently ON". If a
+/// persisted state violates that (older daemon versions), the dangling interval
+/// is closed at the observation time instead of growing forever.
+fn reconcile_open_intervals(state: &mut EngineState, now_ms: i64) {
+    for kind in [IntervalKind::Burner, IntervalKind::DhwCharging] {
+        if !matches!(level_of(state, kind), Some(true)) {
+            close_open_intervals(state, kind, now_ms);
+        }
+    }
+}
+
+/// Closes every open interval of `kind` at `now_ms` (defensive: the tracking
+/// invariant allows at most one, but a persisted state must never keep several).
+fn close_open_intervals(state: &mut EngineState, kind: IntervalKind, now_ms: i64) {
+    for interval in state.binary_intervals.iter_mut() {
+        if interval.kind == kind && interval.ended_at_ms.is_none() {
+            interval.end(now_ms);
+        }
+    }
+}
+
+/// Current tracked level for the kind.
+fn level_of(state: &EngineState, kind: IntervalKind) -> Option<bool> {
+    match kind {
+        IntervalKind::Burner => state.last_burner,
+        IntervalKind::DhwCharging => state.last_dhw_charging,
+    }
+}
+
+/// Persists the tracked level for the kind.
+fn set_level(state: &mut EngineState, kind: IntervalKind, value: Option<bool>) {
+    match kind {
+        IntervalKind::Burner => state.last_burner = value,
+        IntervalKind::DhwCharging => state.last_dhw_charging = value,
+    }
+}
+
+/// End of an interval for aggregation: the persisted end, or `now_ms` while the
+/// level is still ON (open interval). Open intervals therefore accrue runtime up
+/// to the current evaluation — across restarts too, since they are persisted.
+fn effective_end(interval: &BinaryInterval, now_ms: i64) -> i64 {
+    match interval.ended_at_ms {
+        Some(end) => end,
+        None => now_ms,
+    }
+}
+
+/// True once any burner/DHW level has actually been observed. A fresh cold boot
+/// with only invalid readings has observed nothing, so every optional output
+/// stays `None` instead of fabricating zeros.
+fn is_observed(state: &EngineState) -> bool {
+    state.last_burner.is_some()
+        || state.last_dhw_charging.is_some()
+        || !state.binary_intervals.is_empty()
+}
+
+/// Drops intervals that ended at or before the start of yesterday (Paris).
+///
+/// Any interval overlapping today or yesterday is retained in full, so the
+/// daily aggregates for those dates stay exact; older dates are never
+/// rewritten, which bounds the persisted state.
+fn prune_intervals(state: &mut EngineState, now_ms: i64) {
+    let Some((_, _, cutoff)) = paris_day_frame(now_ms) else {
+        return;
+    };
+    state
+        .binary_intervals
+        .retain(|interval| effective_end(interval, now_ms) > cutoff);
+}
+
+/// Burner ignitions observed in `(now - 1 h, now]`.
+///
+/// Intervals only ever witness observed edges (never a cold-boot adoption), so
+/// this count never includes a fabricated start.
+fn count_starts_last_hour(state: &EngineState, now_ms: i64) -> u64 {
+    state
+        .binary_intervals
+        .iter()
+        .filter(|interval| interval.kind == IntervalKind::Burner)
+        .filter(|interval| {
+            interval.started_at_ms > now_ms - LAST_HOUR_MS && interval.started_at_ms <= now_ms
+        })
+        .count() as u64
+}
+
+// ---------------------------------------------------------------------------
+// Paris calendar helpers
+// ---------------------------------------------------------------------------
+
+/// Converts a unix-ms timestamp to Europe/Paris local time.
+fn paris_local(ms: i64) -> Option<DateTime<chrono_tz::Tz>> {
+    DateTime::from_timestamp_millis(ms).map(|dt| dt.with_timezone(&Paris))
+}
+
+/// Exact Europe/Paris calendar date (`YYYY-MM-DD`) containing `ms`.
+fn paris_date(ms: i64) -> Option<String> {
+    paris_local(ms).map(|dt| dt.format("%Y-%m-%d").to_string())
+}
+
+/// Returns `(today, yesterday, start_of_yesterday_ms)` for the Paris calendar
+/// day containing `now_ms`. Midnights are local calendar events, so DST days
+/// (23 h/25 h) are handled by construction; Paris midnights are never
+/// ambiguous or nonexistent (transitions happen at 02:00/03:00).
+fn paris_day_frame(now_ms: i64) -> Option<(String, String, i64)> {
+    let dt = paris_local(now_ms)?;
+    let today = dt.format("%Y-%m-%d").to_string();
+    let yesterday_date = dt.date_naive().checked_add_signed(Duration::days(-1))?;
+    let yesterday = yesterday_date.format("%Y-%m-%d").to_string();
+    let midnight = yesterday_date.and_hms_opt(0, 0, 0)?;
+    let start_ms = Paris
+        .from_local_datetime(&midnight)
+        .earliest()?
+        .timestamp_millis();
+    Some((today, yesterday, start_ms))
+}
+
+/// Start of the next Paris calendar day after `ms`.
+fn next_paris_midnight_ms(ms: i64) -> Option<i64> {
+    let dt = paris_local(ms)?;
+    let tomorrow = dt.date_naive().checked_add_signed(Duration::days(1))?;
+    let midnight = tomorrow.and_hms_opt(0, 0, 0)?;
+    Paris
+        .from_local_datetime(&midnight)
+        .earliest()
+        .map(|dt| dt.timestamp_millis())
+}
+
+/// Splits `[start_ms, end_ms)` at Europe/Paris local midnights, yielding
+/// `(paris_date, piece_start_ms, piece_end_ms)` pieces. Durations are real
+/// elapsed milliseconds, so DST days split correctly by construction.
+fn split_by_paris_midnight(start_ms: i64, end_ms: i64) -> Vec<(String, i64, i64)> {
+    let mut pieces = Vec::new();
+    let mut cursor = start_ms;
+    while cursor < end_ms {
+        let Some(dt) = paris_local(cursor) else {
+            break;
+        };
+        let date = dt.format("%Y-%m-%d").to_string();
+        let Some(midnight) = next_paris_midnight_ms(cursor) else {
+            break;
+        };
+        if midnight <= cursor {
+            // Defensive: never loop forever on a non-advancing boundary.
+            break;
+        }
+        let piece_end = end_ms.min(midnight);
+        pieces.push((date, cursor, piece_end));
+        cursor = piece_end;
+    }
+    pieces
+}
+
+// ---------------------------------------------------------------------------
+// Geometric aggregation
+// ---------------------------------------------------------------------------
+
+/// Geometric aggregation of the retained intervals per Europe/Paris date.
+///
+/// Invariants:
+/// - DHW time is the geometric intersection `burner ∩ dhw`, clipped to each
+///   burner window, so DHW can never exceed burner time even when a DHW charge
+///   outlasts its burner run.
+/// - Heat time is the complement `burner \ dhw` inside each burner window,
+///   computed from merged (disjoint) DHW coverage: a sum of non-negative
+///   durations, guaranteed >= 0.
+/// - `total = dhw + heat` per date, so the three counters are exactly
+///   consistent with each other.
+/// - A burner start is attributed to the Paris date of its start timestamp.
+fn aggregate_by_paris_date(state: &EngineState, now_ms: i64) -> BTreeMap<String, DayAggregate> {
+    let mut map: BTreeMap<String, DayAggregate> = BTreeMap::new();
+    let dhw_windows: Vec<Window> = state
+        .binary_intervals
+        .iter()
+        .filter(|interval| interval.kind == IntervalKind::DhwCharging)
+        .map(|interval| (interval.started_at_ms, effective_end(interval, now_ms)))
+        .filter(|&(start, end)| end > start)
+        .collect();
+
+    for interval in state
+        .binary_intervals
+        .iter()
+        .filter(|interval| interval.kind == IntervalKind::Burner)
+    {
+        let start = interval.started_at_ms;
+        let end = effective_end(interval, now_ms);
+        if end <= start {
+            continue;
+        }
+        if let Some(date) = paris_date(start) {
+            map.entry(date).or_default().burner_starts += 1;
+        }
+        let (dhw_portions, heat_portions) = burner_coverage(start, end, &dhw_windows);
+        for (portion_start, portion_end) in dhw_portions {
+            accumulate_portion(&mut map, portion_start, portion_end, Portion::Dhw);
+        }
+        for (portion_start, portion_end) in heat_portions {
+            accumulate_portion(&mut map, portion_start, portion_end, Portion::Heat);
+        }
+    }
+
+    for aggregate in map.values_mut() {
+        aggregate.total_burner_s = aggregate.dhw_burner_s + aggregate.heat_burner_s;
+    }
+    map
+}
+
+/// Splits one burner window `[start, end)` into `(dhw, heat)` portion lists.
+///
+/// DHW portions are the merged intersection with the DHW windows, clipped to
+/// the burner window; heat portions are the complement. Both are disjoint and
+/// inside `[start, end)`, which is what guarantees `heat >= 0` and
+/// `dhw <= total`.
+fn burner_coverage(start: i64, end: i64, dhw_windows: &[Window]) -> Coverage {
+    let mut coverage: Vec<Window> = dhw_windows
+        .iter()
+        .filter_map(|&(dhw_start, dhw_end)| {
+            let clipped_start = dhw_start.max(start);
+            let clipped_end = dhw_end.min(end);
+            if clipped_end > clipped_start {
+                Some((clipped_start, clipped_end))
+            } else {
+                None
+            }
+        })
+        .collect();
+    coverage.sort_by_key(|&(portion_start, _)| portion_start);
+
+    let mut merged: Vec<Window> = Vec::with_capacity(coverage.len());
+    for (portion_start, portion_end) in coverage {
+        match merged.last_mut() {
+            Some(last) if portion_start <= last.1 => last.1 = last.1.max(portion_end),
+            _ => merged.push((portion_start, portion_end)),
+        }
+    }
+
+    let mut heat: Vec<Window> = Vec::new();
+    let mut cursor = start;
+    for &(portion_start, portion_end) in &merged {
+        if portion_start > cursor {
+            heat.push((cursor, portion_start));
+        }
+        cursor = cursor.max(portion_end);
+    }
+    if cursor < end {
+        heat.push((cursor, end));
+    }
+    (merged, heat)
+}
+
+/// Attributes a portion's duration to its Europe/Paris date(s), splitting at
+/// local midnights.
+fn accumulate_portion(
+    map: &mut BTreeMap<String, DayAggregate>,
+    start_ms: i64,
+    end_ms: i64,
+    portion: Portion,
+) {
+    for (date, piece_start, piece_end) in split_by_paris_midnight(start_ms, end_ms) {
+        let seconds = (piece_end - piece_start) as f64 / 1000.0;
+        let aggregate = map.entry(date).or_default();
+        match portion {
+            Portion::Dhw => aggregate.dhw_burner_s += seconds,
+            Portion::Heat => aggregate.heat_burner_s += seconds,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Daily energy
+// ---------------------------------------------------------------------------
+
+/// Rewrites the telemetry-owned fields of today's and yesterday's
+/// [`DailyEnergy`] entries.
+///
+/// Ownership invariant: `avg_dju`, `ref_kwh`, `target_kwh`, `gazpar_*` and
+/// `converter_factor` belong to the gas domain and are never touched here.
+/// Dates older than yesterday are final and never rewritten (their intervals
+/// may already be pruned, so recomputing them could corrupt persisted totals).
+/// `finalized` marks a Paris date as fully elapsed; a finalized yesterday entry
+/// may still be refined while its intervals are retained (idempotent once
+/// complete).
+fn update_daily_energy(
+    state: &mut EngineState,
+    aggregates: &BTreeMap<String, DayAggregate>,
+    today: &str,
+    yesterday: &str,
+    now_ms: i64,
+) {
+    for (date, aggregate) in aggregates {
+        if date.as_str() != today && date.as_str() != yesterday {
+            continue;
+        }
+        let entry = state.daily_mut(date, now_ms);
+        write_day_aggregate(entry, aggregate, date.as_str() == today, now_ms);
+    }
+    // Live counter: today's entry exists even before the first ignition.
+    if !aggregates.contains_key(today) {
+        let entry = state.daily_mut(today, now_ms);
+        write_day_aggregate(entry, &DayAggregate::default(), true, now_ms);
+    }
+}
+
+/// Recompute yesterday and today from retained intervals for `seed-from-ha`.
+///
+/// Gas-owned fields are preserved. Callers must invoke this only when binary
+/// history was actually observed; an empty/failed history request must not
+/// fabricate zero-valued daily rows.
+pub fn recompute_seed_daily_energy(
+    state: &mut EngineState,
+    now_ms: i64,
+) -> Option<Vec<DailyEnergy>> {
+    let (today, yesterday, _) = paris_day_frame(now_ms)?;
+    let aggregates = aggregate_by_paris_date(state, now_ms);
+    for (date, is_today) in [(yesterday.as_str(), false), (today.as_str(), true)] {
+        let aggregate = aggregates.get(date).copied().unwrap_or_default();
+        let entry = state.daily_mut(date, now_ms);
+        write_day_aggregate(entry, &aggregate, is_today, now_ms);
+    }
+    Some(vec![
+        state.daily_energy.get(&yesterday)?.clone(),
+        state.daily_energy.get(&today)?.clone(),
+    ])
+}
+
+/// Writes the telemetry-owned fields of one daily entry from an aggregate.
+fn write_day_aggregate(
+    entry: &mut DailyEnergy,
+    aggregate: &DayAggregate,
+    is_today: bool,
+    now_ms: i64,
+) {
+    entry.burner_starts = aggregate.burner_starts;
+    entry.total_burner_s = aggregate.total_burner_s;
+    entry.dhw_burner_s = aggregate.dhw_burner_s;
+    entry.heat_burner_s = aggregate.heat_burner_s;
+    let heat_h = aggregate.heat_burner_s / 3_600.0;
+    let dhw_h = aggregate.dhw_burner_s / 3_600.0;
+    entry.estimated_heat_kwh = heat_h * HEAT_KW + aggregate.burner_starts as f64 * START_KWH;
+    entry.estimated_dhw_kwh = dhw_h * DHW_KW;
+    entry.estimated_kwh = entry.estimated_heat_kwh + entry.estimated_dhw_kwh;
+    entry.finalized = !is_today;
+    entry.updated_at_ms = now_ms;
+}
+
+/// Day's average cycle duration in minutes (`total_burner_s / starts / 60`),
+/// when computable.
+fn avg_cycle_minutes(day: Option<&DailyEnergy>) -> Option<f64> {
+    let day = day?;
+    if day.burner_starts == 0 || day.total_burner_s <= 0.0 {
+        return None;
+    }
+    Some(day.total_burner_s / day.burner_starts as f64 / 60.0)
+}
+
+// ---------------------------------------------------------------------------
+// Cycle health
+// ---------------------------------------------------------------------------
+
+/// Cycle health from the burner level and the day's totals, or `None` when
+/// either is unknown.
+fn cycle_health(burner_on: Option<bool>, day: Option<&DailyEnergy>) -> Option<CycleHealth> {
+    let on = burner_on?;
+    let day = day?;
+    Some(classify_cycle(on, day.burner_starts, day.total_burner_s))
+}
+
+/// Legacy `sensor.vitrocrossal_statut_cycle` semantics on the Paris day's
+/// totals: average cycle duration = `total_burner_s / starts / 60` minutes.
+///
+/// - no start today and burner OFF → [`CycleHealth::Stopped`]
+/// - burner ON with at most one start today → [`CycleHealth::FirstCycleInProgress`]
+///   (the first cycle of the day is still running; this also covers a cycle
+///   that began before midnight, which the legacy template mislabelled)
+/// - average >= 18 min → [`CycleHealth::Optimal`], >= 10 min →
+///   [`CycleHealth::Moderate`], otherwise [`CycleHealth::ShortCycle`]
+pub fn classify_cycle(
+    burner_on: bool,
+    starts_today: u64,
+    total_burner_s_today: f64,
+) -> CycleHealth {
+    if starts_today == 0 {
+        return if burner_on {
+            CycleHealth::FirstCycleInProgress
+        } else {
+            CycleHealth::Stopped
+        };
+    }
+    if burner_on && starts_today <= 1 {
+        return CycleHealth::FirstCycleInProgress;
+    }
+    let avg_minutes = total_burner_s_today / starts_today as f64 / 60.0;
+    if avg_minutes >= CYCLE_OPTIMAL_MIN_MINUTES {
+        CycleHealth::Optimal
+    } else if avg_minutes >= CYCLE_MODERATE_MIN_MINUTES {
+        CycleHealth::Moderate
+    } else {
+        CycleHealth::ShortCycle
+    }
+}
+
+/// Stable machine-readable code for the published cycle status sensor.
+pub fn cycle_status_code(health: CycleHealth) -> &'static str {
+    match health {
+        CycleHealth::Stopped => "stopped",
+        CycleHealth::FirstCycleInProgress => "first_cycle",
+        CycleHealth::Optimal => "optimal",
+        CycleHealth::Moderate => "moderate",
+        CycleHealth::ShortCycle => "short_cycle",
+    }
+}
+
+/// French dashboard label for the published cycle status sensor.
+pub fn cycle_status_label_fr(health: CycleHealth) -> &'static str {
+    match health {
+        CycleHealth::Stopped => "À l'arrêt",
+        CycleHealth::FirstCycleInProgress => "🟢 En cours (1er cycle)",
+        CycleHealth::Optimal => "🟢 Optimal (Cycles longs)",
+        CycleHealth::Moderate => "🟡 Modéré",
+        CycleHealth::ShortCycle => "🔴 Court-cycle détecté",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Burner power (Matrix curve)
+// ---------------------------------------------------------------------------
+
+/// Matrix burner power curve, kW PCS:
+/// `P(mod) = 4.5 + ((clamp(mod, 18, 100) - 18) / 82) * 19.1` — 4.5 kW at 18 %
+/// modulation, 23.6 kW at 100 %. Non-finite modulation is rejected.
+pub fn matrix_power_kw(modulation_pct: f64) -> Option<f64> {
+    if !modulation_pct.is_finite() {
+        return None;
+    }
+    let clamped = modulation_pct.clamp(MOD_MIN_PCT, MOD_MAX_PCT);
+    Some(MATRIX_MIN_KW + ((clamped - MOD_MIN_PCT) / MOD_SPAN_PCT) * MATRIX_SPAN_KW)
+}
+
+/// Instantaneous burner power: `0.0` when the burner is OFF, the Matrix curve
+/// when ON, and `None` when the level or the modulation is unknown (never
+/// inject phantom power — the legacy availability clause).
+pub fn burner_power_kw(burner_on: Option<bool>, modulation_pct: Option<f64>) -> Option<f64> {
+    match burner_on? {
+        false => Some(0.0),
+        true => matrix_power_kw(modulation_pct?),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Condensation estimate (unified, corrected)
+// ---------------------------------------------------------------------------
+
+/// Canonical condensation band on the single ViCare supply probe.
+///
+/// UNIFIED thresholds 54 °C / 60 °C (corrected): the legacy code carried two
+/// divergent scales (54/60 with ~98/~92/<88 % in `vitrocrossal_telemetry.yaml`
+/// and 45/50/55 with 98/94/90/80 % in `heating_analytics.yaml`); this function
+/// is the single canonical model. `boiler_temperature` and `supply_temperature`
+/// are the same physical probe (ViCare exposes no return or flue sensor), so
+/// the estimate is a ceiling majoration, not a measurement.
+///
+/// Corrected for the locked physical floor C5:48 (burner cutoff ≈ 52 °C): the
+/// heating cruise sits inside the maximal band; DHW charging (65-75 °C) is out
+/// of range by design and reported as [`CondensationBand::Dhw`], not as a fault.
+/// Returns `None` when the burner is ON but the supply probe is unknown.
+pub fn condensation_band(
+    burner_on: bool,
+    dhw_on: bool,
+    supply_c: Option<f64>,
+) -> Option<CondensationBand> {
+    condensation_band_with_policy(burner_on, dhw_on, supply_c, true)
+}
+
+pub fn condensation_band_with_policy(
+    burner_on: bool,
+    dhw_on: bool,
+    supply_c: Option<f64>,
+    corrected_metrics: bool,
+) -> Option<CondensationBand> {
+    if !burner_on {
+        return Some(CondensationBand::Rest);
+    }
+    if dhw_on {
+        return Some(CondensationBand::Dhw);
+    }
+    match supply_c {
+        None => None,
+        Some(t) if !t.is_finite() => None,
+        Some(t) if corrected_metrics && t <= CONDENSATION_MAX_C => Some(CondensationBand::Maximal),
+        Some(t) if corrected_metrics && t <= CONDENSATION_PARTIAL_C => {
+            Some(CondensationBand::Partial)
+        }
+        Some(t) if !corrected_metrics && t <= 45.0 => Some(CondensationBand::Maximal),
+        Some(t) if !corrected_metrics && t <= 55.0 => Some(CondensationBand::Partial),
+        Some(_) => Some(CondensationBand::OutOfRange),
+    }
+}
+
+/// Legacy analytics point estimate on the raw 45/50/55 °C scale.
+///
+/// Raw shadow mode uses this exact scale for both condensation compatibility
+/// sensors. Corrected mode intentionally replaces it with the unified bands.
+pub fn legacy_condensation_point_pct(supply_c: f64) -> Option<f64> {
+    if !supply_c.is_finite() {
+        return None;
+    }
+    Some(if supply_c <= 45.0 {
+        98.0
+    } else if supply_c <= 50.0 {
+        94.0
+    } else if supply_c <= 55.0 {
+        90.0
+    } else {
+        80.0
+    })
+}
+
+/// Ceiling of the estimated efficiency range per band — the unified
+/// (98, 94 / 92, 88) model: maximal band 94-98 %, partial band 88-92 %, out of
+/// range below 88 %. `Rest`/`Dhw` carry no condensation claim.
+pub fn condensation_efficiency_ceiling_pct(band: CondensationBand) -> Option<f64> {
+    match band {
+        CondensationBand::Maximal => Some(CONDENSATION_MAX_CEILING_PCT),
+        CondensationBand::Partial => Some(CONDENSATION_PARTIAL_CEILING_PCT),
+        CondensationBand::OutOfRange => Some(CONDENSATION_OUT_OF_RANGE_CEILING_PCT),
+        CondensationBand::Rest | CondensationBand::Dhw => None,
+    }
+}
+
+/// Floor of the estimated efficiency range per band (see
+/// [`condensation_efficiency_ceiling_pct`]).
+pub fn condensation_efficiency_floor_pct(band: CondensationBand) -> Option<f64> {
+    match band {
+        CondensationBand::Maximal => Some(CONDENSATION_MAX_FLOOR_PCT),
+        CondensationBand::Partial => Some(CONDENSATION_PARTIAL_FLOOR_PCT),
+        CondensationBand::OutOfRange | CondensationBand::Rest | CondensationBand::Dhw => None,
+    }
+}
+
+/// The single supply-probe reading: `supply_temperature` with
+/// `boiler_temperature` as fallback — both are the same physical probe, so the
+/// model is unified on one value instead of diverging per sensor.
+fn supply_probe_c(snapshot: &WorldSnapshot) -> Option<f64> {
+    snapshot
+        .supply_temperature
+        .valid()
+        .copied()
+        .or_else(|| snapshot.boiler_temperature.valid().copied())
+}
+
+// ---------------------------------------------------------------------------
+// Short-cycle alert
+// ---------------------------------------------------------------------------
+
+/// Short-cycle alert (legacy `vitrocrossal_alerte_court_cycle`): fires when
+/// `starts_last_hour > 6` has held continuously for 15 min AND DHW has been off
+/// for at least 10 min (a DHW charge legitimately causes long burner runs that
+/// look like a start burst on the sliding window), at most once every 2 h.
+fn short_cycle_alert(
+    state: &mut EngineState,
+    starts_last_hour: u64,
+    dhw_on: Option<bool>,
+    avg_cycle_min: Option<f64>,
+    now_ms: i64,
+) -> Option<Alert> {
+    if starts_last_hour <= SHORT_CYCLE_STARTS_PER_HOUR {
+        state.short_cycle_since_ms = None;
+        return None;
+    }
+    let since = match state.short_cycle_since_ms {
+        Some(since) => since,
+        None => {
+            state.short_cycle_since_ms = Some(now_ms);
+            now_ms
+        }
+    };
+    if now_ms - since < SHORT_CYCLE_SUSTAIN_MS {
+        return None;
+    }
+    if !dhw_off_long_enough(state, dhw_on, now_ms) {
+        return None;
+    }
+    if let Some(last_alert) = state.last_short_cycle_alert_ms {
+        if now_ms - last_alert < SHORT_CYCLE_ANTIREPEAT_MS {
+            return None;
+        }
+    }
+    state.last_short_cycle_alert_ms = Some(now_ms);
+    let avg_text = match avg_cycle_min {
+        Some(minutes) => format!("{minutes:.1}"),
+        None => "n/a".to_owned(),
+    };
+    Some(Alert::new(
+        "burner_short_cycles",
+        Severity::Warning,
+        "Fréquence d'allumage élevée persistante",
+        format!(
+            "{} démarrages brûleur sur la dernière heure (> {} maintenu {} min). \
+             Durée moyenne du jour : {} min/cycle. \
+             Vérifiez le codage chaudière C5:48 et l'ouverture des robinets manuels.",
+            starts_last_hour,
+            SHORT_CYCLE_STARTS_PER_HOUR,
+            SHORT_CYCLE_SUSTAIN_MS / 60_000,
+            avg_text
+        ),
+    ))
+}
+
+/// DHW off for at least 10 min: false while charging; measured from the last
+/// DHW interval end; satisfied when DHW was observed OFF and never charged
+/// (no recorded charge can explain the starts); unknown level → false
+/// (conservative: no alert on unknown data).
+fn dhw_off_long_enough(state: &EngineState, dhw_on: Option<bool>, now_ms: i64) -> bool {
+    match dhw_on {
+        Some(true) | None => false,
+        Some(false) => {
+            let last_end = state
+                .binary_intervals
+                .iter()
+                .filter(|interval| interval.kind == IntervalKind::DhwCharging)
+                .filter_map(|interval| interval.ended_at_ms)
+                .max();
+            match last_end {
+                Some(end) => now_ms - end >= DHW_OFF_GUARD_MS,
+                None => true,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global health
+// ---------------------------------------------------------------------------
+
+/// Estimated-vs-target gas ratio (%) for the day. `target_kwh` is owned by the
+/// gas domain (DJU-based and day-prorated there); telemetry only reads the
+/// persisted value, so the ratio trails the gas domain by at most one
+/// evaluation. `None` when no usable target has been published yet.
+pub fn gas_ratio_pct(day: Option<&DailyEnergy>) -> Option<f64> {
+    let day = day?;
+    let target = day.target_kwh?;
+    if target <= 0.0 || !target.is_finite() {
+        return None;
+    }
+    Some(day.estimated_kwh / target * 100.0)
+}
+
+/// True when a valid reading sits below `floor`; invalid readings never count
+/// as low (missing data is not a low battery).
+fn below_floor(reading: &SensorReading<f64>, floor: f64) -> bool {
+    matches!(reading.valid(), Some(value) if *value < floor)
+}
+
+/// Global heating health, highest-priority issue first (legacy « Chauffage Santé
+/// Globale »): lock > low battery/voltage > valve alarm/calibration > short
+/// cycles > gas ratio > 130 % > frost > optimal.
+pub fn global_health(
+    snapshot: &WorldSnapshot,
+    state: &EngineState,
+    starts_last_hour: u64,
+    cycle: Option<CycleHealth>,
+    gas_ratio: Option<f64>,
+) -> HealthState {
+    if state.valve_lock.is_locked() || matches!(snapshot.security_valve_locked.valid(), Some(true))
+    {
+        return HealthState::ValveLocked;
+    }
+    if below_floor(&snapshot.trv_voltage, LOW_VOLTAGE_MV)
+        || below_floor(&snapshot.trv_battery, LOW_BATTERY_PCT)
+        || below_floor(&snapshot.bedroom_battery, LOW_BATTERY_PCT)
+        || below_floor(&snapshot.salon_battery, LOW_BATTERY_PCT)
+    {
+        return HealthState::LowBattery;
+    }
+    if matches!(snapshot.trv_valve_alarm.valid(), Some(true))
+        || matches!(snapshot.trv_calibrated.valid(), Some(false))
+    {
+        return HealthState::ValveFault;
+    }
+    if starts_last_hour >= HEALTH_SHORT_CYCLE_STARTS
+        || matches!(cycle, Some(CycleHealth::ShortCycle))
+    {
+        return HealthState::ShortCycles;
+    }
+    if matches!(gas_ratio, Some(ratio) if ratio > GAS_RATIO_ALERT_PCT) {
+        return HealthState::GasOverconsumption;
+    }
+    if matches!(snapshot.frost_protection.valid(), Some(true)) {
+        return HealthState::FrostProtection;
+    }
+    HealthState::Optimal
+}
+
+// ---------------------------------------------------------------------------
+// Canonical sensors
+// ---------------------------------------------------------------------------
+
+fn starts_last_hour_sensor(starts_last_hour: u64) -> SensorValue {
+    SensorValue::new(
+        "sensor.vitrocrossal_allumages_derniere_heure",
+        starts_last_hour.to_string(),
+    )
+}
+
+fn starts_today_sensor(day: Option<&DailyEnergy>) -> SensorValue {
+    let value = match day {
+        Some(day) => day.burner_starts.to_string(),
+        None => "unavailable".to_owned(),
+    };
+    SensorValue::new("sensor.vitrocrossal_allumages_jour", value)
+}
+
+fn format_finite(value: Option<f64>, decimals: usize) -> String {
+    match value {
+        Some(value) if value.is_finite() => format!("{value:.decimals$}"),
+        Some(_) | None => "unavailable".to_owned(),
+    }
+}
+
+fn with_finite_attribute(
+    mut sensor: SensorValue,
+    key: &str,
+    value: Option<f64>,
+    decimals: usize,
+) -> SensorValue {
+    if let Some(value) = value.filter(|value| value.is_finite()) {
+        sensor = sensor.with_attribute(key, format!("{value:.decimals$}"));
+    }
+    sensor
+}
+
+fn avg_cycle_sensor(day: Option<&DailyEnergy>) -> SensorValue {
+    SensorValue::new(
+        "sensor.vitrocrossal_duree_moyenne_cycle",
+        format_finite(avg_cycle_minutes(day), 1),
+    )
+}
+
+fn cycle_status_sensor(health: Option<CycleHealth>) -> SensorValue {
+    match health {
+        Some(health) => SensorValue::new(
+            "sensor.vitrocrossal_statut_cycle",
+            cycle_status_label_fr(health),
+        )
+        .with_attribute("code", cycle_status_code(health)),
+        None => SensorValue::new("sensor.vitrocrossal_statut_cycle", "unavailable"),
+    }
+}
+
+fn power_sensor(power_kw: Option<f64>) -> SensorValue {
+    SensorValue::new(
+        "sensor.vitrocrossal_puissance_bruleur_live",
+        format_finite(power_kw, 1),
+    )
+}
+
+fn burner_hours_sensor(day: Option<&DailyEnergy>) -> SensorValue {
+    SensorValue::new(
+        "sensor.vitrocrossal_bruleur_temps_total_jour",
+        format_finite(day.map(|day| day.total_burner_s / 3_600.0), 2),
+    )
+}
+
+fn dhw_hours_sensor(day: Option<&DailyEnergy>) -> SensorValue {
+    SensorValue::new(
+        "sensor.vitrocrossal_bruleur_temps_ecs_jour",
+        format_finite(day.map(|day| day.dhw_burner_s / 3_600.0), 2),
+    )
+}
+
+fn energy_sensor(day: Option<&DailyEnergy>) -> SensorValue {
+    let Some(day) = day else {
+        return SensorValue::new("sensor.gaz_kwh_jour_effectif", "unavailable");
+    };
+    let sensor = SensorValue::new(
+        "sensor.gaz_kwh_jour_effectif",
+        format_finite(Some(day.estimated_kwh), 1),
+    );
+    let sensor = with_finite_attribute(
+        sensor,
+        "heures_bruleur_total",
+        Some(day.total_burner_s / 3_600.0),
+        2,
+    );
+    let sensor = with_finite_attribute(
+        sensor,
+        "heures_bruleur_chauffage",
+        Some(day.heat_burner_s / 3_600.0),
+        2,
+    );
+    let sensor = with_finite_attribute(
+        sensor,
+        "heures_bruleur_ecs",
+        Some(day.dhw_burner_s / 3_600.0),
+        2,
+    );
+    sensor.with_attribute("burner_starts", day.burner_starts)
+}
+
+/// Previous-day and display compatibility registers. Dates are selected by
+/// Europe/Paris calendar arithmetic, never by the legacy 23:59:45/50 shifts.
+fn history_sensors(
+    state: &EngineState,
+    today: Option<&DailyEnergy>,
+    now_ms: i64,
+) -> Vec<SensorValue> {
+    let yesterday = paris_local(now_ms)
+        .and_then(|local| local.date_naive().checked_add_signed(Duration::days(-1)))
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .and_then(|date| state.daily_energy.get(&date));
+    let starts = yesterday.map_or_else(
+        || "unavailable".to_owned(),
+        |day| day.burner_starts.to_string(),
+    );
+    let total_yesterday = day_hours(yesterday.map(|day| day.total_burner_s));
+    let dhw_yesterday = day_hours(yesterday.map(|day| day.dhw_burner_s));
+    let total_today = day_hours(today.map(|day| day.total_burner_s));
+    vec![
+        SensorValue::new("sensor.vitrocrossal_allumages_hier", starts),
+        SensorValue::new(
+            "sensor.vitrocrossal_bruleur_temps_total_hier",
+            total_yesterday.clone(),
+        ),
+        SensorValue::new("sensor.vitrocrossal_bruleur_temps_ecs_hier", dhw_yesterday),
+        SensorValue::new("sensor.vitrocrossal_heures_bruleur_jour", total_today),
+        SensorValue::new("sensor.vitrocrossal_heures_bruleur_hier", total_yesterday),
+    ]
+}
+
+fn day_hours(seconds: Option<f64>) -> String {
+    format_finite(seconds.map(|seconds| seconds / 3_600.0), 2)
+}
+
+/// Canonical condensation sensor.
+///
+/// Intentionally carries NO `seuil_alerte` attribute: the legacy
+/// `seuil_alerte: 3` (heating_analytics.yaml) was stale — the real short-cycle
+/// alert threshold is > 6 starts/h — and must not be republished.
+fn condensation_sensor(
+    band: Option<CondensationBand>,
+    supply_c: Option<f64>,
+    modulation: Option<f64>,
+    corrected_metrics: bool,
+) -> SensorValue {
+    let value = match band {
+        Some(band) => band.label_fr().to_owned(),
+        None => "unavailable".to_owned(),
+    };
+    let mut sensor = SensorValue::new("sensor.vitrocrossal_efficacite_condensation", value);
+    if let Some(supply) = supply_c.filter(|value| value.is_finite()) {
+        sensor = sensor.with_attribute("temperature_depart", supply);
+    }
+    if let Some(modulation) = modulation.filter(|value| value.is_finite()) {
+        sensor = sensor.with_attribute("modulation_bruleur", modulation);
+    }
+    if let Some(band) = band {
+        sensor = sensor.with_attribute("code", band.as_str());
+        let (ceiling, floor) = if corrected_metrics {
+            (
+                condensation_efficiency_ceiling_pct(band),
+                condensation_efficiency_floor_pct(band),
+            )
+        } else {
+            let point = match band {
+                CondensationBand::Maximal
+                | CondensationBand::Partial
+                | CondensationBand::OutOfRange => supply_c.and_then(legacy_condensation_point_pct),
+                CondensationBand::Rest | CondensationBand::Dhw => None,
+            };
+            (point, None)
+        };
+        if let Some(ceiling) = ceiling {
+            sensor = sensor.with_attribute("efficiency_max_pct", ceiling);
+        }
+        if let Some(floor) = floor {
+            sensor = sensor.with_attribute("efficiency_min_pct", floor);
+        }
+    }
+    sensor
+}
+
+fn health_sensor(health: HealthState) -> SensorValue {
+    SensorValue::new("sensor.chauffage_sante_globale", health.label_fr())
+        .with_attribute("code", health.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::types::{SensorReading, ValveLockState};
+
+    /// Paris local timestamp for tests; panics on an invalid local time.
+    fn paris_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
+        match Paris
+            .with_ymd_and_hms(year, month, day, hour, minute, second)
+            .single()
+        {
+            Some(dt) => dt.timestamp_millis(),
+            None => panic!("invalid test timestamp"),
+        }
+    }
+
+    fn valid<T>(value: T) -> SensorReading<T> {
+        SensorReading::Valid(value)
+    }
+
+    /// Snapshot with only the telemetry-relevant inputs set.
+    fn snapshot(burner: SensorReading<bool>, dhw: SensorReading<bool>) -> WorldSnapshot {
+        WorldSnapshot {
+            burner,
+            dhw_charging: dhw,
+            burner_modulation: valid(30.0),
+            supply_temperature: valid(45.0),
+            boiler_temperature: valid(45.0),
+            trv_voltage: valid(3000.0),
+            trv_battery: valid(100.0),
+            bedroom_battery: valid(100.0),
+            salon_battery: valid(100.0),
+            trv_valve_alarm: valid(false),
+            trv_calibrated: valid(true),
+            security_valve_locked: valid(false),
+            frost_protection: valid(false),
+            ..WorldSnapshot::default()
+        }
+    }
+
+    fn sensor<'a>(decision: &'a TelemetryDecision, entity_id: &str) -> &'a SensorValue {
+        match decision.sensors.iter().find(|s| s.entity_id == entity_id) {
+            Some(sensor) => sensor,
+            None => panic!("missing sensor {entity_id}"),
+        }
+    }
+
+    fn day_entry<'a>(state: &'a EngineState, date: &str) -> &'a DailyEnergy {
+        match state.daily_energy.get(date) {
+            Some(entry) => entry,
+            None => panic!("missing daily entry {date}"),
+        }
+    }
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    const DAY: (i32, u32, u32) = (2026, 1, 15);
+    const NEXT_DAY: (i32, u32, u32) = (2026, 1, 16);
+
+    fn t(hour: u32, minute: u32, second: u32) -> i64 {
+        paris_ms(DAY.0, DAY.1, DAY.2, hour, minute, second)
+    }
+
+    /// Builds `count` closed burner intervals ending `step_s` apart, the last
+    /// one ending `last_end_offset_s` before `now`.
+    fn seed_burner_starts(state: &mut EngineState, now: i64, offsets_s: &[i64]) {
+        for offset_s in offsets_s {
+            let start = now - offset_s * 1000;
+            let mut interval = BinaryInterval::new(IntervalKind::Burner, start);
+            interval.end(start + 60_000);
+            state.binary_intervals.push(interval);
+        }
+    }
+
+    /// EngineState with only the tracked levels set (struct-update syntax).
+    fn state_with(burner: Option<bool>, dhw: Option<bool>) -> EngineState {
+        EngineState {
+            last_burner: burner,
+            last_dhw_charging: dhw,
+            ..EngineState::default()
+        }
+    }
+
+    #[test]
+    fn cold_boot_with_invalid_readings_observes_nothing() {
+        let now = t(10, 0, 0);
+        let snap = snapshot(SensorReading::Unknown, SensorReading::Unavailable);
+        let mut state = EngineState::default();
+
+        let decision = evaluate(&snap, &mut state, now);
+
+        assert_eq!(decision.starts_last_hour, 0);
+        assert_eq!(decision.daily, None);
+        assert_eq!(decision.dhw_burner_h_today, None);
+        assert_eq!(decision.cycle_health, None);
+        assert_eq!(decision.burner_power_kw, None);
+        assert!(decision.alerts.is_empty());
+        assert!(state.binary_intervals.is_empty());
+        assert_eq!(state.last_burner, None);
+        assert_eq!(state.last_dhw_charging, None);
+        assert_eq!(
+            sensor(&decision, "sensor.vitrocrossal_statut_cycle").value,
+            "unavailable"
+        );
+        assert_eq!(
+            sensor(&decision, "sensor.vitrocrossal_puissance_bruleur_live").value,
+            "unavailable"
+        );
+    }
+
+    #[test]
+    fn cold_boot_burner_off_reports_stopped_and_zero_power() {
+        let now = t(10, 0, 0);
+        let snap = snapshot(valid(false), valid(false));
+        let mut state = EngineState::default();
+
+        let decision = evaluate(&snap, &mut state, now);
+
+        assert_eq!(decision.starts_last_hour, 0);
+        assert_eq!(decision.cycle_health, Some(CycleHealth::Stopped));
+        assert_eq!(decision.burner_power_kw, Some(0.0));
+        assert_eq!(decision.dhw_burner_h_today, Some(0.0));
+        assert!(matches!(
+            decision.daily,
+            Some(ref d) if d.burner_starts == 0 && d.total_burner_s == 0.0
+        ));
+        // Cold-boot adoption fabricates no interval.
+        assert!(state.binary_intervals.is_empty());
+        let cycle = sensor(&decision, "sensor.vitrocrossal_statut_cycle");
+        assert_eq!(cycle.value, "À l'arrêt");
+        assert_eq!(
+            cycle
+                .attributes
+                .get("code")
+                .and_then(|value| value.as_str()),
+            Some("stopped")
+        );
+        assert_eq!(
+            sensor(&decision, "sensor.vitrocrossal_puissance_bruleur_live").value,
+            "0.0"
+        );
+    }
+
+    #[test]
+    fn burner_edges_open_and_close_intervals() {
+        let t0 = t(10, 0, 0);
+        let mut state = EngineState::default();
+
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        evaluate(
+            &snapshot(valid(true), valid(false)),
+            &mut state,
+            t0 + 600_000,
+        );
+        let decision = evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 + 660_000,
+        );
+
+        assert_eq!(state.binary_intervals.len(), 1);
+        let interval = &state.binary_intervals[0];
+        assert_eq!(interval.kind, IntervalKind::Burner);
+        assert_eq!(interval.started_at_ms, t0);
+        assert_eq!(interval.ended_at_ms, Some(t0 + 660_000));
+
+        assert!(matches!(
+            decision.daily,
+            Some(ref d)
+                if d.burner_starts == 1
+                    && (d.total_burner_s - 660.0).abs() < 1e-9
+                    && (d.heat_burner_s - 660.0).abs() < 1e-9
+                    && d.dhw_burner_s == 0.0
+        ));
+        // 660 s / 1 start = 11 min per cycle → Moderate.
+        assert_eq!(decision.cycle_health, Some(CycleHealth::Moderate));
+        assert_eq!(decision.starts_last_hour, 1);
+        let want_kwh = 660.0 / 3600.0 * 8.0 + 0.10;
+        assert!(matches!(
+            decision.daily,
+            Some(ref d) if (d.estimated_kwh - want_kwh).abs() < 1e-9
+        ));
+    }
+
+    #[test]
+    fn dhw_intersection_splits_burner_into_dhw_and_heat() {
+        let t0 = t(10, 0, 0);
+        let mut state = EngineState::default();
+
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        evaluate(
+            &snapshot(valid(true), valid(true)),
+            &mut state,
+            t0 + 600_000,
+        );
+        evaluate(
+            &snapshot(valid(true), valid(false)),
+            &mut state,
+            t0 + 1_800_000,
+        );
+        let decision = evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 + 3_600_000,
+        );
+
+        assert!(matches!(
+            decision.daily,
+            Some(ref d)
+                if d.burner_starts == 1
+                    && (d.total_burner_s - 3_600.0).abs() < 1e-9
+                    && (d.dhw_burner_s - 1_200.0).abs() < 1e-9
+                    && (d.heat_burner_s - 2_400.0).abs() < 1e-9
+        ));
+        let want_dhw = 1_200.0 / 3600.0 * 20.5;
+        let want_heat = 2_400.0 / 3600.0 * 8.0 + 0.10;
+        assert!(matches!(
+            decision.daily,
+            Some(ref d)
+                if (d.estimated_dhw_kwh - want_dhw).abs() < 1e-9
+                    && (d.estimated_heat_kwh - want_heat).abs() < 1e-9
+                    && (d.estimated_kwh - (want_dhw + want_heat)).abs() < 1e-9
+        ));
+        assert!(matches!(
+            decision.dhw_burner_h_today,
+            Some(h) if (h - 1_200.0 / 3600.0).abs() < 1e-12
+        ));
+        // 3600 s / 1 start = 60 min per cycle → Optimal.
+        assert_eq!(decision.cycle_health, Some(CycleHealth::Optimal));
+    }
+
+    #[test]
+    fn dhw_outlasting_burner_never_makes_heat_negative() {
+        let t0 = t(10, 0, 0);
+        let mut state = EngineState::default();
+
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        evaluate(
+            &snapshot(valid(true), valid(true)),
+            &mut state,
+            t0 + 300_000,
+        );
+        // Burner stops while DHW keeps charging.
+        let mid = evaluate(
+            &snapshot(valid(false), valid(true)),
+            &mut state,
+            t0 + 600_000,
+        );
+        assert!(matches!(
+            mid.daily,
+            Some(ref d)
+                if (d.total_burner_s - 600.0).abs() < 1e-9
+                    && (d.dhw_burner_s - 300.0).abs() < 1e-9
+                    && (d.heat_burner_s - 300.0).abs() < 1e-9
+        ));
+        // DHW finally stops long after the burner: the extra DHW time is not
+        // counted as burner time, and heat stays >= 0.
+        let end = evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 + 3_600_000,
+        );
+        assert!(matches!(
+            end.daily,
+            Some(ref d)
+                if (d.total_burner_s - 600.0).abs() < 1e-9
+                    && (d.dhw_burner_s - 300.0).abs() < 1e-9
+                    && (d.heat_burner_s - 300.0).abs() < 1e-9
+        ));
+    }
+
+    #[test]
+    fn intervals_split_at_paris_midnight() {
+        let start = paris_ms(DAY.0, DAY.1, DAY.2, 23, 50, 0);
+        let end = paris_ms(NEXT_DAY.0, NEXT_DAY.1, NEXT_DAY.2, 0, 10, 0);
+        let mut state = EngineState::default();
+
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            start - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, start);
+        let decision = evaluate(&snapshot(valid(false), valid(false)), &mut state, end);
+
+        let today = "2026-01-16";
+        let yesterday = "2026-01-15";
+        let today_entry = day_entry(&state, today);
+        let yesterday_entry = day_entry(&state, yesterday);
+        assert!((today_entry.total_burner_s - 600.0).abs() < 1e-9);
+        assert_eq!(today_entry.burner_starts, 0);
+        assert!(!today_entry.finalized);
+        assert!((yesterday_entry.total_burner_s - 600.0).abs() < 1e-9);
+        assert_eq!(yesterday_entry.burner_starts, 1);
+        assert!(yesterday_entry.finalized);
+        // The decision carries today's entry.
+        assert!(matches!(decision.daily, Some(ref d) if d.paris_date == today));
+    }
+
+    #[test]
+    fn dst_day_durations_use_real_elapsed_time() {
+        // 2026-03-29 is the European spring-forward day (02:00 → 03:00).
+        let start = paris_ms(2026, 3, 29, 1, 30, 0);
+        let end = paris_ms(2026, 3, 29, 3, 30, 0);
+        let mut state = EngineState::default();
+
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            start - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, start);
+        let decision = evaluate(&snapshot(valid(false), valid(false)), &mut state, end);
+
+        // Wall clock says 2 h, but the missing hour never existed: 3600 s real.
+        assert!(matches!(
+            decision.daily,
+            Some(ref d) if (d.total_burner_s - 3_600.0).abs() < 1e-9
+        ));
+    }
+
+    #[test]
+    fn starts_last_hour_counts_only_recent_ignitions() {
+        let now = t(12, 0, 0);
+        let mut state = state_with(Some(true), Some(false));
+        seed_burner_starts(&mut state, now, &[3_500, 100, 3_700]);
+        // One still-open interval that started over an hour ago: not a start
+        // inside the window, but its runtime still counts today.
+        state
+            .binary_intervals
+            .push(BinaryInterval::new(IntervalKind::Burner, now - 3_700_000));
+
+        let decision = evaluate(&snapshot(valid(true), valid(false)), &mut state, now);
+
+        assert_eq!(decision.starts_last_hour, 2);
+    }
+
+    #[test]
+    fn restart_continuity_keeps_open_intervals() {
+        let t0 = t(10, 0, 0);
+        // Simulated persisted state: burner ON for 10 min with an open interval.
+        let mut state = state_with(Some(true), Some(false));
+        state
+            .binary_intervals
+            .push(BinaryInterval::new(IntervalKind::Burner, t0 - 600_000));
+
+        // Still ON after the « restart »: no new interval, runtime keeps accruing.
+        let decision = evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        assert_eq!(state.binary_intervals.len(), 1);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, None);
+        assert!(matches!(
+            decision.daily,
+            Some(ref d) if (d.total_burner_s - 600.0).abs() < 1e-9
+        ));
+
+        // Invalid reading: nothing changes, the interval stays open.
+        let decision = evaluate(
+            &snapshot(SensorReading::Unknown, valid(false)),
+            &mut state,
+            t0 + 60_000,
+        );
+        assert_eq!(state.binary_intervals.len(), 1);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, None);
+        assert!(matches!(
+            decision.daily,
+            Some(ref d) if (d.total_burner_s - 660.0).abs() < 1e-9
+        ));
+
+        // OFF transition closes the interval at the observation time.
+        let decision = evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 + 120_000,
+        );
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(t0 + 120_000));
+        assert!(matches!(
+            decision.daily,
+            Some(ref d) if (d.total_burner_s - 720.0).abs() < 1e-9
+        ));
+    }
+
+    #[test]
+    fn short_cycle_alert_requires_sustain_dhw_guard_and_antirepeat() {
+        let t0 = t(10, 0, 0);
+        let mut state = state_with(Some(false), Some(false));
+        // 7 ignitions inside the last 10 minutes.
+        let offsets: Vec<i64> = (0..7).map(|index| 600 - index * 80).collect();
+        seed_burner_starts(&mut state, t0, &offsets);
+
+        // Condition just became true: sustain timer starts, no alert yet.
+        let first = evaluate(&snapshot(valid(false), valid(false)), &mut state, t0);
+        assert!(first.alerts.is_empty());
+        assert_eq!(state.short_cycle_since_ms, Some(t0));
+
+        // 14 min later: still sustained but under 15 min.
+        let second = evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 + 14 * 60_000,
+        );
+        assert!(second.alerts.is_empty());
+
+        // 15 min later: alert fires (DHW never charged → guard satisfied).
+        let third = evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 + 15 * 60_000,
+        );
+        assert_eq!(third.alerts.len(), 1);
+        assert_eq!(third.alerts[0].key, "burner_short_cycles");
+        assert_eq!(third.alerts[0].severity, Severity::Warning);
+        assert_eq!(state.last_short_cycle_alert_ms, Some(t0 + 15 * 60_000));
+
+        // Anti-repeat: no second alert within 2 h.
+        let fourth = evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 + 16 * 60_000,
+        );
+        assert!(fourth.alerts.is_empty());
+
+        // Condition clears → sustain timer resets.
+        let later = t0 + 2 * 3_600_000;
+        let fifth = evaluate(&snapshot(valid(false), valid(false)), &mut state, later);
+        assert!(fifth.alerts.is_empty());
+        assert_eq!(state.short_cycle_since_ms, None);
+    }
+
+    #[test]
+    fn short_cycle_alert_is_neutralized_by_recent_dhw_charge() {
+        let t0 = t(10, 0, 0);
+        let offsets: Vec<i64> = (0..7).map(|index| 600 - index * 80).collect();
+
+        // DHW charge ended only 5 min ago: inside the 10 min guard window.
+        let mut state = state_with(Some(false), Some(false));
+        seed_burner_starts(&mut state, t0, &offsets);
+        let mut dhw = BinaryInterval::new(IntervalKind::DhwCharging, t0 - 3_000_000);
+        dhw.end(t0 - 300_000);
+        state.binary_intervals.push(dhw);
+        state.short_cycle_since_ms = Some(t0 - 20 * 60_000);
+
+        let decision = evaluate(&snapshot(valid(false), valid(false)), &mut state, t0);
+        assert!(decision.alerts.is_empty());
+
+        // DHW charge ended 11 min ago: guard satisfied, alert fires.
+        let mut state = state_with(Some(false), Some(false));
+        seed_burner_starts(&mut state, t0, &offsets);
+        let mut dhw = BinaryInterval::new(IntervalKind::DhwCharging, t0 - 3_000_000);
+        dhw.end(t0 - 660_000);
+        state.binary_intervals.push(dhw);
+        state.short_cycle_since_ms = Some(t0 - 20 * 60_000);
+
+        let decision = evaluate(&snapshot(valid(false), valid(false)), &mut state, t0);
+        assert_eq!(decision.alerts.len(), 1);
+
+        // DHW currently charging: neutralized.
+        let mut state = state_with(Some(false), Some(true));
+        seed_burner_starts(&mut state, t0, &offsets);
+        state
+            .binary_intervals
+            .push(BinaryInterval::new(IntervalKind::DhwCharging, t0 - 60_000));
+        state.short_cycle_since_ms = Some(t0 - 20 * 60_000);
+
+        let decision = evaluate(&snapshot(valid(false), valid(true)), &mut state, t0);
+        assert!(decision.alerts.is_empty());
+    }
+
+    #[test]
+    fn cycle_health_classification_matches_legacy_thresholds() {
+        assert_eq!(classify_cycle(false, 0, 0.0), CycleHealth::Stopped);
+        assert_eq!(
+            classify_cycle(true, 0, 600.0),
+            CycleHealth::FirstCycleInProgress
+        );
+        assert_eq!(
+            classify_cycle(true, 1, 600.0),
+            CycleHealth::FirstCycleInProgress
+        );
+        // 600 s / 1 start = 10 min → Moderate (boundary inclusive).
+        assert_eq!(classify_cycle(false, 1, 600.0), CycleHealth::Moderate);
+        // 600 s / 2 starts = 5 min → ShortCycle.
+        assert_eq!(classify_cycle(false, 2, 600.0), CycleHealth::ShortCycle);
+        // 5400 s / 5 starts = 18 min → Optimal (boundary inclusive).
+        assert_eq!(classify_cycle(false, 5, 5_400.0), CycleHealth::Optimal);
+        // 3000 s / 3 starts = 16.67 min → Moderate.
+        assert_eq!(classify_cycle(false, 3, 3_000.0), CycleHealth::Moderate);
+        // Burner ON with 2 starts classifies by average like any other case.
+        assert_eq!(classify_cycle(true, 2, 600.0), CycleHealth::ShortCycle);
+    }
+
+    #[test]
+    fn matrix_power_curve_and_clamping() {
+        assert_eq!(burner_power_kw(Some(false), Some(50.0)), Some(0.0));
+        assert_eq!(burner_power_kw(None, Some(50.0)), None);
+        assert_eq!(burner_power_kw(Some(true), None), None);
+        assert!(matches!(
+            burner_power_kw(Some(true), Some(18.0)),
+            Some(p) if (p - 4.5).abs() < 1e-12
+        ));
+        assert!(matches!(
+            burner_power_kw(Some(true), Some(100.0)),
+            Some(p) if (p - 23.6).abs() < 1e-12
+        ));
+        // Clamping below 18 % and above 100 %.
+        assert!(matches!(
+            burner_power_kw(Some(true), Some(10.0)),
+            Some(p) if (p - 4.5).abs() < 1e-12
+        ));
+        assert!(matches!(
+            burner_power_kw(Some(true), Some(120.0)),
+            Some(p) if (p - 23.6).abs() < 1e-12
+        ));
+        // 50 % → 4.5 + (32/82)*19.1
+        let want = 4.5 + (32.0_f64 / 82.0) * 19.1;
+        assert!(matches!(
+            burner_power_kw(Some(true), Some(50.0)),
+            Some(p) if (p - want).abs() < 1e-12
+        ));
+        assert_eq!(burner_power_kw(Some(true), Some(f64::NAN)), None);
+    }
+
+    #[test]
+    fn condensation_bands_use_unified_thresholds() {
+        assert_eq!(
+            condensation_band(false, false, Some(50.0)),
+            Some(CondensationBand::Rest)
+        );
+        assert_eq!(
+            condensation_band(true, true, Some(70.0)),
+            Some(CondensationBand::Dhw)
+        );
+        assert_eq!(
+            condensation_band(true, false, Some(54.0)),
+            Some(CondensationBand::Maximal)
+        );
+        assert_eq!(
+            condensation_band(true, false, Some(54.1)),
+            Some(CondensationBand::Partial)
+        );
+        assert_eq!(
+            condensation_band(true, false, Some(60.0)),
+            Some(CondensationBand::Partial)
+        );
+        assert_eq!(
+            condensation_band(true, false, Some(60.1)),
+            Some(CondensationBand::OutOfRange)
+        );
+        assert_eq!(condensation_band(true, false, None), None);
+        assert_eq!(condensation_band(true, false, Some(f64::NAN)), None);
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(50.0), false),
+            Some(CondensationBand::Partial)
+        );
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(50.0), true),
+            Some(CondensationBand::Maximal)
+        );
+
+        assert_eq!(
+            condensation_efficiency_ceiling_pct(CondensationBand::Maximal),
+            Some(98.0)
+        );
+        assert_eq!(
+            condensation_efficiency_floor_pct(CondensationBand::Maximal),
+            Some(94.0)
+        );
+        assert_eq!(
+            condensation_efficiency_ceiling_pct(CondensationBand::Partial),
+            Some(92.0)
+        );
+        assert_eq!(
+            condensation_efficiency_floor_pct(CondensationBand::Partial),
+            Some(88.0)
+        );
+        assert_eq!(
+            condensation_efficiency_ceiling_pct(CondensationBand::OutOfRange),
+            Some(88.0)
+        );
+        assert_eq!(
+            condensation_efficiency_floor_pct(CondensationBand::OutOfRange),
+            None
+        );
+        assert_eq!(
+            condensation_efficiency_ceiling_pct(CondensationBand::Rest),
+            None
+        );
+        assert_eq!(
+            condensation_efficiency_ceiling_pct(CondensationBand::Dhw),
+            None
+        );
+    }
+
+    #[test]
+    fn french_sensor_labels_keep_stable_machine_codes() {
+        for (band, label, code) in [
+            (CondensationBand::Rest, "Repos", "rest"),
+            (
+                CondensationBand::Dhw,
+                "🔵 Production Eau Chaude (T° élevée normale)",
+                "dhw",
+            ),
+            (
+                CondensationBand::Maximal,
+                "🟢 Condensation Maximale (94–98 %)",
+                "maximal",
+            ),
+            (
+                CondensationBand::Partial,
+                "🟡 Condensation Partielle (88–92 %)",
+                "partial",
+            ),
+            (
+                CondensationBand::OutOfRange,
+                "🟠 Hors plage condensation (< 88 %)",
+                "out_of_range",
+            ),
+        ] {
+            let published = condensation_sensor(Some(band), Some(45.0), Some(30.0), true);
+            assert_eq!(published.value, label);
+            assert_eq!(
+                published
+                    .attributes
+                    .get("code")
+                    .and_then(|value| value.as_str()),
+                Some(code)
+            );
+        }
+
+        for (health, label, code) in [
+            (CycleHealth::Stopped, "À l'arrêt", "stopped"),
+            (
+                CycleHealth::FirstCycleInProgress,
+                "🟢 En cours (1er cycle)",
+                "first_cycle",
+            ),
+            (CycleHealth::Optimal, "🟢 Optimal (Cycles longs)", "optimal"),
+            (CycleHealth::Moderate, "🟡 Modéré", "moderate"),
+            (
+                CycleHealth::ShortCycle,
+                "🔴 Court-cycle détecté",
+                "short_cycle",
+            ),
+        ] {
+            let published = cycle_status_sensor(Some(health));
+            assert_eq!(published.value, label);
+            assert_eq!(
+                published
+                    .attributes
+                    .get("code")
+                    .and_then(|value| value.as_str()),
+                Some(code)
+            );
+        }
+
+        for (health, label, code) in [
+            (
+                HealthState::ValveLocked,
+                "🔴 Vanne chambre verrouillée",
+                "valve_locked",
+            ),
+            (
+                HealthState::LowBattery,
+                "🟠 Piles sonde/vanne faibles",
+                "low_battery",
+            ),
+            (
+                HealthState::ValveFault,
+                "🟠 Défaut vanne chambre",
+                "valve_fault",
+            ),
+            (
+                HealthState::ShortCycles,
+                "🔴 Courts-cycles détectés",
+                "short_cycles",
+            ),
+            (
+                HealthState::GasOverconsumption,
+                "🟠 Surconsommation (> +30 % cible)",
+                "gas_overconsumption",
+            ),
+            (
+                HealthState::FrostProtection,
+                "🔵 Antigel A3 actif",
+                "frost_protection",
+            ),
+            (HealthState::Optimal, "🟢 Optimal", "optimal"),
+        ] {
+            let published = health_sensor(health);
+            assert_eq!(published.value, label);
+            assert_eq!(
+                published
+                    .attributes
+                    .get("code")
+                    .and_then(|value| value.as_str()),
+                Some(code)
+            );
+        }
+    }
+
+    #[test]
+    fn published_sensors_never_carry_stale_seuil_alerte() {
+        let now = t(10, 0, 0);
+        let snap = snapshot(valid(true), valid(false));
+        let mut state = state_with(Some(true), None);
+
+        let decision = evaluate(&snap, &mut state, now);
+
+        assert!(!decision.sensors.is_empty());
+        for sensor in &decision.sensors {
+            assert!(
+                !sensor.attributes.contains_key("seuil_alerte"),
+                "stale seuil_alerte on {}",
+                sensor.entity_id
+            );
+        }
+        let condensation = sensor(&decision, "sensor.vitrocrossal_efficacite_condensation");
+        assert_eq!(condensation.value, "🟢 Condensation Maximale (94–98 %)");
+        assert_eq!(
+            condensation
+                .attributes
+                .get("code")
+                .and_then(|value| value.as_str()),
+            Some("maximal")
+        );
+        assert_eq!(
+            condensation
+                .attributes
+                .get("efficiency_max_pct")
+                .and_then(|v| v.as_f64()),
+            Some(98.0)
+        );
+        assert_eq!(
+            condensation
+                .attributes
+                .get("efficiency_min_pct")
+                .and_then(|v| v.as_f64()),
+            Some(94.0)
+        );
+    }
+
+    #[test]
+    fn raw_metrics_keep_legacy_condensation_points() {
+        for (supply, expected) in [(50.0, 94.0), (52.0, 90.0), (56.0, 80.0)] {
+            let mut snap = snapshot(valid(true), valid(false));
+            snap.supply_temperature = valid(supply);
+            snap.boiler_temperature = valid(supply);
+            let mut state = state_with(Some(true), Some(false));
+
+            let decision = evaluate_with_metrics(&snap, &mut state, t(10, 0, 0), false);
+            let condensation = sensor(&decision, "sensor.vitrocrossal_efficacite_condensation");
+
+            assert_eq!(
+                condensation
+                    .attributes
+                    .get("efficiency_max_pct")
+                    .and_then(|value| value.as_f64()),
+                Some(expected),
+                "wrong legacy estimate at {supply} °C"
+            );
+            assert_eq!(
+                condensation.attributes.get("efficiency_min_pct"),
+                None,
+                "legacy point estimates must not acquire a corrected range at {supply} °C"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_persisted_values_are_not_formatted_as_states() {
+        let mut day = DailyEnergy::empty("2026-01-15", 0);
+        day.burner_starts = 1;
+        day.total_burner_s = f64::NAN;
+        day.dhw_burner_s = f64::INFINITY;
+        day.heat_burner_s = f64::NEG_INFINITY;
+        day.estimated_kwh = f64::NAN;
+
+        assert_eq!(avg_cycle_sensor(Some(&day)).value, "unavailable");
+        assert_eq!(burner_hours_sensor(Some(&day)).value, "unavailable");
+        assert_eq!(dhw_hours_sensor(Some(&day)).value, "unavailable");
+        assert_eq!(power_sensor(Some(f64::NAN)).value, "unavailable");
+        assert_eq!(day_hours(Some(f64::INFINITY)), "unavailable");
+
+        let energy = energy_sensor(Some(&day));
+        assert_eq!(energy.value, "unavailable");
+        assert!(!energy.attributes.contains_key("heures_bruleur_total"));
+        assert!(!energy.attributes.contains_key("heures_bruleur_chauffage"));
+        assert!(!energy.attributes.contains_key("heures_bruleur_ecs"));
+    }
+
+    #[test]
+    fn global_health_priority_order() {
+        let now = t(10, 0, 0);
+        let mut state = EngineState::default();
+
+        // All clear → optimal.
+        let snap = snapshot(valid(false), valid(false));
+        let decision = evaluate(&snap, &mut state, now);
+        assert_eq!(
+            sensor(&decision, "sensor.chauffage_sante_globale").value,
+            "🟢 Optimal"
+        );
+
+        // Frost beats optimal.
+        let mut snap = snapshot(valid(false), valid(false));
+        snap.frost_protection = valid(true);
+        let decision = evaluate(&snap, &mut state, now);
+        assert_eq!(
+            sensor(&decision, "sensor.chauffage_sante_globale").value,
+            "🔵 Antigel A3 actif"
+        );
+
+        // Gas ratio > 130 % beats frost. Seed a gas-domain target and burner
+        // runtime so the estimate exceeds it.
+        let mut snap = snapshot(valid(false), valid(false));
+        snap.frost_protection = valid(true);
+        {
+            let entry = state.daily_mut("2026-01-15", now);
+            entry.target_kwh = Some(1.0);
+            let mut interval = BinaryInterval::new(IntervalKind::Burner, now - 3_600_000);
+            interval.end(now - 60_000);
+            state.binary_intervals.push(interval);
+        }
+        let decision = evaluate(&snap, &mut state, now);
+        assert_eq!(
+            sensor(&decision, "sensor.chauffage_sante_globale").value,
+            "🟠 Surconsommation (> +30 % cible)"
+        );
+
+        // Short cycles beat gas ratio.
+        let mut snap = snapshot(valid(false), valid(false));
+        snap.frost_protection = valid(true);
+        seed_burner_starts(&mut state, now, &[300, 250, 200, 150, 100]);
+        let decision = evaluate(&snap, &mut state, now);
+        assert_eq!(
+            sensor(&decision, "sensor.chauffage_sante_globale").value,
+            "🔴 Courts-cycles détectés"
+        );
+
+        // Valve alarm/calibration beats short cycles.
+        let mut snap = snapshot(valid(false), valid(false));
+        snap.trv_calibrated = valid(false);
+        let decision = evaluate(&snap, &mut state, now);
+        assert_eq!(
+            sensor(&decision, "sensor.chauffage_sante_globale").value,
+            "🟠 Défaut vanne chambre"
+        );
+
+        // Low battery/voltage beats valve fault.
+        let mut snap = snapshot(valid(false), valid(false));
+        snap.trv_calibrated = valid(false);
+        snap.trv_voltage = valid(2_000.0);
+        let decision = evaluate(&snap, &mut state, now);
+        assert_eq!(
+            sensor(&decision, "sensor.chauffage_sante_globale").value,
+            "🟠 Piles sonde/vanne faibles"
+        );
+
+        // Lock beats everything.
+        let mut snap = snapshot(valid(false), valid(false));
+        snap.trv_voltage = valid(2_000.0);
+        snap.security_valve_locked = valid(true);
+        let decision = evaluate(&snap, &mut state, now);
+        assert_eq!(
+            sensor(&decision, "sensor.chauffage_sante_globale").value,
+            "🔴 Vanne chambre verrouillée"
+        );
+
+        // Rust-side valve lock also triggers the top priority.
+        let mut state = EngineState {
+            valve_lock: ValveLockState::Locked {
+                locked_at_ms: now,
+                reason: "test".to_owned(),
+            },
+            ..EngineState::default()
+        };
+        let snap = snapshot(valid(false), valid(false));
+        let decision = evaluate(&snap, &mut state, now);
+        assert_eq!(
+            sensor(&decision, "sensor.chauffage_sante_globale").value,
+            "🔴 Vanne chambre verrouillée"
+        );
+    }
+
+    #[test]
+    fn invalid_battery_readings_are_not_low_battery() {
+        let now = t(10, 0, 0);
+        let mut snap = snapshot(valid(false), valid(false));
+        snap.trv_voltage = SensorReading::Unknown;
+        snap.trv_battery = SensorReading::Unavailable;
+        let mut state = EngineState::default();
+
+        let decision = evaluate(&snap, &mut state, now);
+
+        assert_eq!(
+            sensor(&decision, "sensor.chauffage_sante_globale").value,
+            "🟢 Optimal"
+        );
+    }
+
+    #[test]
+    fn telemetry_preserves_gas_domain_fields() {
+        let now = t(10, 0, 0);
+        let mut state = state_with(Some(false), Some(false));
+        {
+            let entry = state.daily_mut("2026-01-15", now);
+            entry.target_kwh = Some(42.0);
+            entry.ref_kwh = Some(90.0);
+            entry.avg_dju = Some(11.5);
+            entry.gazpar_kwh = Some(55.0);
+            entry.gazpar_m3 = Some(5.2);
+            entry.converter_factor = Some(10.55);
+        }
+        let mut interval = BinaryInterval::new(IntervalKind::Burner, now - 600_000);
+        interval.end(now - 60_000);
+        state.binary_intervals.push(interval);
+
+        let decision = evaluate(&snapshot(valid(false), valid(false)), &mut state, now);
+
+        let entry = day_entry(&state, "2026-01-15");
+        // Gas-owned fields preserved.
+        assert_eq!(entry.target_kwh, Some(42.0));
+        assert_eq!(entry.ref_kwh, Some(90.0));
+        assert_eq!(entry.avg_dju, Some(11.5));
+        assert_eq!(entry.gazpar_kwh, Some(55.0));
+        assert_eq!(entry.gazpar_m3, Some(5.2));
+        assert_eq!(entry.converter_factor, Some(10.55));
+        // Telemetry-owned fields updated.
+        assert_eq!(entry.burner_starts, 1);
+        assert!((entry.total_burner_s - 540.0).abs() < 1e-9);
+        assert!(entry.estimated_kwh > 0.0);
+        assert!(matches!(decision.daily, Some(ref d) if d.paris_date == "2026-01-15"));
+    }
+
+    #[test]
+    fn seed_recompute_uses_telemetry_geometry_for_today_and_yesterday() {
+        let now = paris_ms(NEXT_DAY.0, NEXT_DAY.1, NEXT_DAY.2, 12, 0, 0);
+        let mut state = EngineState::default();
+        let mut burner = BinaryInterval::new(
+            IntervalKind::Burner,
+            paris_ms(DAY.0, DAY.1, DAY.2, 23, 30, 0),
+        );
+        burner.end(paris_ms(NEXT_DAY.0, NEXT_DAY.1, NEXT_DAY.2, 0, 30, 0));
+        state.binary_intervals.push(burner);
+        let mut dhw = BinaryInterval::new(
+            IntervalKind::DhwCharging,
+            paris_ms(DAY.0, DAY.1, DAY.2, 23, 45, 0),
+        );
+        dhw.end(paris_ms(NEXT_DAY.0, NEXT_DAY.1, NEXT_DAY.2, 0, 15, 0));
+        state.binary_intervals.push(dhw);
+        state.daily_mut("2026-01-15", 1).ref_kwh = Some(99.0);
+
+        let rows = recompute_seed_daily_energy(&mut state, now).unwrap();
+
+        assert_eq!(rows.len(), 2);
+        let yesterday = day_entry(&state, "2026-01-15");
+        assert_eq!(yesterday.burner_starts, 1);
+        assert_close(yesterday.total_burner_s, 1800.0);
+        assert_close(yesterday.dhw_burner_s, 900.0);
+        assert_close(yesterday.heat_burner_s, 900.0);
+        assert!(yesterday.finalized);
+        assert_eq!(yesterday.ref_kwh, Some(99.0));
+        let today = day_entry(&state, "2026-01-16");
+        assert_eq!(today.burner_starts, 0);
+        assert_close(today.total_burner_s, 1800.0);
+        assert_close(today.dhw_burner_s, 900.0);
+        assert_close(today.heat_burner_s, 900.0);
+        assert!(!today.finalized);
+    }
+
+    #[test]
+    fn canonical_telemetry_sensors_are_published() {
+        let now = t(10, 0, 0);
+        let mut state = state_with(Some(true), Some(false));
+        let mut interval = BinaryInterval::new(IntervalKind::Burner, now - 600_000);
+        interval.end(now - 60_000);
+        state.binary_intervals.push(interval);
+
+        let mut snap = snapshot(valid(false), valid(false));
+        snap.burner_modulation = valid(50.0);
+        let decision = evaluate(&snap, &mut state, now);
+
+        for entity_id in [
+            "sensor.vitrocrossal_allumages_derniere_heure",
+            "sensor.vitrocrossal_allumages_jour",
+            "sensor.vitrocrossal_duree_moyenne_cycle",
+            "sensor.vitrocrossal_statut_cycle",
+            "sensor.vitrocrossal_puissance_bruleur_live",
+            "sensor.vitrocrossal_bruleur_temps_total_jour",
+            "sensor.vitrocrossal_bruleur_temps_ecs_jour",
+            "sensor.gaz_kwh_jour_effectif",
+            "sensor.vitrocrossal_efficacite_condensation",
+            "sensor.chauffage_sante_globale",
+        ] {
+            sensor(&decision, entity_id);
+        }
+        // Burner OFF → 0 kW regardless of modulation.
+        assert_eq!(
+            sensor(&decision, "sensor.vitrocrossal_puissance_bruleur_live").value,
+            "0.0"
+        );
+        assert_eq!(
+            sensor(&decision, "sensor.vitrocrossal_allumages_derniere_heure").value,
+            "1"
+        );
+    }
+}

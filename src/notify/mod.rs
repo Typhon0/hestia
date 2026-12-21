@@ -1,0 +1,608 @@
+//! Multi-channel notifications.
+//!
+//! Routing is deliberately separate from delivery.  In particular, shadow
+//! evaluations can never reach a phone or Telegram, even when those channels
+//! are configured for normal operation.  Tests use [`RecordingNotifier`] and
+//! the pure routing inspection methods; no test needs a live service.
+
+use crate::ha::{CommandTransport, ServiceRequest};
+use async_trait::async_trait;
+use serde_json::json;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+use thiserror::Error;
+
+pub use crate::config::TelegramConfig;
+use crate::domain::types::Alert;
+pub use crate::domain::types::Severity;
+
+/// The default Home Assistant mobile notification service.
+pub const DEFAULT_NOTIFY_SERVICE: &str = "notify.mobile_app_iphone_de_loic";
+/// Alias kept explicit for callers that refer to the channel rather than the
+/// Home Assistant service name.
+pub const DEFAULT_HA_MOBILE_SERVICE: &str = DEFAULT_NOTIFY_SERVICE;
+
+/// Delivery configuration for [`Notifier`].
+///
+/// `notify_services` contains complete HA service IDs, for example
+/// `notify.mobile_app_iphone_de_loic`.  Discord and Telegram are optional.
+/// `shadow_discord` is an independent opt-in: a configured Discord webhook is
+/// not sufficient to send shadow evaluations to Discord.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NotifierConfig {
+    pub notify_services: Vec<String>,
+    pub shadow_discord: bool,
+    pub discord_webhook_url: Option<String>,
+    pub telegram: Option<TelegramConfig>,
+}
+
+impl fmt::Debug for NotifierConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NotifierConfig")
+            .field("notify_services", &self.notify_services)
+            .field("shadow_discord", &self.shadow_discord)
+            .field(
+                "discord_webhook_url",
+                &self.discord_webhook_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("telegram", &self.telegram)
+            .finish()
+    }
+}
+
+impl Default for NotifierConfig {
+    fn default() -> Self {
+        Self {
+            notify_services: vec![DEFAULT_NOTIFY_SERVICE.to_owned()],
+            shadow_discord: false,
+            discord_webhook_url: None,
+            telegram: None,
+        }
+    }
+}
+
+impl NotifierConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_notify_services<I, S>(mut self, services: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.notify_services = services.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_shadow_discord(mut self, enabled: bool) -> Self {
+        self.shadow_discord = enabled;
+        self
+    }
+
+    pub fn with_discord_webhook(mut self, url: impl Into<String>) -> Self {
+        self.discord_webhook_url = Some(url.into());
+        self
+    }
+
+    pub fn with_telegram(
+        mut self,
+        bot_token: impl Into<String>,
+        chat_id: impl Into<String>,
+    ) -> Self {
+        self.telegram = Some(TelegramConfig {
+            bot_token: bot_token.into(),
+            chat_id: chat_id.into(),
+        });
+        self
+    }
+
+    /// Whether at least one HA mobile service is configured.
+    pub fn has_ha_services(&self) -> bool {
+        !self.notify_services.is_empty()
+    }
+
+    /// Whether the Discord channel is configured.
+    pub fn has_discord(&self) -> bool {
+        self.discord_webhook_url
+            .as_ref()
+            .is_some_and(|url| !url.trim().is_empty())
+    }
+
+    /// Whether both Telegram credentials are present.
+    pub fn has_telegram(&self) -> bool {
+        self.telegram
+            .as_ref()
+            .is_some_and(|telegram| !telegram.bot_token.is_empty() && !telegram.chat_id.is_empty())
+    }
+}
+
+impl From<&crate::config::Config> for NotifierConfig {
+    fn from(config: &crate::config::Config) -> Self {
+        Self {
+            notify_services: config.notify_services.clone(),
+            shadow_discord: config.shadow_discord,
+            discord_webhook_url: config.discord_webhook_url.clone(),
+            telegram: config.telegram.clone(),
+        }
+    }
+}
+
+/// An error from one notification channel.
+///
+/// Errors intentionally contain channel and status information only.  URLs and
+/// tokens are never included, since Discord URLs and Telegram tokens are
+/// secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
+pub struct NotifyError(pub String);
+
+impl NotifyError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// Best-effort notification port used by the executor and runtime.
+#[async_trait]
+pub trait Notify: Send + Sync {
+    async fn send(&self, alert: &Alert, shadow: bool) -> Result<(), NotifyError>;
+}
+
+/// The channels selected for one alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Routing {
+    pub ha: bool,
+    pub discord: bool,
+    pub telegram: bool,
+    pub log: bool,
+}
+
+impl Routing {
+    pub const fn any(self) -> bool {
+        self.ha || self.discord || self.telegram || self.log
+    }
+}
+
+/// Select channels without performing I/O.
+///
+/// Critical and Warning use every configured HA service, Discord, and
+/// Telegram. Info uses Discord plus the structured log. Every shadow alert is
+/// log-only except for the explicit, prefixed Discord opt-in.
+pub fn route_for(config: &NotifierConfig, severity: Severity, shadow: bool) -> Routing {
+    if shadow {
+        return Routing {
+            ha: false,
+            discord: config.shadow_discord && config.has_discord(),
+            telegram: false,
+            log: true,
+        };
+    }
+
+    match severity {
+        Severity::Critical | Severity::Warning => Routing {
+            ha: config.has_ha_services(),
+            discord: config.has_discord(),
+            telegram: config.has_telegram(),
+            log: false,
+        },
+        Severity::Info => Routing {
+            ha: false,
+            discord: config.has_discord(),
+            telegram: false,
+            log: true,
+        },
+    }
+}
+
+#[derive(Clone)]
+struct HaHttpConfig {
+    base_url: String,
+    token: String,
+}
+
+/// Real multi-channel notifier.
+///
+/// HA delivery can use the same [`CommandTransport`] as the executor, or an
+/// explicitly configured HTTP base URL/token. Discord and Telegram use
+/// `reqwest`; constructing this type never performs a request.
+pub struct Notifier {
+    config: NotifierConfig,
+    ha_transport: Option<Arc<dyn CommandTransport>>,
+    ha_http: Option<HaHttpConfig>,
+    client: Option<reqwest::Client>,
+}
+
+impl fmt::Debug for Notifier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Notifier")
+            .field("config", &self.config)
+            .field(
+                "ha_transport",
+                &self.ha_transport.as_ref().map(|_| "configured"),
+            )
+            .field("ha_http", &self.ha_http.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Notifier {
+    /// Construct a notifier without opening a connection.
+    pub fn new(config: NotifierConfig) -> Self {
+        Self {
+            config,
+            ha_transport: None,
+            ha_http: None,
+            client: reqwest::Client::builder().build().ok(),
+        }
+    }
+
+    /// Construct a notifier using a HA command transport for mobile services.
+    pub fn new_with_transport(
+        config: NotifierConfig,
+        transport: Arc<dyn CommandTransport>,
+    ) -> Self {
+        Self::new(config).with_transport(transport)
+    }
+
+    /// Build from the daemon's validated configuration.
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self::new(NotifierConfig::from(config))
+    }
+
+    pub fn from_config_with_transport(
+        config: &crate::config::Config,
+        transport: Arc<dyn CommandTransport>,
+    ) -> Self {
+        Self::new_with_transport(NotifierConfig::from(config), transport)
+    }
+
+    pub fn with_transport(mut self, transport: Arc<dyn CommandTransport>) -> Self {
+        self.ha_transport = Some(transport);
+        self
+    }
+
+    pub fn with_ha_transport(self, transport: Arc<dyn CommandTransport>) -> Self {
+        self.with_transport(transport)
+    }
+
+    /// Configure direct HA REST delivery for mobile notifications.
+    pub fn with_ha_http(mut self, base_url: impl Into<String>, token: impl Into<String>) -> Self {
+        self.ha_http = Some(HaHttpConfig {
+            base_url: base_url.into(),
+            token: token.into(),
+        });
+        self
+    }
+
+    pub fn config(&self) -> &NotifierConfig {
+        &self.config
+    }
+
+    /// Inspect the route without delivering anything.
+    pub fn routing_for(&self, alert: &Alert, shadow: bool) -> Routing {
+        route_for(&self.config, alert.severity, shadow)
+    }
+
+    /// Format the Discord body, including the mandatory shadow marker.
+    pub fn discord_text(&self, alert: &Alert, shadow: bool) -> String {
+        let prefix = if shadow { "[SHADOW] " } else { "" };
+        format!("{prefix}{}\n{}", alert.title, alert.message)
+    }
+
+    /// Format the Telegram body. Shadow alerts never call this delivery path.
+    pub fn telegram_text(&self, alert: &Alert) -> String {
+        format!("{}\n{}", alert.title, alert.message)
+    }
+
+    /// Inherent delivery method so callers need not import the trait solely
+    /// for method syntax.
+    pub async fn send(&self, alert: &Alert, shadow: bool) -> Result<(), NotifyError> {
+        self.send_inner(alert, shadow).await
+    }
+
+    async fn send_inner(&self, alert: &Alert, shadow: bool) -> Result<(), NotifyError> {
+        let routing = self.routing_for(alert, shadow);
+        if routing.log {
+            tracing::info!(
+                alert.key = %alert.key,
+                alert.severity = ?alert.severity,
+                alert.title = %alert.title,
+                alert.message = %alert.message,
+                shadow,
+                "notification"
+            );
+        }
+
+        let mut first_error: Option<NotifyError> = None;
+        if routing.ha {
+            for service in &self.config.notify_services {
+                if let Err(error) = self.send_ha(service, alert).await {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if routing.discord {
+            if let Err(error) = self.send_discord(alert, shadow).await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if routing.telegram {
+            if let Err(error) = self.send_telegram(alert).await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn send_ha(&self, service_id: &str, alert: &Alert) -> Result<(), NotifyError> {
+        let (domain, service) = service_id
+            .split_once('.')
+            .ok_or_else(|| NotifyError::new(format!("invalid HA notify service `{service_id}`")))?;
+        if domain.is_empty() || service.is_empty() {
+            return Err(NotifyError::new(format!(
+                "invalid HA notify service `{service_id}`"
+            )));
+        }
+        let data = json!({
+            "title": alert.title,
+            "message": alert.message,
+        });
+
+        if let Some(transport) = &self.ha_transport {
+            return transport
+                .call_service(ServiceRequest::new(domain, service, "", data))
+                .await
+                .map_err(|error| NotifyError::new(format!("HA notification failed: {error}")));
+        }
+
+        let Some(http) = &self.ha_http else {
+            return Err(NotifyError::new(
+                "HA notification transport is not configured",
+            ));
+        };
+        let Some(client) = &self.client else {
+            return Err(NotifyError::new("HA HTTP client is unavailable"));
+        };
+        let url = format!(
+            "{}/api/services/{domain}/{service}",
+            http.base_url.trim_end_matches('/')
+        );
+        let response = client
+            .post(url)
+            .bearer_auth(&http.token)
+            .json(&data)
+            .send()
+            .await
+            .map_err(|error| http_error("HA", error))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(NotifyError::new(format!(
+                "HA notification returned HTTP {}",
+                response.status()
+            )))
+        }
+    }
+
+    async fn send_discord(&self, alert: &Alert, shadow: bool) -> Result<(), NotifyError> {
+        let Some(url) = &self.config.discord_webhook_url else {
+            return Ok(());
+        };
+        let Some(client) = &self.client else {
+            return Err(NotifyError::new("Discord HTTP client is unavailable"));
+        };
+        let response = client
+            .post(url)
+            .json(&json!({ "content": self.discord_text(alert, shadow) }))
+            .send()
+            .await
+            .map_err(|error| http_error("Discord", error))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(NotifyError::new(format!(
+                "Discord notification returned HTTP {}",
+                response.status()
+            )))
+        }
+    }
+
+    async fn send_telegram(&self, alert: &Alert) -> Result<(), NotifyError> {
+        let Some(telegram) = &self.config.telegram else {
+            return Ok(());
+        };
+        let Some(client) = &self.client else {
+            return Err(NotifyError::new("Telegram HTTP client is unavailable"));
+        };
+        // The token is necessarily part of Telegram's API URL. Never include
+        // the URL or reqwest's URL-bearing error text in logs or errors.
+        let url = format!(
+            "https://api.telegram.org/bot{}/sendMessage",
+            telegram.bot_token
+        );
+        let response = client
+            .post(url)
+            .json(&json!({
+                "chat_id": telegram.chat_id,
+                "text": self.telegram_text(alert),
+            }))
+            .send()
+            .await
+            .map_err(|error| http_error("Telegram", error))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(NotifyError::new(format!(
+                "Telegram notification returned HTTP {}",
+                response.status()
+            )))
+        }
+    }
+}
+
+#[async_trait]
+impl Notify for Notifier {
+    async fn send(&self, alert: &Alert, shadow: bool) -> Result<(), NotifyError> {
+        self.send_inner(alert, shadow).await
+    }
+}
+
+fn http_error(channel: &str, error: reqwest::Error) -> NotifyError {
+    match error.status() {
+        Some(status) => NotifyError::new(format!("{channel} notification returned HTTP {status}")),
+        None => NotifyError::new(format!("{channel} notification transport failed")),
+    }
+}
+
+/// A cloneable, in-memory `Notify` implementation for deterministic tests.
+/// Clones share the same recording buffer.
+#[derive(Debug, Clone, Default)]
+pub struct RecordingNotifier {
+    pub sent: Arc<Mutex<Vec<(Alert, bool)>>>,
+}
+
+impl RecordingNotifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sent(&self) -> Vec<(Alert, bool)> {
+        lock_mutex(&self.sent).clone()
+    }
+
+    pub fn records(&self) -> Vec<(Alert, bool)> {
+        self.sent()
+    }
+
+    pub fn len(&self) -> usize {
+        lock_mutex(&self.sent).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        lock_mutex(&self.sent).is_empty()
+    }
+
+    pub fn clear(&self) {
+        lock_mutex(&self.sent).clear();
+    }
+
+    pub async fn send(&self, alert: &Alert, shadow: bool) -> Result<(), NotifyError> {
+        lock_mutex(&self.sent).push((alert.clone(), shadow));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Notify for RecordingNotifier {
+    async fn send(&self, alert: &Alert, shadow: bool) -> Result<(), NotifyError> {
+        RecordingNotifier::send(self, alert, shadow).await
+    }
+}
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::types::Alert;
+
+    fn alert(severity: Severity) -> Alert {
+        Alert::new("test_alert", severity, "Test title", "Test message")
+    }
+
+    fn configured() -> NotifierConfig {
+        NotifierConfig {
+            notify_services: vec![
+                "notify.mobile_app_iphone_de_loic".to_owned(),
+                "notify.mobile_app_second_phone".to_owned(),
+            ],
+            shadow_discord: true,
+            discord_webhook_url: Some("https://example.invalid/discord".to_owned()),
+            telegram: Some(TelegramConfig {
+                bot_token: "test-token".to_owned(),
+                chat_id: "42".to_owned(),
+            }),
+        }
+    }
+
+    #[test]
+    fn routes_critical_warning_info_and_shadow_without_network() {
+        let notifier = Notifier::new(configured());
+
+        let critical = notifier.routing_for(&alert(Severity::Critical), false);
+        assert!(critical.ha);
+        assert!(critical.discord);
+        assert!(critical.telegram);
+        assert!(!critical.log);
+
+        let warning = notifier.routing_for(&alert(Severity::Warning), false);
+        assert!(warning.ha);
+        assert!(warning.discord);
+        assert!(warning.telegram);
+        assert!(!warning.log);
+
+        let info = notifier.routing_for(&alert(Severity::Info), false);
+        assert!(!info.ha);
+        assert!(info.discord);
+        assert!(!info.telegram);
+        assert!(info.log);
+
+        let shadow = notifier.routing_for(&alert(Severity::Critical), true);
+        assert!(!shadow.ha);
+        assert!(shadow.discord);
+        assert!(!shadow.telegram);
+        assert!(shadow.log);
+        assert!(notifier
+            .discord_text(&alert(Severity::Critical), true)
+            .starts_with("[SHADOW]"));
+    }
+
+    #[test]
+    fn shadow_never_routes_to_iphone_or_telegram_even_when_discord_is_disabled() {
+        let mut config = configured();
+        config.shadow_discord = false;
+        let notifier = Notifier::new(config);
+        for severity in [Severity::Info, Severity::Warning, Severity::Critical] {
+            let route = notifier.routing_for(&alert(severity), true);
+            assert!(!route.ha);
+            assert!(!route.discord);
+            assert!(!route.telegram);
+            assert!(route.log);
+        }
+    }
+
+    #[tokio::test]
+    async fn recording_notifier_captures_alerts_and_shadow_flags() {
+        let recorder = RecordingNotifier::default();
+        recorder
+            .send(&alert(Severity::Warning), false)
+            .await
+            .unwrap();
+        recorder.send(&alert(Severity::Info), true).await.unwrap();
+
+        let sent = recorder.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0.severity, Severity::Warning);
+        assert!(!sent[0].1);
+        assert_eq!(sent[1].0.severity, Severity::Info);
+        assert!(sent[1].1);
+    }
+}

@@ -1,0 +1,807 @@
+//! Environment-driven configuration for the `hestiad` daemon.
+//!
+//! [`Config::from_env`] reads the process environment; [`Config::from_lookup`]
+//! reads through a caller-supplied lookup so tests stay hermetic. Every value
+//! is validated at construction, and every secret is redacted from the
+//! `Debug` implementation.
+//!
+//! Recognized keys:
+//!
+//! | Key | Meaning | Default |
+//! | --- | --- | --- |
+//! | `HA_URL` | Home Assistant base URL (http/https, required) | — |
+//! | `HA_WS_URL` | Home Assistant websocket URL (ws/wss) | derived from `HA_URL` |
+//! | `HA_TOKEN` | Home Assistant long-lived token (required, secret) | — |
+//! | `MQTT_HOST` | MQTT broker host (required) | — |
+//! | `MQTT_PORT` | MQTT broker port | 1883 |
+//! | `MQTT_USER` | MQTT username (secret) | unset |
+//! | `MQTT_PASS` (or `MQTT_PASSWORD`) | MQTT password (secret) | unset |
+//! | `MQTT_TLS` | enable rustls for MQTT | false |
+//! | `HESTIA_SQLITE_PATH` | SQLite database path | `hestia.db` |
+//! | `HESTIA_CONTROL_DOMAINS` | comma-separated control domains, or `none` | none |
+//! | `HESTIA_PUBLISH_SHADOW_PREFIX` | boolean enabling the `hestia_shadow_` namespace | false |
+//! | `HESTIA_IN_FLIGHT_TTL_S` | in-flight command TTL, 90..=120 seconds | 105 |
+//! | `HESTIA_VICARE_TARGET_SERVICE` | HA service setting the ViCare target | `number` |
+//! | `HESTIA_MAX_VICARE_WRITES_PER_DAY` | daily ViCare request quota | 200 |
+//! | `DISCORD_WEBHOOK_URL` | Discord webhook URL (secret) | unset |
+//! | `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` | Telegram notifier pair (token secret) | unset |
+//! | `HESTIA_PUITS_NORMAL_ENABLED` | enable the "puits normal" installation mode | false |
+//! | `HESTIA_CORRECTED_METRICS` | use corrected metrics | true |
+
+use crate::domain::model::DomainConfig;
+use crate::domain::types::{ControlDomain, ParseControlDomainError};
+use std::collections::BTreeSet;
+use std::env;
+use std::fmt;
+use thiserror::Error;
+use url::Url;
+
+const KEY_HA_URL: &str = "HA_URL";
+const KEY_HA_WS_URL: &str = "HA_WS_URL";
+const KEY_HA_TOKEN: &str = "HA_TOKEN";
+const KEY_MQTT_HOST: &str = "MQTT_HOST";
+const KEY_MQTT_PORT: &str = "MQTT_PORT";
+const KEY_MQTT_USER: &str = "MQTT_USER";
+const KEY_MQTT_PASS: &str = "MQTT_PASS";
+const KEY_MQTT_PASSWORD_ALIAS: &str = "MQTT_PASSWORD";
+const KEY_MQTT_TLS: &str = "MQTT_TLS";
+const KEY_SQLITE_PATH: &str = "HESTIA_SQLITE_PATH";
+const KEY_CONTROL_DOMAINS: &str = "HESTIA_CONTROL_DOMAINS";
+const KEY_SHADOW_PREFIX: &str = "HESTIA_PUBLISH_SHADOW_PREFIX";
+const KEY_IN_FLIGHT_TTL_S: &str = "HESTIA_IN_FLIGHT_TTL_S";
+const KEY_VICARE_TARGET_SERVICE: &str = "HESTIA_VICARE_TARGET_SERVICE";
+const KEY_DAILY_QUOTA: &str = "HESTIA_MAX_VICARE_WRITES_PER_DAY";
+const KEY_NOTIFY_SERVICES: &str = "HESTIA_NOTIFY_SERVICES";
+const KEY_SHADOW_DISCORD: &str = "HESTIA_SHADOW_DISCORD";
+const KEY_DISCORD_WEBHOOK_URL: &str = "DISCORD_WEBHOOK_URL";
+const KEY_TELEGRAM_BOT_TOKEN: &str = "TELEGRAM_BOT_TOKEN";
+const KEY_TELEGRAM_CHAT_ID: &str = "TELEGRAM_CHAT_ID";
+const KEY_PUITS_NORMAL: &str = "HESTIA_PUITS_NORMAL_ENABLED";
+const KEY_CORRECTED_METRICS: &str = "HESTIA_CORRECTED_METRICS";
+const KEY_TIMEZONE: &str = "HESTIA_TZ";
+
+pub const DEFAULT_MQTT_PORT: u16 = 1883;
+pub const DEFAULT_IN_FLIGHT_TTL_S: u64 = 105;
+pub const IN_FLIGHT_TTL_MIN_S: u64 = 90;
+pub const IN_FLIGHT_TTL_MAX_S: u64 = 120;
+pub const DEFAULT_DAILY_QUOTA: u32 = 200;
+pub const DEFAULT_SQLITE_PATH: &str = "hestia.db";
+pub const DEFAULT_SHADOW_PREFIX: &str = "hestia_shadow_";
+pub const DEFAULT_VICARE_TARGET_SERVICE: &str = "number";
+pub const DEFAULT_NOTIFY_SERVICE: &str = "notify.mobile_app_iphone_de_loic";
+pub const DEFAULT_TIMEZONE: &str = "Europe/Paris";
+
+/// Marker printed in place of every secret in `Debug` output.
+const REDACTED: &str = "<redacted>";
+
+/// Telegram notifier credentials. The bot token is always redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TelegramConfig {
+    pub bot_token: String,
+    pub chat_id: String,
+}
+
+impl fmt::Debug for TelegramConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TelegramConfig")
+            .field("bot_token", &REDACTED)
+            .field("chat_id", &self.chat_id)
+            .finish()
+    }
+}
+
+/// Fully validated daemon configuration.
+///
+/// URL fields hold the trimmed, validated value; secret fields hold the raw
+/// value verbatim. `Debug` never prints a secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Config {
+    pub ha_url: String,
+    pub ha_ws_url: String,
+    pub ha_token: String,
+    pub mqtt_host: String,
+    pub mqtt_port: u16,
+    pub mqtt_username: Option<String>,
+    pub mqtt_password: Option<String>,
+    pub mqtt_tls: bool,
+    pub sqlite_path: String,
+    pub timezone: String,
+    pub control_domains: BTreeSet<ControlDomain>,
+    pub shadow_prefix: String,
+    pub publish_shadow_prefix: bool,
+    pub in_flight_ttl_s: u64,
+    pub vicare_target_service: String,
+    pub daily_quota: u32,
+    pub notify_services: Vec<String>,
+    pub shadow_discord: bool,
+    pub discord_webhook_url: Option<String>,
+    pub telegram: Option<TelegramConfig>,
+    pub puits_normal_enabled: bool,
+    pub corrected_metrics: bool,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Config")
+            .field("ha_url", &self.ha_url)
+            .field("ha_ws_url", &self.ha_ws_url)
+            .field("ha_token", &REDACTED)
+            .field("mqtt_host", &self.mqtt_host)
+            .field("mqtt_port", &self.mqtt_port)
+            .field("mqtt_tls", &self.mqtt_tls)
+            .field(
+                "mqtt_username",
+                &self.mqtt_username.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "mqtt_password",
+                &self.mqtt_password.as_ref().map(|_| REDACTED),
+            )
+            .field("sqlite_path", &self.sqlite_path)
+            .field("timezone", &self.timezone)
+            .field("control_domains", &self.control_domains)
+            .field("shadow_prefix", &self.shadow_prefix)
+            .field("publish_shadow_prefix", &self.publish_shadow_prefix)
+            .field("in_flight_ttl_s", &self.in_flight_ttl_s)
+            .field("vicare_target_service", &self.vicare_target_service)
+            .field("daily_quota", &self.daily_quota)
+            .field("notify_services", &self.notify_services)
+            .field("shadow_discord", &self.shadow_discord)
+            .field(
+                "discord_webhook_url",
+                &self.discord_webhook_url.as_ref().map(|_| REDACTED),
+            )
+            .field("telegram", &self.telegram)
+            .field("puits_normal_enabled", &self.puits_normal_enabled)
+            .field("corrected_metrics", &self.corrected_metrics)
+            .finish()
+    }
+}
+
+/// A configuration error. Every variant names the offending key.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ConfigError {
+    #[error("missing required environment variable {0}")]
+    Missing(&'static str),
+    #[error("environment variable {0} must not be empty")]
+    Empty(&'static str),
+    #[error("invalid value for {0}: {1}")]
+    InvalidValue(&'static str, String),
+    #[error("invalid URL in {0}: {1}")]
+    InvalidUrl(&'static str, String),
+    #[error("{0} and {1} must be set together")]
+    IncompletePair(&'static str, &'static str),
+    #[error("invalid control domains: {0}")]
+    ControlDomains(#[from] ParseControlDomainError),
+}
+
+impl Config {
+    /// Load configuration from the process environment.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    /// Load configuration through a lookup called once per recognized key.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let ha_url_raw = required(&get, KEY_HA_URL)?;
+        let ha_url_parsed = parse_url(KEY_HA_URL, &ha_url_raw, &["http", "https"])?;
+        let ha_url = ha_url_raw.trim().to_owned();
+        let ha_ws_url = match optional(&get, KEY_HA_WS_URL) {
+            Some(raw) => {
+                parse_url(KEY_HA_WS_URL, &raw, &["ws", "wss"])?;
+                raw
+            }
+            None => derive_ws_url(&ha_url_parsed)?,
+        };
+        let ha_token = required(&get, KEY_HA_TOKEN)?;
+
+        let mqtt_host = required(&get, KEY_MQTT_HOST)?.trim().to_owned();
+        let mqtt_port = parse_mqtt_port(&get)?;
+        let mqtt_username = optional_secret(&get, KEY_MQTT_USER);
+        let mqtt_password = optional_secret(&get, KEY_MQTT_PASS)
+            .or_else(|| optional_secret(&get, KEY_MQTT_PASSWORD_ALIAS));
+        let mqtt_tls = parse_bool(&get, KEY_MQTT_TLS, false)?;
+
+        let sqlite_path =
+            optional(&get, KEY_SQLITE_PATH).unwrap_or_else(|| DEFAULT_SQLITE_PATH.to_owned());
+        let timezone = optional(&get, KEY_TIMEZONE).unwrap_or_else(|| DEFAULT_TIMEZONE.to_owned());
+        if timezone != DEFAULT_TIMEZONE {
+            return Err(ConfigError::InvalidValue(
+                KEY_TIMEZONE,
+                format!("only {DEFAULT_TIMEZONE} is supported"),
+            ));
+        }
+        let control_domains = match optional(&get, KEY_CONTROL_DOMAINS) {
+            Some(raw) => ControlDomain::parse_set(&raw)?,
+            None => BTreeSet::new(),
+        };
+        let shadow_prefix = DEFAULT_SHADOW_PREFIX.to_owned();
+        let publish_shadow_prefix = parse_bool(&get, KEY_SHADOW_PREFIX, false)?;
+        let in_flight_ttl_s = parse_in_flight_ttl(&get)?;
+        let vicare_target_service = parse_vicare_target_service(&get)?;
+        let daily_quota = parse_daily_quota(&get)?;
+        let notify_services = parse_notify_services(&get);
+        let shadow_discord = parse_bool(&get, KEY_SHADOW_DISCORD, false)?;
+
+        let discord_webhook_url = match optional(&get, KEY_DISCORD_WEBHOOK_URL) {
+            Some(raw) => {
+                parse_url(KEY_DISCORD_WEBHOOK_URL, &raw, &["http", "https"])?;
+                Some(raw)
+            }
+            None => None,
+        };
+        let telegram = parse_telegram(&get)?;
+
+        let puits_normal_enabled = parse_bool(&get, KEY_PUITS_NORMAL, false)?;
+        let corrected_metrics = parse_bool(&get, KEY_CORRECTED_METRICS, true)?;
+
+        Ok(Self {
+            ha_url,
+            ha_ws_url,
+            ha_token,
+            mqtt_host,
+            mqtt_port,
+            mqtt_username,
+            mqtt_password,
+            mqtt_tls,
+            sqlite_path,
+            timezone,
+            control_domains,
+            shadow_prefix,
+            publish_shadow_prefix,
+            in_flight_ttl_s,
+            vicare_target_service,
+            daily_quota,
+            notify_services,
+            shadow_discord,
+            discord_webhook_url,
+            telegram,
+            puits_normal_enabled,
+            corrected_metrics,
+        })
+    }
+
+    /// Maximum number of billable ViCare writes allowed per Paris calendar day.
+    pub const fn max_vicare_writes_per_day(&self) -> u32 {
+        self.daily_quota
+    }
+
+    /// The installation-property subset consumed by the pure domain engine.
+    pub fn domain_config(&self) -> DomainConfig {
+        DomainConfig {
+            puits_normal_enabled: self.puits_normal_enabled,
+            corrected_metrics: self.corrected_metrics,
+            control_domains: self.control_domains.clone(),
+        }
+    }
+}
+
+/// Required value, kept verbatim (secrets must not be altered); rejected when
+/// missing or whitespace-only.
+fn required(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &'static str,
+) -> Result<String, ConfigError> {
+    match get(key) {
+        None => Err(ConfigError::Missing(key)),
+        Some(value) if value.trim().is_empty() => Err(ConfigError::Empty(key)),
+        Some(value) => Ok(value),
+    }
+}
+
+/// Optional non-secret value: trimmed, whitespace-only treated as unset.
+fn optional(get: &impl Fn(&str) -> Option<String>, key: &'static str) -> Option<String> {
+    match get(key) {
+        Some(value) if !value.trim().is_empty() => Some(value.trim().to_owned()),
+        _ => None,
+    }
+}
+
+/// Optional secret value: kept verbatim, whitespace-only treated as unset.
+fn optional_secret(get: &impl Fn(&str) -> Option<String>, key: &'static str) -> Option<String> {
+    match get(key) {
+        Some(value) if !value.trim().is_empty() => Some(value),
+        _ => None,
+    }
+}
+
+/// Parse and validate a URL against an allow-list of schemes. URLs embedding
+/// credentials are rejected so secrets never leak into logs or `Debug` output.
+fn parse_url(key: &'static str, raw: &str, schemes: &[&str]) -> Result<Url, ConfigError> {
+    let url =
+        Url::parse(raw.trim()).map_err(|error| ConfigError::InvalidUrl(key, error.to_string()))?;
+    if !schemes.contains(&url.scheme()) {
+        return Err(ConfigError::InvalidUrl(
+            key,
+            format!("scheme `{}` is not allowed", url.scheme()),
+        ));
+    }
+    if url.host_str().is_none() {
+        return Err(ConfigError::InvalidUrl(key, "missing host".to_owned()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ConfigError::InvalidUrl(
+            key,
+            "embedded credentials are not allowed; use the dedicated secret variables".to_owned(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Derive the Home Assistant websocket URL (`/api/websocket`) from the base
+/// URL, mapping http -> ws and https -> wss.
+fn derive_ws_url(ha_url: &Url) -> Result<String, ConfigError> {
+    let scheme = match ha_url.scheme() {
+        "http" => "ws",
+        "https" => "wss",
+        other => {
+            return Err(ConfigError::InvalidUrl(
+                KEY_HA_URL,
+                format!("cannot derive a websocket URL from scheme `{other}`"),
+            ))
+        }
+    };
+    let mut ws_url = ha_url.clone();
+    ws_url.set_scheme(scheme).map_err(|_| {
+        ConfigError::InvalidUrl(KEY_HA_URL, "cannot derive a websocket URL".to_owned())
+    })?;
+    let base_path = ha_url.path().trim_end_matches('/');
+    ws_url.set_path(&format!("{base_path}/api/websocket"));
+    ws_url.set_query(None);
+    ws_url.set_fragment(None);
+    Ok(ws_url.to_string())
+}
+
+fn parse_mqtt_port(get: &impl Fn(&str) -> Option<String>) -> Result<u16, ConfigError> {
+    match optional(get, KEY_MQTT_PORT) {
+        None => Ok(DEFAULT_MQTT_PORT),
+        Some(raw) => {
+            let port = raw.parse::<u16>().map_err(|_| {
+                ConfigError::InvalidValue(KEY_MQTT_PORT, format!("`{raw}` is not a valid TCP port"))
+            })?;
+            if port == 0 {
+                return Err(ConfigError::InvalidValue(
+                    KEY_MQTT_PORT,
+                    "port 0 is not connectable".to_owned(),
+                ));
+            }
+            Ok(port)
+        }
+    }
+}
+
+fn parse_in_flight_ttl(get: &impl Fn(&str) -> Option<String>) -> Result<u64, ConfigError> {
+    match optional(get, KEY_IN_FLIGHT_TTL_S) {
+        None => Ok(DEFAULT_IN_FLIGHT_TTL_S),
+        Some(raw) => {
+            let ttl = raw.parse::<u64>().map_err(|_| {
+                ConfigError::InvalidValue(
+                    KEY_IN_FLIGHT_TTL_S,
+                    format!("`{raw}` is not an integer number of seconds"),
+                )
+            })?;
+            if !(IN_FLIGHT_TTL_MIN_S..=IN_FLIGHT_TTL_MAX_S).contains(&ttl) {
+                return Err(ConfigError::InvalidValue(
+                    KEY_IN_FLIGHT_TTL_S,
+                    format!(
+                        "must be within {IN_FLIGHT_TTL_MIN_S}..={IN_FLIGHT_TTL_MAX_S}, got {ttl}"
+                    ),
+                ));
+            }
+            Ok(ttl)
+        }
+    }
+}
+
+fn parse_vicare_target_service(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<String, ConfigError> {
+    match optional(get, KEY_VICARE_TARGET_SERVICE) {
+        None => Ok(DEFAULT_VICARE_TARGET_SERVICE.to_owned()),
+        Some(raw) if raw == "number" || raw == "entity" => Ok(raw),
+        Some(raw) => Err(ConfigError::InvalidValue(
+            KEY_VICARE_TARGET_SERVICE,
+            format!("expected `number` or `entity`, got `{raw}`"),
+        )),
+    }
+}
+
+fn parse_notify_services(get: &impl Fn(&str) -> Option<String>) -> Vec<String> {
+    match optional(get, KEY_NOTIFY_SERVICES) {
+        None => vec![DEFAULT_NOTIFY_SERVICE.to_owned()],
+        Some(raw) => {
+            let services: Vec<String> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|service| !service.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if services.is_empty() {
+                vec![DEFAULT_NOTIFY_SERVICE.to_owned()]
+            } else {
+                services
+            }
+        }
+    }
+}
+
+fn parse_daily_quota(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    match optional(get, KEY_DAILY_QUOTA) {
+        None => Ok(DEFAULT_DAILY_QUOTA),
+        Some(raw) => {
+            let quota = raw.parse::<u32>().map_err(|_| {
+                ConfigError::InvalidValue(KEY_DAILY_QUOTA, format!("`{raw}` is not an integer"))
+            })?;
+            if quota == 0 {
+                return Err(ConfigError::InvalidValue(
+                    KEY_DAILY_QUOTA,
+                    "quota must be greater than zero".to_owned(),
+                ));
+            }
+            Ok(quota)
+        }
+    }
+}
+
+fn parse_bool(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &'static str,
+    default: bool,
+) -> Result<bool, ConfigError> {
+    match optional(get, key) {
+        None => Ok(default),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(ConfigError::InvalidValue(
+                key,
+                format!("`{raw}` is not a boolean"),
+            )),
+        },
+    }
+}
+
+fn parse_telegram(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<TelegramConfig>, ConfigError> {
+    let bot_token = optional_secret(get, KEY_TELEGRAM_BOT_TOKEN);
+    let chat_id = optional(get, KEY_TELEGRAM_CHAT_ID);
+    match (bot_token, chat_id) {
+        (None, None) => Ok(None),
+        (Some(bot_token), Some(chat_id)) => Ok(Some(TelegramConfig { bot_token, chat_id })),
+        _ => Err(ConfigError::IncompletePair(
+            KEY_TELEGRAM_BOT_TOKEN,
+            KEY_TELEGRAM_CHAT_ID,
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(candidate, _)| *candidate == key)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    const MINIMAL: &[(&str, &str)] = &[
+        ("HA_URL", "http://127.0.0.1:8123"),
+        ("HA_TOKEN", "token"),
+        ("MQTT_HOST", "127.0.0.1"),
+    ];
+
+    #[test]
+    fn minimal_config_uses_documented_defaults() {
+        let config = Config::from_lookup(lookup(MINIMAL)).unwrap();
+        assert_eq!(config.ha_url, "http://127.0.0.1:8123");
+        assert_eq!(config.ha_ws_url, "ws://127.0.0.1:8123/api/websocket");
+        assert_eq!(config.ha_token, "token");
+        assert_eq!(config.mqtt_host, "127.0.0.1");
+        assert_eq!(config.mqtt_port, DEFAULT_MQTT_PORT);
+        assert_eq!(config.mqtt_username, None);
+        assert_eq!(config.mqtt_password, None);
+        assert_eq!(config.sqlite_path, DEFAULT_SQLITE_PATH);
+        assert!(config.control_domains.is_empty());
+        assert_eq!(config.shadow_prefix, DEFAULT_SHADOW_PREFIX);
+        assert_eq!(config.in_flight_ttl_s, 105);
+        assert_eq!(config.vicare_target_service, DEFAULT_VICARE_TARGET_SERVICE);
+        assert_eq!(config.daily_quota, 200);
+        assert_eq!(config.discord_webhook_url, None);
+        assert_eq!(config.telegram, None);
+        assert!(!config.puits_normal_enabled);
+        assert!(config.corrected_metrics);
+    }
+
+    #[test]
+    fn https_base_url_derives_a_wss_websocket_url() {
+        let pairs = [
+            ("HA_URL", "https://ha.example.com"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(config.ha_ws_url, "wss://ha.example.com/api/websocket");
+    }
+
+    #[test]
+    fn explicit_ws_url_is_validated_and_kept() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_WS_URL", "wss://ws.example.com/api/websocket"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(config.ha_ws_url, "wss://ws.example.com/api/websocket");
+
+        let bad = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_WS_URL", "http://ws.example.com/api/websocket"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+        ];
+        assert!(matches!(
+            Config::from_lookup(lookup(&bad)),
+            Err(ConfigError::InvalidUrl(KEY_HA_WS_URL, _))
+        ));
+    }
+
+    #[test]
+    fn missing_or_empty_required_values_are_rejected() {
+        assert_eq!(
+            Config::from_lookup(lookup(&[])),
+            Err(ConfigError::Missing(KEY_HA_URL))
+        );
+        let no_token = [("HA_URL", "http://127.0.0.1:8123"), ("MQTT_HOST", "broker")];
+        assert_eq!(
+            Config::from_lookup(lookup(&no_token)),
+            Err(ConfigError::Missing(KEY_HA_TOKEN))
+        );
+        let blank_token = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "   "),
+            ("MQTT_HOST", "broker"),
+        ];
+        assert_eq!(
+            Config::from_lookup(lookup(&blank_token)),
+            Err(ConfigError::Empty(KEY_HA_TOKEN))
+        );
+        let no_host = [("HA_URL", "http://127.0.0.1:8123"), ("HA_TOKEN", "token")];
+        assert_eq!(
+            Config::from_lookup(lookup(&no_host)),
+            Err(ConfigError::Missing(KEY_MQTT_HOST))
+        );
+    }
+
+    #[test]
+    fn invalid_urls_are_rejected() {
+        for bad_url in [
+            "not-a-url",
+            "ftp://127.0.0.1:8123",
+            "http://user:pass@127.0.0.1:8123",
+            "http://",
+        ] {
+            let pairs = [
+                ("HA_URL", bad_url),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+            ];
+            assert!(
+                matches!(
+                    Config::from_lookup(lookup(&pairs)),
+                    Err(ConfigError::InvalidUrl(KEY_HA_URL, _))
+                ),
+                "expected {bad_url} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn in_flight_ttl_bounds_are_enforced() {
+        for (raw, expected) in [("90", 90), ("105", 105), ("120", 120)] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_IN_FLIGHT_TTL_S", raw),
+            ];
+            let config = Config::from_lookup(lookup(&pairs)).unwrap();
+            assert_eq!(config.in_flight_ttl_s, expected);
+        }
+        for raw in ["89", "121", "0", "abc", "10.5"] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_IN_FLIGHT_TTL_S", raw),
+            ];
+            assert!(
+                matches!(
+                    Config::from_lookup(lookup(&pairs)),
+                    Err(ConfigError::InvalidValue(KEY_IN_FLIGHT_TTL_S, _))
+                ),
+                "expected TTL {raw} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn control_domains_are_parsed_and_validated() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_CONTROL_DOMAINS", "heating, trv"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(
+            config.control_domains,
+            BTreeSet::from([ControlDomain::Heating, ControlDomain::Trv])
+        );
+
+        let none = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_CONTROL_DOMAINS", "none"),
+        ];
+        assert!(Config::from_lookup(lookup(&none))
+            .unwrap()
+            .control_domains
+            .is_empty());
+
+        let bogus = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_CONTROL_DOMAINS", "heating,bogus"),
+        ];
+        assert!(matches!(
+            Config::from_lookup(lookup(&bogus)),
+            Err(ConfigError::ControlDomains(_))
+        ));
+    }
+
+    #[test]
+    fn telegram_pair_must_be_complete() {
+        let token_only = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+        ];
+        assert_eq!(
+            Config::from_lookup(lookup(&token_only)),
+            Err(ConfigError::IncompletePair(
+                KEY_TELEGRAM_BOT_TOKEN,
+                KEY_TELEGRAM_CHAT_ID
+            ))
+        );
+        let chat_only = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("TELEGRAM_CHAT_ID", "42"),
+        ];
+        assert_eq!(
+            Config::from_lookup(lookup(&chat_only)),
+            Err(ConfigError::IncompletePair(
+                KEY_TELEGRAM_BOT_TOKEN,
+                KEY_TELEGRAM_CHAT_ID
+            ))
+        );
+        let both = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_CHAT_ID", "42"),
+        ];
+        let config = Config::from_lookup(lookup(&both)).unwrap();
+        assert_eq!(
+            config.telegram,
+            Some(TelegramConfig {
+                bot_token: "telegram-token".to_owned(),
+                chat_id: "42".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn mqtt_port_and_booleans_are_validated() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("MQTT_PORT", "8883"),
+            ("HESTIA_PUITS_NORMAL_ENABLED", "yes"),
+            ("HESTIA_CORRECTED_METRICS", "0"),
+            ("HESTIA_MAX_VICARE_WRITES_PER_DAY", "450"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(config.mqtt_port, 8883);
+        assert!(config.puits_normal_enabled);
+        assert!(!config.corrected_metrics);
+        assert_eq!(config.daily_quota, 450);
+
+        for (key, raw) in [
+            (KEY_MQTT_PORT, "0"),
+            (KEY_MQTT_PORT, "70000"),
+            (KEY_MQTT_PORT, "abc"),
+            (KEY_PUITS_NORMAL, "maybe"),
+            (KEY_CORRECTED_METRICS, "2"),
+            (KEY_DAILY_QUOTA, "-1"),
+        ] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                (key, raw),
+            ];
+            assert!(
+                matches!(
+                    Config::from_lookup(lookup(&pairs)),
+                    Err(ConfigError::InvalidValue(_, _))
+                ),
+                "expected {key}={raw} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_redacts_every_secret() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "ha-token-value"),
+            ("MQTT_HOST", "broker"),
+            ("MQTT_USER", "mqtt-user-value"),
+            ("MQTT_PASS", "mqtt-pass-value"),
+            (
+                "DISCORD_WEBHOOK_URL",
+                "https://example.invalid/webhook/secret",
+            ),
+            ("TELEGRAM_BOT_TOKEN", "telegram-token-value"),
+            ("TELEGRAM_CHAT_ID", "42"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        let debug = format!("{config:?}");
+        for secret in [
+            "ha-token-value",
+            "mqtt-user-value",
+            "mqtt-pass-value",
+            "example.invalid/webhook",
+            "telegram-token-value",
+        ] {
+            assert!(!debug.contains(secret), "debug leaked {secret}: {debug}");
+        }
+        assert!(debug.contains(REDACTED));
+        // Non-secret fields remain visible for operators.
+        assert!(debug.contains("http://127.0.0.1:8123"));
+        assert!(debug.contains("broker"));
+        assert!(debug.contains("42"));
+    }
+
+    #[test]
+    fn domain_config_mirrors_the_installation_properties() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_CONTROL_DOMAINS", "ecs"),
+            ("HESTIA_PUITS_NORMAL_ENABLED", "true"),
+            ("HESTIA_CORRECTED_METRICS", "false"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        let domain = config.domain_config();
+        assert!(domain.puits_normal_enabled);
+        assert!(!domain.corrected_metrics);
+        assert_eq!(domain.control_domains, BTreeSet::from([ControlDomain::Ecs]));
+    }
+}

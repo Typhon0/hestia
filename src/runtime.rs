@@ -1,0 +1,2599 @@
+//! Async runtime wiring for `hestiad`.
+//!
+//! The domain engine is pure. This module owns the network/event loop and the
+//! actor-backed persistence boundary; a MQTT failure is logged and never
+//! allowed to interrupt WS heating control or the WS heartbeat.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, TimeZone, Timelike, Utc};
+use chrono_tz::Europe::Paris;
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::clock::{paris_date, paris_datetime, Clock, SystemClock};
+use crate::config::Config;
+use crate::domain::engine::{self, EngineOutput};
+use crate::domain::model::{EngineState, WorldSnapshot};
+use crate::domain::telemetry;
+use crate::domain::types::{
+    BinaryInterval, DailyEnergy, DomainEvent, IntervalKind, SensorReading, SensorValue, TempSample,
+};
+use crate::ha::decoder::{self, HaState};
+use crate::ha::executor::{Executor, Outcome};
+use crate::ha::publisher::{
+    MqttDiscoveryPublisher, PublishError, SensorDefinition, StatePublisher,
+};
+use crate::ha::rest_client::{HaStateHistoryPoint, RestClient};
+use crate::ha::ws_client::{HaEvent, WsClient};
+use crate::ha::{CommandTransport, ServiceRequest};
+use crate::notify::Notifier;
+use crate::store::queries::WINDOW_24H_MS;
+use crate::store::sqlite::ShadowDiffEntry;
+use crate::store::{NewActionLog, StoreActor};
+
+const ENGINE_STATE_KEY: &str = "engine_state";
+const TRV_LOCK_KEY: &str = "trv_blocked_lock";
+const HEARTBEAT_ENTITY: &str = "input_datetime.hestia_heartbeat";
+const HEARTBEAT_SENSOR: &str = "sensor.hestia_heartbeat";
+const OUTSIDE_TEMPERATURE_ENTITY: &str = "sensor.vitrocrossal_300_cu3a_outside_temperature";
+const BURNER_ENTITY: &str = "binary_sensor.vitrocrossal_300_cu3a_burner";
+const DHW_CHARGING_ENTITY: &str = "binary_sensor.vitrocrossal_300_cu3a_dhw_charging";
+const TICK_S: u64 = 60;
+
+#[derive(Default)]
+struct HistorySeed {
+    outside_ok: bool,
+    binary_ok: bool,
+    outside: Vec<HaStateHistoryPoint>,
+    binary: Vec<HaStateHistoryPoint>,
+}
+
+#[derive(Default)]
+struct SeedSummary {
+    temp_samples: usize,
+    intervals: usize,
+    daily_rows: usize,
+    first_charge_done_latched: bool,
+}
+
+/// Run the daemon until SIGINT or SIGTERM. No network is opened by config
+/// validation or by any of the offline subcommands below.
+pub async fn run(config: Config) -> Result<()> {
+    let mut daemon = Daemon::new(config).await?;
+    let publisher = daemon.publisher.clone();
+    let mqtt_task = tokio::spawn(async move { publisher.run().await });
+    let result = daemon.event_loop().await;
+    let cleanup = daemon.shutdown(mqtt_task).await;
+    match (result, cleanup) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// One-shot helper seed. Existing SQLite state, especially an active boost,
+/// is loaded first and is never replaced by a boot-time default.
+pub async fn seed_from_ha(config: Config) -> Result<()> {
+    let ws = WsClient::new(config.ha_ws_url.clone(), config.ha_token.clone());
+    ws.connect().await.context("HA websocket seed connection")?;
+    let result = async {
+        let states = ws.get_states().await.context("HA seed get_states")?;
+        let snapshot = decoder::snapshot_from_states(&states);
+        let store = StoreActor::open(&config.sqlite_path).context("open seed store")?;
+        let now = SystemClock.now_ms();
+        let mut state = load_state(&store, now).await?;
+        state.observe_ha_transitions(&snapshot);
+
+        let rest = RestClient::new(config.ha_url.clone(), config.ha_token.clone());
+        let end_iso = format_timestamp(now)?;
+        let mut history = HistorySeed::default();
+        let outside_start_iso = format_timestamp(now.saturating_sub(WINDOW_24H_MS))?;
+        match rest
+            .get_history_period(
+                &outside_start_iso,
+                &end_iso,
+                &[OUTSIDE_TEMPERATURE_ENTITY],
+            )
+            .await
+        {
+            Ok(groups) => {
+                history.outside_ok = true;
+                history.outside = groups.into_iter().flatten().collect();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "outside history unavailable; using current sample");
+            }
+        }
+
+        let binary_start_iso = format_timestamp(seed_window_start_ms(now)?)?;
+        match rest
+            .get_history_period(
+                &binary_start_iso,
+                &end_iso,
+                &[BURNER_ENTITY, DHW_CHARGING_ENTITY],
+            )
+            .await
+        {
+            Ok(groups) => {
+                history.binary_ok = true;
+                history.binary = groups.into_iter().flatten().collect();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "binary history unavailable; using official daily fallbacks");
+            }
+        }
+
+        let summary = apply_history_seed(&store, &mut state, &snapshot, &history, now).await?;
+        println!(
+            "seed-from-ha: temp_samples={} intervals={} daily_rows={} first_charge_done_latched={}",
+            summary.temp_samples,
+            summary.intervals,
+            summary.daily_rows,
+            summary.first_charge_done_latched
+        );
+        store.shutdown().await.context("seed store shutdown")?;
+        Ok(())
+    }
+    .await;
+    let disconnect = ws.disconnect().await;
+    match (result, disconnect) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error.into()),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// Build the optional one-shot outside sample without admitting NaN or infinity.
+fn outside_seed_sample(
+    snapshot: &WorldSnapshot,
+    now_ms: i64,
+) -> Option<crate::domain::types::TempSample> {
+    let temperature = finite_reading(&snapshot.outside_temperature)?;
+    Some(TempSample::new("outside", now_ms, temperature))
+}
+
+fn finite_reading(reading: &SensorReading<f64>) -> Option<f64> {
+    reading.valid().copied().filter(|value| value.is_finite())
+}
+
+fn seed_window_start_ms(now_ms: i64) -> Result<i64> {
+    let local = paris_datetime(now_ms).context("seed current time")?;
+    let yesterday = local
+        .date_naive()
+        .checked_add_signed(ChronoDuration::days(-1))
+        .context("seed yesterday date")?;
+    let midnight = yesterday
+        .and_hms_opt(0, 0, 0)
+        .context("seed yesterday midnight")?;
+    Paris
+        .from_local_datetime(&midnight)
+        .earliest()
+        .map(|datetime| datetime.timestamp_millis())
+        .context("seed yesterday midnight occurrence")
+}
+
+fn paris_date_offset(now_ms: i64, days: i64) -> Result<String> {
+    let local = paris_datetime(now_ms).context("seed current time")?;
+    let date = local
+        .date_naive()
+        .checked_add_signed(ChronoDuration::days(days))
+        .context("seed daily date offset")?;
+    Ok(date.format("%Y-%m-%d").to_string())
+}
+
+/// Convert valid history into sorted samples, retaining only the latest
+/// pre-window anchor needed by the trailing-24 h zero-order-hold integrator.
+fn outside_history_samples(
+    points: &[HaStateHistoryPoint],
+    start_ms: i64,
+    end_ms: i64,
+) -> Vec<TempSample> {
+    let mut samples: Vec<TempSample> = points
+        .iter()
+        .filter(|point| point.entity_id == OUTSIDE_TEMPERATURE_ENTITY)
+        .filter(|point| point.last_changed_ms <= end_ms)
+        .filter_map(|point| match point.state.trim().parse::<f64>() {
+            Ok(value) if value.is_finite() => {
+                Some(TempSample::new("outside", point.last_changed_ms, value))
+            }
+            _ => {
+                tracing::warn!(
+                    timestamp_ms = point.last_changed_ms,
+                    "skipping non-numeric outside-temperature history point"
+                );
+                None
+            }
+        })
+        .collect();
+    samples.sort_by_key(|sample| sample.ts_ms);
+    samples.dedup_by_key(|sample| sample.ts_ms);
+    if let Some(anchor) = samples.iter().rposition(|sample| sample.ts_ms <= start_ms) {
+        samples = samples.split_off(anchor);
+    }
+    samples
+}
+
+/// Reconstruct one binary entity's intervals without bridging invalid gaps.
+fn reconstruct_binary_intervals(
+    kind: IntervalKind,
+    points: &[HaStateHistoryPoint],
+    start_ms: i64,
+    end_ms: i64,
+) -> Vec<BinaryInterval> {
+    let entity_id = match kind {
+        IntervalKind::Burner => BURNER_ENTITY,
+        IntervalKind::DhwCharging => DHW_CHARGING_ENTITY,
+    };
+    let mut points: Vec<&HaStateHistoryPoint> = points
+        .iter()
+        .filter(|point| point.entity_id == entity_id && point.last_changed_ms <= end_ms)
+        .collect();
+    points.sort_by_key(|point| point.last_changed_ms);
+
+    let mut intervals = Vec::new();
+    let mut current: Option<bool> = None;
+    let mut open_started_ms: Option<i64> = None;
+    for point in points {
+        let timestamp_ms = point.last_changed_ms;
+        let value = match point.state.trim().to_ascii_lowercase().as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => {
+                tracing::warn!(
+                    entity_id,
+                    timestamp_ms,
+                    state = %point.state,
+                    "invalid binary history state closes the certain interval"
+                );
+                None
+            }
+        };
+        let Some(value) = value else {
+            if let Some(opened_ms) = open_started_ms.take() {
+                push_clipped_interval(
+                    &mut intervals,
+                    kind,
+                    opened_ms,
+                    Some(timestamp_ms),
+                    start_ms,
+                    end_ms,
+                );
+            }
+            current = None;
+            continue;
+        };
+
+        match current {
+            None => {
+                current = Some(value);
+                if value {
+                    open_started_ms = Some(timestamp_ms.max(start_ms));
+                }
+            }
+            Some(previous) if previous == value => {}
+            Some(_) => {
+                if let Some(opened_ms) = open_started_ms.take() {
+                    push_clipped_interval(
+                        &mut intervals,
+                        kind,
+                        opened_ms,
+                        Some(timestamp_ms),
+                        start_ms,
+                        end_ms,
+                    );
+                }
+                current = Some(value);
+                if value {
+                    open_started_ms = Some(timestamp_ms.max(start_ms));
+                }
+            }
+        }
+    }
+    if let Some(opened_ms) = open_started_ms {
+        push_clipped_interval(&mut intervals, kind, opened_ms, None, start_ms, end_ms);
+    }
+    intervals
+}
+
+fn push_clipped_interval(
+    intervals: &mut Vec<BinaryInterval>,
+    kind: IntervalKind,
+    started_at_ms: i64,
+    ended_at_ms: Option<i64>,
+    window_start_ms: i64,
+    window_end_ms: i64,
+) {
+    let started_at_ms = started_at_ms.max(window_start_ms);
+    let ended_at_ms = ended_at_ms.map(|timestamp| timestamp.min(window_end_ms));
+    if started_at_ms >= window_end_ms {
+        return;
+    }
+    if ended_at_ms.is_some_and(|end| end <= started_at_ms) {
+        return;
+    }
+    intervals.push(BinaryInterval {
+        kind,
+        started_at_ms,
+        ended_at_ms,
+    });
+}
+
+/// Merge history without replacing an existing observation or creating two opens.
+fn merge_seed_interval(state: &mut EngineState, interval: BinaryInterval) {
+    if state.binary_intervals.iter().any(|existing| {
+        existing.kind == interval.kind && existing.started_at_ms == interval.started_at_ms
+    }) {
+        return;
+    }
+    if interval.ended_at_ms.is_none()
+        && state
+            .binary_intervals
+            .iter()
+            .any(|existing| existing.kind == interval.kind && existing.ended_at_ms.is_none())
+    {
+        return;
+    }
+    state.binary_intervals.push(interval);
+    state.binary_intervals.sort_by(|left, right| {
+        left.started_at_ms
+            .cmp(&right.started_at_ms)
+            .then_with(|| left.kind.as_str().cmp(right.kind.as_str()))
+    });
+}
+
+/// Seed an official daily value without overwriting an existing telemetry estimate.
+fn seed_official_daily_energy(state: &mut EngineState, paris_date: &str, value: f64, now_ms: i64) {
+    if !value.is_finite() {
+        tracing::warn!(paris_date, "skipping non-finite official daily energy");
+        return;
+    }
+    if let Some(day) = state.daily_energy.get_mut(paris_date) {
+        day.gazpar_kwh = Some(value);
+        if day.updated_at_ms == 0 {
+            day.estimated_kwh = value;
+            day.updated_at_ms = now_ms;
+            day.finalized = paris_date != crate::clock::paris_date(now_ms);
+        }
+        return;
+    }
+    let mut day = DailyEnergy::empty(paris_date, now_ms);
+    day.estimated_kwh = value;
+    day.gazpar_kwh = Some(value);
+    day.finalized = paris_date != crate::clock::paris_date(now_ms);
+    state.daily_energy.insert(paris_date.to_owned(), day);
+}
+
+/// Latch today's completed first DHW charge during the evening seed window.
+///
+/// Returns `true` only when this call newly records today's Paris date.
+pub fn latch_first_charge_done_date(
+    snapshot: &WorldSnapshot,
+    state: &mut EngineState,
+    now_ms: i64,
+    dhw_burner_h_today: Option<f64>,
+) -> bool {
+    let Ok(local) = paris_datetime(now_ms) else {
+        return false;
+    };
+    let seconds = local.hour() * 3_600 + local.minute() * 60 + local.second();
+    if !(19 * 3_600 + 5 * 60..22 * 3_600).contains(&seconds) {
+        return false;
+    }
+    let target = match snapshot.dhw_target.valid() {
+        Some(target) if target.is_finite() => *target,
+        _ => return false,
+    };
+    if target > 15.0 || !matches!(snapshot.dhw_charging.valid(), Some(false)) {
+        return false;
+    }
+    let hours = dhw_burner_h_today.or_else(|| snapshot.dhw_burner_h_today.valid().copied());
+    let Some(hours) = hours.filter(|hours| hours.is_finite()) else {
+        return false;
+    };
+    if hours < 0.25 {
+        return false;
+    }
+    let today = local.format("%Y-%m-%d").to_string();
+    if state.first_charge_done_date.as_deref() == Some(today.as_str()) {
+        return false;
+    }
+    state.first_charge_done_date = Some(today);
+    true
+}
+
+fn has_valid_binary_points(points: &[HaStateHistoryPoint], entity_id: &str) -> bool {
+    points.iter().any(|point| {
+        point.entity_id == entity_id
+            && (point.state.trim().eq_ignore_ascii_case("on")
+                || point.state.trim().eq_ignore_ascii_case("off"))
+    })
+}
+
+/// Apply fetched history to both the in-memory engine state and SQLite.
+async fn apply_history_seed(
+    store: &StoreActor,
+    state: &mut EngineState,
+    snapshot: &WorldSnapshot,
+    history: &HistorySeed,
+    now_ms: i64,
+) -> Result<SeedSummary> {
+    let mut summary = SeedSummary::default();
+    let mut daily_dates = BTreeSet::new();
+    let window_start_ms = seed_window_start_ms(now_ms)?;
+
+    let mut samples = BTreeMap::new();
+    if history.outside_ok {
+        for sample in outside_history_samples(
+            &history.outside,
+            now_ms.saturating_sub(WINDOW_24H_MS),
+            now_ms,
+        ) {
+            samples.insert(sample.ts_ms, sample);
+        }
+    }
+    if let Some(sample) = outside_seed_sample(snapshot, now_ms) {
+        samples.insert(sample.ts_ms, sample);
+    }
+    for sample in samples.into_values() {
+        state.record_temp_sample(sample.clone());
+        store
+            .temp_insert(sample)
+            .await
+            .context("seed outside temperature history")?;
+        summary.temp_samples += 1;
+    }
+
+    let mut db_intervals = Vec::new();
+    for stored in store
+        .intervals_between(None, window_start_ms, now_ms)
+        .await
+        .context("load existing seed intervals")?
+    {
+        let interval = stored.to_domain();
+        merge_seed_interval(state, interval.clone());
+        db_intervals.push(interval);
+    }
+
+    let binary_usable = history.binary_ok
+        && has_valid_binary_points(&history.binary, BURNER_ENTITY)
+        && has_valid_binary_points(&history.binary, DHW_CHARGING_ENTITY);
+    if binary_usable {
+        for kind in [IntervalKind::Burner, IntervalKind::DhwCharging] {
+            for interval in
+                reconstruct_binary_intervals(kind, &history.binary, window_start_ms, now_ms)
+            {
+                if db_intervals.iter().any(|existing| {
+                    existing.kind == interval.kind
+                        && existing.started_at_ms == interval.started_at_ms
+                }) {
+                    continue;
+                }
+                if interval.ended_at_ms.is_none()
+                    && db_intervals.iter().any(|existing| {
+                        existing.kind == interval.kind && existing.ended_at_ms.is_none()
+                    })
+                {
+                    continue;
+                }
+                store
+                    .interval_insert(interval.clone(), "history")
+                    .await
+                    .context("insert seed binary interval")?;
+                db_intervals.push(interval.clone());
+                merge_seed_interval(state, interval);
+                summary.intervals += 1;
+            }
+        }
+        if let Some(rows) = telemetry::recompute_seed_daily_energy(state, now_ms) {
+            for day in rows {
+                daily_dates.insert(day.paris_date.clone());
+                store
+                    .daily_upsert(day)
+                    .await
+                    .context("persist recomputed seed daily energy")?;
+            }
+        }
+        // Mark fetched binary history as prior observation for the cold-start
+        // guard, including a legitimately zero-consumption day. The generic
+        // evaluation timestamp alone is never evidence of burner history.
+        state.zero_history_date = Some(paris_date(now_ms));
+        state.last_evaluation_ms = Some(now_ms);
+    }
+
+    let today = paris_date(now_ms);
+    let yesterday = paris_date_offset(now_ms, -1)?;
+    if !binary_usable {
+        if let Some(value) = finite_reading(&snapshot.gaz_kwh_hier) {
+            seed_official_daily_energy(state, &yesterday, value, now_ms);
+            let day = state
+                .daily_energy
+                .get(&yesterday)
+                .cloned()
+                .context("seed yesterday official energy")?;
+            daily_dates.insert(yesterday.clone());
+            store.daily_upsert(day).await.context("persist yesterday")?;
+        }
+    }
+    for (date, reading) in [
+        (paris_date_offset(now_ms, -2)?, &snapshot.gaz_kwh_avant_hier),
+        (paris_date_offset(now_ms, -3)?, &snapshot.gaz_kwh_j_3),
+    ] {
+        if let Some(value) = finite_reading(reading) {
+            seed_official_daily_energy(state, &date, value, now_ms);
+            let day = state
+                .daily_energy
+                .get(&date)
+                .cloned()
+                .context("seed official daily energy")?;
+            daily_dates.insert(date.clone());
+            store
+                .daily_upsert(day)
+                .await
+                .context("persist official day")?;
+        }
+    }
+
+    let dhw_burner_h_today = state
+        .daily_energy
+        .get(&today)
+        .map(|day| day.dhw_burner_s / 3_600.0)
+        .filter(|hours| *hours > 0.0);
+    summary.first_charge_done_latched =
+        latch_first_charge_done_date(snapshot, state, now_ms, dhw_burner_h_today);
+    persist_state(store, state, now_ms).await?;
+    summary.daily_rows = daily_dates.len();
+    Ok(summary)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ShadowSubjectSummary {
+    subject: String,
+    total: usize,
+    diverged: usize,
+    last_rust: String,
+    last_ha: String,
+}
+
+/// Summarize chronological store rows; the last row supplies the live values.
+fn summarize_shadow_rows(rows: &[ShadowDiffEntry]) -> Vec<ShadowSubjectSummary> {
+    let mut grouped: BTreeMap<String, ShadowSubjectSummary> = BTreeMap::new();
+    for row in rows {
+        let summary = grouped
+            .entry(row.subject.clone())
+            .or_insert_with(|| ShadowSubjectSummary {
+                subject: row.subject.clone(),
+                total: 0,
+                diverged: 0,
+                last_rust: String::new(),
+                last_ha: String::new(),
+            });
+        summary.total += 1;
+        summary.diverged += usize::from(row.diverged);
+        summary.last_rust = row.rust_value.clone().unwrap_or_default();
+        summary.last_ha = row.ha_live_value.clone().unwrap_or_default();
+    }
+    grouped.into_values().collect()
+}
+
+/// Print the recorded shadow comparison rows without contacting HA or MQTT.
+pub async fn report_shadow(config: Config) -> Result<()> {
+    let store = StoreActor::open(&config.sqlite_path).context("open shadow store")?;
+    let rows = store
+        .shadow_between(0, i64::MAX)
+        .await
+        .context("read shadow_diff_log")?;
+    println!("subject\ttotal\tdiverged\tlast_rust\tlast_ha");
+    for summary in summarize_shadow_rows(&rows) {
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            summary.subject, summary.total, summary.diverged, summary.last_rust, summary.last_ha
+        );
+    }
+
+    println!("\nrecent divergences:");
+    println!("subject\tdiverged\trust\tHA live\treason");
+    let mut diverged = 0usize;
+    for row in rows.iter().filter(|row| row.diverged) {
+        diverged += 1;
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            row.subject,
+            row.diverged,
+            row.rust_value.as_deref().unwrap_or(""),
+            row.ha_live_value.as_deref().unwrap_or(""),
+            row.reason.as_deref().unwrap_or("")
+        );
+    }
+    println!("{} rows, {} divergences", rows.len(), diverged);
+    store.shutdown().await.context("shadow store shutdown")?;
+    Ok(())
+}
+
+/// The optional InfluxDB backfill is intentionally an explicit no-op until an
+/// InfluxDB source is configured. It never fabricates monthly reference data.
+pub async fn backfill_month(_config: Config) -> Result<()> {
+    println!("backfill-month: no InfluxDB source configured; no data changed");
+    Ok(())
+}
+
+/// Create a consistent online SQLite backup and verify its integrity and schema.
+pub async fn backup(config: Config, out: PathBuf) -> Result<()> {
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create backup directory {}", parent.display()))?;
+        }
+    }
+    let store = StoreActor::open(&config.sqlite_path).context("open backup store")?;
+    let result = async {
+        store
+            .backup(out.clone())
+            .await
+            .with_context(|| format!("VACUUM INTO {}", out.display()))?;
+        verify_backup_destination(&out).await
+    }
+    .await;
+    let shutdown = store.shutdown().await;
+    result?;
+    shutdown.context("backup store shutdown")?;
+    println!("backup written and verified: {}", out.display());
+    Ok(())
+}
+
+async fn verify_backup_destination(path: &Path) -> Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::store::sqlite::verify_backup(&path))
+        .await
+        .context("backup destination verification task")?
+        .context("backup destination verification")?;
+    Ok(())
+}
+
+/// Dump every persistent key/value and safety lock as JSON for rollback.
+pub async fn dump_state(config: Config) -> Result<()> {
+    let store = StoreActor::open(&config.sqlite_path).context("open dump store")?;
+    let dump = store.dump_state().await.context("dump persistent state")?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&dump).context("serialize state dump")?
+    );
+    store.shutdown().await.context("dump store shutdown")?;
+    Ok(())
+}
+
+/// Publish only changed values and cache a value solely after broker acceptance.
+/// Full discovery/state republish remains the MQTT publisher's responsibility.
+async fn publish_changed_values(
+    publisher: &dyn StatePublisher,
+    definitions: &BTreeMap<String, SensorDefinition>,
+    last_published: &mut HashMap<String, SensorValue>,
+    values: &[SensorValue],
+) {
+    for value in values {
+        if last_published.get(&value.entity_id) == Some(value) {
+            continue;
+        }
+        let Some(definition) = definitions.get(&value.entity_id) else {
+            tracing::warn!(
+                entity_id = %value.entity_id,
+                "skipping non-canonical sensor publication"
+            );
+            continue;
+        };
+        match publisher.publish_sensor(definition, value).await {
+            Ok(()) => {
+                last_published.insert(value.entity_id.clone(), value.clone());
+            }
+            Err(error) => {
+                // MQTT is deliberately not in the heating safety path.
+                tracing::warn!(%error, entity_id = %value.entity_id, "MQTT state publication failed");
+            }
+        }
+    }
+}
+
+/// Return whether the WS heartbeat helper exists; log its absence only once.
+fn should_send_ws_heartbeat(states: &BTreeMap<String, HaState>, missing_logged: &mut bool) -> bool {
+    if states.contains_key(HEARTBEAT_ENTITY) {
+        return true;
+    }
+    if !*missing_logged {
+        tracing::info!(
+            entity_id = HEARTBEAT_ENTITY,
+            "heartbeat helper is absent; WS heartbeat paused until it is deployed"
+        );
+        *missing_logged = true;
+    }
+    false
+}
+
+struct Daemon {
+    config: Config,
+    clock: SystemClock,
+    store: StoreActor,
+    ws: Arc<WsClient>,
+    executor: Arc<Executor>,
+    notifier: Arc<Notifier>,
+    publisher: Arc<MqttDiscoveryPublisher>,
+    definitions: BTreeMap<String, SensorDefinition>,
+    commands: mpsc::Receiver<DomainEvent>,
+    states: BTreeMap<String, HaState>,
+    state: EngineState,
+    pending_events: Vec<DomainEvent>,
+    started_at_ms: i64,
+    last_published: HashMap<String, SensorValue>,
+    heartbeat_entity_missing_logged: bool,
+}
+
+impl Daemon {
+    async fn new(config: Config) -> Result<Self> {
+        let store = StoreActor::open(&config.sqlite_path).context("open runtime store")?;
+        let ws = Arc::new(WsClient::new(
+            config.ha_ws_url.clone(),
+            config.ha_token.clone(),
+        ));
+        let rest = Arc::new(RestClient::new(
+            config.ha_url.clone(),
+            config.ha_token.clone(),
+        ));
+        let ws_transport: Arc<dyn CommandTransport> = ws.clone();
+        let rest_transport: Arc<dyn CommandTransport> = rest.clone();
+        let notifier = Arc::new(Notifier::from_config_with_transport(&config, ws.clone()));
+        let executor = Arc::new(
+            Executor::new(
+                config.control_domains.clone(),
+                Duration::from_secs(config.in_flight_ttl_s),
+                config.max_vicare_writes_per_day(),
+                ws_transport,
+                Some(rest_transport),
+            )
+            .with_notifier(notifier.clone())
+            .with_vicare_target_service(config.vicare_target_service.clone()),
+        );
+        let (command_tx, commands) = mpsc::channel(64);
+        let definitions_vec = canonical_definitions();
+        let publisher = Arc::new(
+            MqttDiscoveryPublisher::from_config(&config, definitions_vec.clone(), command_tx)
+                .context("construct MQTT publisher")?,
+        );
+        let definitions = definitions_vec
+            .into_iter()
+            .map(|definition| (definition.canonical_entity_id(), definition))
+            .collect();
+
+        ws.connect()
+            .await
+            .context("initial HA websocket connection")?;
+        let states = ws.get_states().await.context("initial HA resync")?;
+        let states = state_map(states);
+        let now = SystemClock.now_ms();
+        let state = load_state(&store, now).await?;
+        Ok(Self {
+            config,
+            clock: SystemClock,
+            store,
+            ws,
+            executor,
+            notifier,
+            publisher,
+            definitions,
+            commands,
+            states,
+            state,
+            pending_events: Vec::new(),
+            started_at_ms: now,
+            last_published: HashMap::new(),
+            heartbeat_entity_missing_logged: false,
+        })
+    }
+
+    fn snapshot(&self) -> WorldSnapshot {
+        let states: Vec<HaState> = self.states.values().cloned().collect();
+        decoder::snapshot_from_states(&states)
+    }
+
+    async fn event_loop(&mut self) -> Result<()> {
+        let mut ticker = tokio::time::interval(Duration::from_secs(TICK_S));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Evaluate the complete initial snapshot before any event-driven write.
+        let now = self.clock.now_ms();
+        self.evaluate_once(now).await?;
+        self.send_heartbeat(now).await?;
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let now = self.clock.now_ms();
+                    self.evaluate_once(now).await?;
+                    self.send_heartbeat(now).await?;
+                }
+                event = self.ws.next_event() => {
+                    match event {
+                        Ok(event) => {
+                            let is_command = event.command.is_some();
+                            let is_relevant = is_command
+                                || event.entity_id == HEARTBEAT_ENTITY
+                                || decoder::is_input_entity(&event.entity_id);
+                            if !is_relevant {
+                                continue;
+                            }
+                            let now = self.clock.now_ms();
+                            self.apply_event(event, now);
+                            self.evaluate_once(now).await?;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "HA websocket lost; resync required");
+                            if let Err(reconnect_error) = self.reconnect().await {
+                                tracing::warn!(%reconnect_error, "HA reconnect failed");
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+                command = self.commands.recv() => {
+                    match command {
+                        Some(event) => {
+                            self.pending_events.push(event);
+                            let now = self.clock.now_ms();
+                            self.evaluate_once(now).await?;
+                        }
+                        None => {
+                            tracing::warn!("MQTT command channel closed");
+                        }
+                    }
+                }
+                shutdown = wait_for_shutdown() => {
+                    shutdown?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_event(&mut self, event: HaEvent, now_ms: i64) {
+        let HaEvent {
+            entity_id,
+            new_state,
+            command,
+            ..
+        } = event;
+        if let Some(command) = command {
+            self.pending_events.push(command);
+            return;
+        }
+        match new_state {
+            Some(state) => {
+                self.observe_state(&state, now_ms);
+                self.states.insert(state.entity_id.clone(), state);
+            }
+            None => {
+                self.states.remove(&entity_id);
+            }
+        }
+    }
+
+    fn observe_state(&self, state: &HaState, now_ms: i64) {
+        self.executor
+            .observe(&state.entity_id, &state.state, now_ms);
+        // Climate and water-heater targets are attributes, while most number
+        // and helper entities expose their value as the state itself.
+        for key in ["temperature", "active_vicare_mode"] {
+            if let Some(value) = state.attributes.get(key).and_then(json_scalar_string) {
+                self.executor.observe(&state.entity_id, value, now_ms);
+            }
+        }
+    }
+
+    async fn reconnect(&mut self) -> Result<()> {
+        let mut backoff_s = 1u64;
+        for _attempt in 0..6 {
+            match self.ws.connect().await {
+                Ok(()) => {
+                    let states = self.ws.get_states().await.context("reconnect resync")?;
+                    self.states = state_map(states);
+                    let now = self.clock.now_ms();
+                    for state in self.states.values() {
+                        self.observe_state(state, now);
+                    }
+                    self.evaluate_once(now).await?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    tracing::warn!(%error, backoff_s, "HA reconnect attempt failed");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(backoff_s)).await;
+            backoff_s = (backoff_s * 2).min(60);
+        }
+        Err(anyhow!("HA websocket did not recover after six attempts"))
+    }
+
+    async fn evaluate_once(&mut self, now_ms: i64) -> Result<()> {
+        self.sync_quota(now_ms).await?;
+        let snapshot = self.snapshot();
+        let previous = self.state.clone();
+        let events = std::mem::take(&mut self.pending_events);
+        let output = engine::evaluate(
+            &snapshot,
+            &self.state,
+            now_ms,
+            &self.config.domain_config(),
+            &events,
+        );
+        self.state = output.state.clone();
+
+        for command in &output.commands {
+            self.sync_quota(now_ms).await?;
+            let record = self
+                .executor
+                .execute_record(command.clone(), &snapshot, now_ms)
+                .await;
+            if record.outcome == Outcome::Ok {
+                self.state.confirm(command, now_ms);
+            }
+            self.record_action(&record).await?;
+        }
+
+        self.publish_values(&output, now_ms).await;
+        self.notify_alerts(&output).await;
+        self.persist_evaluation(&previous, &snapshot, &output, now_ms)
+            .await?;
+        Ok(())
+    }
+
+    async fn sync_quota(&self, now_ms: i64) -> Result<()> {
+        let date = paris_date(now_ms);
+        let persisted = self
+            .store
+            .vicare_writes_for_date(&date)
+            .await
+            .context("read ViCare daily quota")?;
+        self.executor.sync_quota_from_ledger(&date, persisted);
+        Ok(())
+    }
+
+    async fn record_action(&self, record: &crate::ha::executor::ExecutionRecord) -> Result<()> {
+        tracing::info!(
+            outcome = record.outcome.as_str(),
+            domain = %record.domain,
+            action = %record.action,
+            reason = %record.reason,
+            "HA command outcome"
+        );
+        // Shadow and watchdog outcomes return before request construction in
+        // the executor. Reconstruct the pure request mapping for the audit
+        // record only; this performs no I/O and cannot mutate HA.
+        let request = record.request.clone().or_else(|| {
+            self.executor
+                .request_for(&record.command, record.ts_ms)
+                .ok()
+        });
+        let entry = match request {
+            Some(request) => NewActionLog {
+                ts_ms: record.ts_ms,
+                paris_date: paris_date(record.ts_ms),
+                domain_group: record.domain.as_str().to_owned(),
+                domain: request.domain,
+                service: request.service,
+                entity_id: request.entity_id,
+                payload_json: serde_json::to_string(&request.data)
+                    .context("encode action_log payload")?,
+                vicare_cost: record.vicare_cost,
+                outcome: record.outcome.as_str().to_owned(),
+                reason: record.reason.clone(),
+            },
+            None => NewActionLog {
+                ts_ms: record.ts_ms,
+                paris_date: paris_date(record.ts_ms),
+                domain_group: record.domain.as_str().to_owned(),
+                domain: "unknown".to_owned(),
+                service: record.action.clone(),
+                entity_id: String::new(),
+                payload_json: "null".to_owned(),
+                vicare_cost: record.vicare_cost,
+                outcome: record.outcome.as_str().to_owned(),
+                reason: record.reason.clone(),
+            },
+        };
+        self.store
+            .action_log(entry)
+            .await
+            .context("persist action_log")?;
+        Ok(())
+    }
+
+    async fn publish_values(&mut self, output: &EngineOutput, now_ms: i64) {
+        let mut values = output.sensors.clone();
+        let mode = if self.config.control_domains.is_empty() {
+            "shadow"
+        } else {
+            "active"
+        };
+        let domains = self
+            .config
+            .control_domains
+            .iter()
+            .map(|domain| domain.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        values.push(
+            SensorValue::new("sensor.hestia_mode", mode)
+                .with_attribute("control_domains", domains)
+                .with_attribute("corrected_metrics", self.config.corrected_metrics),
+        );
+        let uptime_s = now_ms.saturating_sub(self.started_at_ms).max(0) / 1_000;
+        values.push(SensorValue::new(
+            "sensor.hestia_uptime_seconds",
+            uptime_s.to_string(),
+        ));
+        values.push(
+            SensorValue::new(
+                "sensor.hestia_vicare_writes_today",
+                self.executor.quota().to_string(),
+            )
+            .with_attribute("paris_date", paris_date(now_ms)),
+        );
+        let last_decision = self.executor.last_action().map_or_else(
+            || "idle".to_owned(),
+            |record| format!("{}:{}", record.action, record.outcome.as_str()),
+        );
+        values.push(
+            SensorValue::new("sensor.hestia_last_decision", last_decision)
+                .with_attribute("commands", output.commands.len() as u64)
+                .with_attribute("alerts", output.alerts.len() as u64)
+                .with_attribute("evaluation_ms", now_ms),
+        );
+
+        publish_changed_values(
+            self.publisher.as_ref(),
+            &self.definitions,
+            &mut self.last_published,
+            &values,
+        )
+        .await;
+    }
+
+    async fn notify_alerts(&self, output: &EngineOutput) {
+        let shadow = self.config.control_domains.is_empty();
+        for alert in &output.alerts {
+            if let Err(error) = self.notifier.send(alert, shadow).await {
+                tracing::warn!(%error, key = %alert.key, "notification failed");
+            }
+        }
+    }
+
+    async fn persist_evaluation(
+        &self,
+        previous: &EngineState,
+        snapshot: &WorldSnapshot,
+        output: &EngineOutput,
+        now_ms: i64,
+    ) -> Result<()> {
+        persist_state(&self.store, &self.state, now_ms).await?;
+        for sample in self
+            .state
+            .temp_samples
+            .iter()
+            .filter(|sample| !previous.temp_samples.contains(sample))
+        {
+            self.store
+                .temp_insert(sample.clone())
+                .await
+                .context("persist temp_sample")?;
+        }
+        for (date, day) in &self.state.daily_energy {
+            if previous.daily_energy.get(date) != Some(day) {
+                self.store
+                    .daily_upsert(day.clone())
+                    .await
+                    .context("persist daily_energy")?;
+            }
+        }
+        for diff in &output.shadow_diffs {
+            self.store
+                .shadow_log(now_ms, diff.clone())
+                .await
+                .context("persist shadow_diff_log")?;
+        }
+        self.sync_interval(
+            IntervalKind::Burner,
+            snapshot.burner.valid().copied(),
+            now_ms,
+        )
+        .await?;
+        self.sync_interval(
+            IntervalKind::DhwCharging,
+            snapshot.dhw_charging.valid().copied(),
+            now_ms,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn sync_interval(
+        &self,
+        kind: IntervalKind,
+        current: Option<bool>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let open = self
+            .store
+            .open_interval(kind)
+            .await
+            .context("open interval read")?;
+        match (current, open) {
+            (Some(true), None) => {
+                let started_at_ms = self
+                    .state
+                    .binary_intervals
+                    .iter()
+                    .rev()
+                    .find(|interval| interval.kind == kind && interval.ended_at_ms.is_none())
+                    .map(|interval| interval.started_at_ms)
+                    .unwrap_or(now_ms);
+                self.store
+                    .interval_start(kind, started_at_ms)
+                    .await
+                    .context("start binary interval")?;
+            }
+            (Some(false), Some(_)) => {
+                self.store
+                    .interval_close_open(kind, now_ms)
+                    .await
+                    .context("close binary interval")?;
+            }
+            (Some(true), Some(_)) | (Some(false), None) | (None, _) => {}
+        }
+        Ok(())
+    }
+
+    async fn send_heartbeat(&mut self, now_ms: i64) -> Result<()> {
+        let timestamp = format_timestamp(now_ms)?;
+        // This is the independent safety channel, not a domain regulation
+        // write. It remains on WS even when all ControlDomains are `none`,
+        // but only once the Phase 3 heartbeat helper actually exists.
+        if should_send_ws_heartbeat(&self.states, &mut self.heartbeat_entity_missing_logged) {
+            let request = ServiceRequest::new(
+                "input_datetime",
+                "set_datetime",
+                HEARTBEAT_ENTITY,
+                json!({ "datetime": timestamp.clone() }),
+            );
+            if let Err(error) = self.ws.call_service(request).await {
+                tracing::warn!(%error, "WS heartbeat failed");
+            }
+        }
+        let Some(definition) = self.definitions.get(HEARTBEAT_SENSOR).cloned() else {
+            tracing::warn!("canonical heartbeat definition missing; skipping MQTT heartbeat");
+            return Ok(());
+        };
+        let value =
+            SensorValue::new(HEARTBEAT_SENSOR, timestamp).with_attribute("channel", "websocket");
+        if let Err(error) = self.publisher.publish_sensor(&definition, &value).await {
+            tracing::warn!(%error, "MQTT heartbeat observability publication failed");
+        }
+        Ok(())
+    }
+
+    async fn shutdown(self, mqtt_task: JoinHandle<Result<(), PublishError>>) -> Result<()> {
+        let Self {
+            store,
+            ws,
+            publisher,
+            ..
+        } = self;
+        let mut errors = Vec::new();
+        if let Err(error) = publisher.graceful_disconnect().await {
+            errors.push(format!("MQTT disconnect: {error}"));
+        }
+        match tokio::time::timeout(Duration::from_secs(5), mqtt_task).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => errors.push(format!("MQTT event loop: {error}")),
+            Ok(Err(error)) => errors.push(format!("MQTT task: {error}")),
+            Err(_) => errors.push("MQTT task shutdown timed out".to_owned()),
+        }
+        if let Err(error) = ws.disconnect().await {
+            errors.push(format!("WS disconnect: {error}"));
+        }
+        if let Err(error) = store.shutdown().await {
+            errors.push(format!("store shutdown: {error}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(errors.join("; ")))
+        }
+    }
+}
+
+async fn wait_for_shutdown() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .context("install SIGTERM handler")?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => { result.context("SIGINT handler")?; }
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.context("SIGINT handler")?;
+    }
+    Ok(())
+}
+
+fn json_scalar_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(value) => Some(value.clone()),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        serde_json::Value::Bool(value) => Some(value.to_string()),
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            None
+        }
+    }
+}
+
+fn state_map(states: Vec<HaState>) -> BTreeMap<String, HaState> {
+    states
+        .into_iter()
+        .map(|state| (state.entity_id.clone(), state))
+        .collect()
+}
+
+fn format_timestamp(now_ms: i64) -> Result<String> {
+    DateTime::<Utc>::from_timestamp_millis(now_ms)
+        .map(|datetime| datetime.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .ok_or_else(|| anyhow!("timestamp {now_ms} is outside the representable range"))
+}
+
+async fn load_state(store: &StoreActor, now_ms: i64) -> Result<EngineState> {
+    let mut state = match store
+        .kv_get(ENGINE_STATE_KEY)
+        .await
+        .context("load engine_state")?
+    {
+        Some(json) => serde_json::from_str(&json).context("decode engine_state JSON")?,
+        None => EngineState::default(),
+    };
+    state
+        .validate_finite()
+        .map_err(|error| anyhow!("invalid persisted engine_state: {error}"))?;
+    // An open DB interval is authoritative after a crash. Add it to the
+    // in-memory geometry without inventing a second open interval.
+    for kind in [IntervalKind::Burner, IntervalKind::DhwCharging] {
+        if let Some(open) = store
+            .open_interval(kind)
+            .await
+            .context("load open interval")?
+        {
+            let interval = open.to_domain();
+            if !state.binary_intervals.contains(&interval) {
+                state.binary_intervals.push(interval);
+            }
+        }
+    }
+    // Keep the clock argument explicit at this boundary; all persisted
+    // timestamps remain absolute epoch ms and no local +86400s arithmetic is
+    // used for recovery.
+    let _ = now_ms;
+    Ok(state)
+}
+
+async fn persist_state(store: &StoreActor, state: &EngineState, now_ms: i64) -> Result<()> {
+    state
+        .validate_finite()
+        .map_err(|error| anyhow!("invalid engine_state: {error}"))?;
+    let json = serde_json::to_string(state).context("encode engine_state")?;
+    store
+        .kv_set(ENGINE_STATE_KEY, &json, now_ms)
+        .await
+        .context("persist engine_state")?;
+    store
+        .safety_set(TRV_LOCK_KEY, state.valve_lock.clone(), now_ms)
+        .await
+        .context("persist TRV safety lock")?;
+    Ok(())
+}
+
+/// Canonical MQTT Discovery definitions. Existing legacy unique IDs are
+/// explicit where dashboards/InfluxDB depend on them; new IDs are deterministic
+/// and never random, so a broker move cannot create `*_2` entities.
+fn canonical_definitions() -> Vec<SensorDefinition> {
+    let specs = [
+        (
+            "sensor.chauffage_statut",
+            "chauffage_statut",
+            None,
+            None,
+            None,
+            "mdi:radiator",
+        ),
+        (
+            "sensor.statut_chauffage_global",
+            "heating_statut_global",
+            None,
+            None,
+            None,
+            "mdi:home-thermometer",
+        ),
+        (
+            "sensor.regime_loi_d_eau",
+            "heating_curve_regime",
+            None,
+            None,
+            None,
+            "mdi:radiator",
+        ),
+        (
+            "sensor.consigne_chauffage_salon",
+            "consigne_chauffage_salon",
+            Some("°C"),
+            None,
+            None,
+            "mdi:thermometer",
+        ),
+        (
+            "sensor.consigne_chauffage_chambre",
+            "consigne_chauffage_chambre",
+            Some("°C"),
+            None,
+            None,
+            "mdi:thermometer",
+        ),
+        (
+            "sensor.chauffage_sante_globale",
+            "chauffage_sante_globale",
+            None,
+            None,
+            None,
+            "mdi:heart-pulse",
+        ),
+        (
+            "binary_sensor.vanne_chambre_anomalie_debit",
+            "vanne_chambre_anomalie_debit",
+            None,
+            Some("problem"),
+            None,
+            "mdi:valve-closed",
+        ),
+        (
+            "binary_sensor.securite_vanne_chambre_bloquee",
+            "securite_vanne_chambre_bloquee",
+            None,
+            Some("problem"),
+            None,
+            "mdi:valve-closed",
+        ),
+        (
+            "binary_sensor.chute_temperature_chambre",
+            "chute_temperature_chambre",
+            None,
+            Some("opening"),
+            None,
+            "mdi:window-open",
+        ),
+        (
+            "binary_sensor.chute_temperature_salon",
+            "chute_temperature_salon",
+            None,
+            Some("opening"),
+            None,
+            "mdi:window-open",
+        ),
+        (
+            "sensor.vitrocrossal_allumages_derniere_heure",
+            "vitrocrossal_burner_starts_last_hour",
+            None,
+            None,
+            Some("measurement"),
+            "mdi:fire-circle",
+        ),
+        (
+            "sensor.vitrocrossal_allumages_jour",
+            "vitrocrossal_burner_starts_daily_history",
+            None,
+            None,
+            Some("measurement"),
+            "mdi:fire-circle",
+        ),
+        (
+            "sensor.vitrocrossal_allumages_hier",
+            "vitrocrossal_burner_starts_yesterday_history",
+            None,
+            None,
+            Some("measurement"),
+            "mdi:history",
+        ),
+        (
+            "sensor.vitrocrossal_bruleur_temps_ecs_jour",
+            "vitrocrossal_burner_time_dhw_daily",
+            Some("h"),
+            Some("duration"),
+            Some("measurement"),
+            "mdi:water-boiler",
+        ),
+        (
+            "sensor.vitrocrossal_bruleur_temps_total_jour",
+            "vitrocrossal_burner_time_total_daily",
+            Some("h"),
+            Some("duration"),
+            Some("measurement"),
+            "mdi:clock-outline",
+        ),
+        (
+            "sensor.vitrocrossal_bruleur_temps_total_hier",
+            "vitrocrossal_burner_time_total_yesterday",
+            Some("h"),
+            Some("duration"),
+            Some("measurement"),
+            "mdi:history",
+        ),
+        (
+            "sensor.vitrocrossal_bruleur_temps_ecs_hier",
+            "vitrocrossal_burner_time_dhw_yesterday",
+            Some("h"),
+            Some("duration"),
+            Some("measurement"),
+            "mdi:history",
+        ),
+        (
+            "sensor.vitrocrossal_heures_bruleur_jour",
+            "vitrocrossal_burner_hours_today_display",
+            Some("h"),
+            None,
+            None,
+            "mdi:clock-outline",
+        ),
+        (
+            "sensor.vitrocrossal_heures_bruleur_hier",
+            "vitrocrossal_burner_hours_yesterday_display",
+            Some("h"),
+            None,
+            None,
+            "mdi:history",
+        ),
+        (
+            "sensor.vitrocrossal_duree_moyenne_cycle",
+            "vitrocrossal_avg_cycle_duration",
+            Some("min"),
+            None,
+            None,
+            "mdi:timer-outline",
+        ),
+        (
+            "sensor.vitrocrossal_statut_cycle",
+            "vitrocrossal_cycle_status",
+            None,
+            None,
+            None,
+            "mdi:fire-circle",
+        ),
+        (
+            "sensor.vitrocrossal_efficacite_condensation",
+            "vitrocrossal_condensation_efficiency",
+            None,
+            None,
+            None,
+            "mdi:water-percent",
+        ),
+        (
+            "sensor.vitrocrossal_depart_recommande_loi_d_eau",
+            "vitrocrossal_flow_target_recommended",
+            Some("°C"),
+            Some("temperature"),
+            None,
+            "mdi:chart-bell-curve-cumulative",
+        ),
+        (
+            "sensor.vitrocrossal_conseil_loi_d_eau",
+            "vitrocrossal_heating_curve_advisor",
+            None,
+            None,
+            None,
+            "mdi:head-lightbulb-outline",
+        ),
+        (
+            "sensor.vitrocrossal_puissance_bruleur_live",
+            "vitrocrossal_burner_power_live",
+            Some("kW"),
+            Some("power"),
+            None,
+            "mdi:flash",
+        ),
+        (
+            "sensor.temperature_exterieure_moyenne_24h",
+            "outside_temp_mean_24h",
+            Some("°C"),
+            Some("temperature"),
+            Some("measurement"),
+            "mdi:thermometer",
+        ),
+        (
+            "sensor.gaz_kwh_jour_effectif",
+            "gaz_kwh_today_effective",
+            Some("kWh"),
+            Some("energy"),
+            Some("total"),
+            "mdi:fire",
+        ),
+        (
+            "sensor.gaz_m3_jour_effectif",
+            "gaz_m3_today_effective",
+            Some("m³"),
+            Some("gas"),
+            None,
+            "mdi:fire",
+        ),
+        (
+            "sensor.gaz_cout_jour",
+            "gaz_cost_today",
+            Some("€"),
+            None,
+            None,
+            "mdi:currency-eur",
+        ),
+        (
+            "sensor.gaz_kwh_hier",
+            "gaz_kwh_yesterday",
+            Some("kWh"),
+            Some("energy"),
+            Some("total"),
+            "mdi:history",
+        ),
+        (
+            "sensor.gaz_kwh_avant_hier",
+            "gaz_kwh_before_yesterday",
+            Some("kWh"),
+            Some("energy"),
+            None,
+            "mdi:history",
+        ),
+        (
+            "sensor.gaz_kwh_j_3",
+            "gaz_kwh_j_minus_3",
+            Some("kWh"),
+            Some("energy"),
+            None,
+            "mdi:history",
+        ),
+        (
+            "sensor.gaz_cout_hier",
+            "gaz_cost_yesterday",
+            Some("€"),
+            None,
+            None,
+            "mdi:currency-eur",
+        ),
+        (
+            "sensor.gaz_officiel_dernier_jour_date",
+            "gaz_official_last_day_date",
+            None,
+            None,
+            None,
+            "mdi:calendar-check",
+        ),
+        (
+            "sensor.gaz_officiel_dernier_jour_kwh",
+            "gaz_official_last_day_kwh",
+            Some("kWh"),
+            Some("energy"),
+            None,
+            "mdi:fire",
+        ),
+        (
+            "sensor.gaz_officiel_dernier_jour_m3",
+            "gaz_official_last_day_m3",
+            Some("m³"),
+            Some("gas"),
+            None,
+            "mdi:fire",
+        ),
+        (
+            "sensor.gaz_officiel_dernier_jour_cout",
+            "gaz_official_last_day_cost",
+            Some("€"),
+            None,
+            None,
+            "mdi:currency-eur",
+        ),
+        (
+            "sensor.gaz_officiel_recalage_date",
+            "gaz_official_alignment_status",
+            None,
+            None,
+            None,
+            "mdi:calendar-sync",
+        ),
+        (
+            "sensor.gaz_officiel_ecart_telemetrie",
+            "gaz_official_telemetry_delta",
+            Some("kWh"),
+            None,
+            None,
+            "mdi:delta",
+        ),
+        (
+            "sensor.gaz_cout_mois",
+            "gaz_cost_month",
+            Some("€"),
+            None,
+            None,
+            "mdi:currency-eur",
+        ),
+        (
+            "sensor.gaz_cout_annee",
+            "gaz_cost_year",
+            Some("€"),
+            None,
+            None,
+            "mdi:currency-eur",
+        ),
+        (
+            "sensor.gaz_projection_mois",
+            "gaz_month_projection_kwh",
+            Some("kWh"),
+            None,
+            None,
+            "mdi:chart-line",
+        ),
+        (
+            "sensor.gaz_projection_cout_mois",
+            "gaz_month_projection_cost",
+            Some("€"),
+            None,
+            None,
+            "mdi:currency-eur",
+        ),
+        (
+            "sensor.gaz_reference_jour_kwh",
+            "gaz_reference_daily_kwh_sensor",
+            Some("kWh/j"),
+            None,
+            None,
+            "mdi:fire",
+        ),
+        (
+            "sensor.gaz_objectif_jour_kwh",
+            "gaz_target_daily_kwh_sensor",
+            Some("kWh/j"),
+            None,
+            None,
+            "mdi:target",
+        ),
+        (
+            "sensor.gaz_economie_jour_kwh",
+            "gaz_daily_saving_kwh",
+            Some("kWh"),
+            None,
+            None,
+            "mdi:leaf",
+        ),
+        (
+            "sensor.gaz_economie_jour_pourcentage",
+            "gaz_daily_saving_percent",
+            Some("%"),
+            None,
+            None,
+            "mdi:percent",
+        ),
+        (
+            "sensor.gaz_ecart_objectif_jour",
+            "gaz_daily_target_delta",
+            Some("kWh"),
+            None,
+            None,
+            "mdi:target",
+        ),
+        (
+            "sensor.gaz_ratio_objectif_jour",
+            "gaz_daily_target_ratio",
+            Some("%"),
+            None,
+            None,
+            "mdi:gauge",
+        ),
+        (
+            "sensor.gaz_economie_cumulee_mois_kwh",
+            "gaz_monthly_cumulative_saving_kwh",
+            Some("kWh"),
+            None,
+            None,
+            "mdi:leaf-circle",
+        ),
+        (
+            "sensor.gaz_economie_cumulee_mois_eur",
+            "gaz_monthly_cumulative_saving_eur",
+            Some("€"),
+            None,
+            None,
+            "mdi:cash-multiple",
+        ),
+        (
+            "sensor.gaz_conso_moyenne_journaliere_mois",
+            "gaz_daily_avg_month",
+            Some("kWh/j"),
+            None,
+            None,
+            "mdi:calendar-today",
+        ),
+        (
+            "sensor.gaz_statut_economie",
+            "gaz_saving_status",
+            None,
+            None,
+            None,
+            "mdi:home-thermometer",
+        ),
+        (
+            "sensor.gaz_dju_jour",
+            "gaz_dju_day",
+            Some("DJU"),
+            None,
+            None,
+            "mdi:snowflake-thermometer",
+        ),
+        (
+            "sensor.gaz_fraction_journee_ecoulee",
+            "gaz_day_progress_fraction",
+            None,
+            None,
+            None,
+            "mdi:progress-clock",
+        ),
+        (
+            "sensor.gaz_intensite_energetique",
+            "gaz_energy_intensity",
+            Some("kWh/DJU"),
+            None,
+            None,
+            "mdi:chart-bell-curve",
+        ),
+        (
+            "sensor.gaz_part_ecs_pourcentage",
+            "gaz_share_dhw_percent",
+            Some("%"),
+            None,
+            None,
+            "mdi:water-boiler",
+        ),
+        (
+            "sensor.gaz_part_chauffage_pourcentage",
+            "gaz_share_heating_percent",
+            Some("%"),
+            None,
+            None,
+            "mdi:radiator",
+        ),
+        (
+            "sensor.gaz_kwh_ecs_jour",
+            "gaz_kwh_dhw_today",
+            Some("kWh"),
+            None,
+            None,
+            "mdi:water-boiler",
+        ),
+        (
+            "sensor.gaz_kwh_chauffage_jour",
+            "gaz_kwh_heating_today",
+            Some("kWh"),
+            None,
+            None,
+            "mdi:radiator",
+        ),
+        (
+            "sensor.gaz_cout_ecs_jour",
+            "gaz_cost_dhw_today",
+            Some("€"),
+            None,
+            None,
+            "mdi:currency-eur",
+        ),
+        (
+            "sensor.gaz_cout_chauffage_jour",
+            "gaz_cost_heating_today",
+            Some("€"),
+            None,
+            None,
+            "mdi:currency-eur",
+        ),
+        (
+            "sensor.gaz_statut_ecs",
+            "gaz_ecs_status",
+            None,
+            None,
+            None,
+            "mdi:water-boiler-auto",
+        ),
+        (
+            "sensor.heating_kwh_per_dj",
+            "heating_kwh_per_dj",
+            Some("kWh/DJU"),
+            None,
+            Some("measurement"),
+            "mdi:fire-circle",
+        ),
+        (
+            "sensor.gaz_total_kwh_per_dj",
+            "gaz_total_kwh_per_dj",
+            Some("kWh/DJU"),
+            None,
+            Some("measurement"),
+            "mdi:gas-burner",
+        ),
+        (
+            "sensor.heating_condensing_ratio",
+            "heating_condensing_ratio",
+            Some("%"),
+            None,
+            None,
+            "mdi:water-percent",
+        ),
+        (
+            "sensor.heating_short_cycles",
+            "heating_short_cycles",
+            Some("cycles/h"),
+            None,
+            Some("measurement"),
+            "mdi:chart-timeline-variant",
+        ),
+        (
+            "sensor.heating_setpoint_gap",
+            "heating_setpoint_gap",
+            Some("°C"),
+            None,
+            Some("measurement"),
+            "mdi:thermometer-chevron-up",
+        ),
+        (
+            "sensor.hestia_heartbeat",
+            "hestia_heartbeat",
+            None,
+            None,
+            None,
+            "mdi:heart-pulse",
+        ),
+        (
+            "sensor.hestia_mode",
+            "hestia_mode",
+            None,
+            None,
+            None,
+            "mdi:shield-check",
+        ),
+        (
+            "sensor.hestia_uptime_seconds",
+            "hestia_uptime_seconds",
+            Some("s"),
+            None,
+            Some("measurement"),
+            "mdi:timer-outline",
+        ),
+        (
+            "sensor.hestia_vicare_writes_today",
+            "hestia_vicare_writes_today",
+            Some("writes"),
+            None,
+            Some("measurement"),
+            "mdi:counter",
+        ),
+        (
+            "sensor.hestia_last_decision",
+            "hestia_last_decision",
+            None,
+            None,
+            None,
+            "mdi:information-outline",
+        ),
+        (
+            "binary_sensor.hestia_ecs_boost_active",
+            "hestia_ecs_boost_active",
+            None,
+            Some("running"),
+            None,
+            "mdi:water-boiler",
+        ),
+    ];
+    specs
+        .into_iter()
+        .map(
+            |(entity_id, unique_id, unit, device_class, state_class, icon)| {
+                let mut definition = SensorDefinition::new(entity_id, unique_id, entity_id);
+                if let Some(unit) = unit {
+                    definition = definition.with_unit(unit);
+                }
+                if let Some(device_class) = device_class {
+                    definition = definition.with_device_class(device_class);
+                }
+                if let Some(state_class) = state_class {
+                    definition = definition.with_state_class(state_class);
+                }
+                definition.with_icon(icon)
+            },
+        )
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::types::{BinaryInterval, DailyEnergy, SensorReading, TempSample};
+    use crate::ha::publisher::{FakePublisher, StatePublisher};
+    use crate::ha::rest_client::HaStateHistoryPoint;
+    use crate::store::sqlite::ShadowDiffEntry;
+    use chrono::{NaiveDate, NaiveTime, TimeZone};
+    use chrono_tz::Europe::Paris;
+
+    fn paris_ms(date: &str, time: &str) -> i64 {
+        let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+        let time = NaiveTime::parse_from_str(time, "%H:%M:%S").unwrap();
+        Paris
+            .from_local_datetime(&chrono::NaiveDateTime::new(date, time))
+            .single()
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    fn history_point(entity_id: &str, state: &str, last_changed_ms: i64) -> HaStateHistoryPoint {
+        HaStateHistoryPoint {
+            entity_id: entity_id.to_owned(),
+            state: state.to_owned(),
+            last_changed_ms,
+        }
+    }
+
+    fn valid<T>(value: T) -> SensorReading<T> {
+        SensorReading::Valid(value)
+    }
+
+    #[test]
+    fn outside_seed_sample_rejects_non_finite_temperatures() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut snapshot = WorldSnapshot::default();
+            snapshot.outside_temperature = SensorReading::Valid(value);
+            assert!(outside_seed_sample(&snapshot, 1).is_none());
+        }
+
+        let mut snapshot = WorldSnapshot::default();
+        snapshot.outside_temperature = SensorReading::Valid(4.5);
+        let sample = outside_seed_sample(&snapshot, 1).unwrap();
+        assert_eq!(sample.sensor_key, "outside");
+        assert_eq!(sample.ts_ms, 1);
+        assert_eq!(sample.temp_c, 4.5);
+    }
+
+    #[test]
+    fn outside_history_samples_are_finite_sorted_and_keep_the_latest_anchor() {
+        let start = paris_ms("2026-12-20", "12:00:00");
+        let end = paris_ms("2026-12-21", "12:00:00");
+        let points = vec![
+            history_point(
+                "sensor.vitrocrossal_300_cu3a_outside_temperature",
+                "100",
+                start - 2_000,
+            ),
+            history_point(
+                "sensor.vitrocrossal_300_cu3a_outside_temperature",
+                "99",
+                start - 1,
+            ),
+            history_point(
+                "sensor.vitrocrossal_300_cu3a_outside_temperature",
+                "6.5",
+                start + 1_000,
+            ),
+            history_point(
+                "sensor.vitrocrossal_300_cu3a_outside_temperature",
+                "NaN",
+                start + 2_000,
+            ),
+            history_point("sensor.other", "100", start + 3_000),
+            history_point(
+                "sensor.vitrocrossal_300_cu3a_outside_temperature",
+                "7.5",
+                end,
+            ),
+            history_point(
+                "sensor.vitrocrossal_300_cu3a_outside_temperature",
+                "inf",
+                end + 1,
+            ),
+        ];
+
+        let samples = outside_history_samples(&points, start, end);
+
+        assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0].temp_c, 99.0);
+        assert_eq!(samples[0].ts_ms, start - 1);
+        assert_eq!(samples[1].temp_c, 6.5);
+        assert_eq!(samples[1].ts_ms, start + 1_000);
+        assert_eq!(samples[2].temp_c, 7.5);
+        assert_eq!(samples[2].ts_ms, end);
+        assert!(samples.iter().all(|sample| sample.sensor_key == "outside"));
+    }
+
+    #[test]
+    fn binary_history_reconstructs_closed_and_open_intervals() {
+        let start = paris_ms("2026-12-21", "00:00:00");
+        let end = paris_ms("2026-12-21", "20:00:00");
+        let entity = "binary_sensor.vitrocrossal_300_cu3a_burner";
+        let points = vec![
+            history_point(entity, "off", start - 3_600_000),
+            history_point(entity, "on", paris_ms("2026-12-21", "10:00:00")),
+            history_point(entity, "off", paris_ms("2026-12-21", "10:30:00")),
+            history_point(entity, "on", paris_ms("2026-12-21", "19:00:00")),
+        ];
+
+        let intervals = reconstruct_binary_intervals(IntervalKind::Burner, &points, start, end);
+
+        assert_eq!(intervals.len(), 2);
+        assert_eq!(
+            intervals[0].started_at_ms,
+            paris_ms("2026-12-21", "10:00:00")
+        );
+        assert_eq!(
+            intervals[0].ended_at_ms,
+            Some(paris_ms("2026-12-21", "10:30:00"))
+        );
+        assert_eq!(
+            intervals[1].started_at_ms,
+            paris_ms("2026-12-21", "19:00:00")
+        );
+        assert_eq!(intervals[1].ended_at_ms, None);
+
+        let clipped = reconstruct_binary_intervals(
+            IntervalKind::Burner,
+            &[
+                history_point(entity, "on", start - 3_600_000),
+                history_point(entity, "off", start + 3_600_000),
+            ],
+            start,
+            end,
+        );
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0].started_at_ms, start);
+        assert_eq!(clipped[0].ended_at_ms, Some(start + 3_600_000));
+    }
+
+    #[test]
+    fn binary_history_does_not_bridge_unknown_gaps() {
+        let start = paris_ms("2026-12-21", "00:00:00");
+        let end = paris_ms("2026-12-21", "20:00:00");
+        let entity = "binary_sensor.vitrocrossal_300_cu3a_burner";
+        let points = vec![
+            history_point(entity, "on", paris_ms("2026-12-21", "10:00:00")),
+            history_point(entity, "unavailable", paris_ms("2026-12-21", "11:00:00")),
+            history_point(entity, "off", paris_ms("2026-12-21", "12:00:00")),
+            history_point(entity, "on", paris_ms("2026-12-21", "13:00:00")),
+        ];
+
+        let intervals = reconstruct_binary_intervals(IntervalKind::Burner, &points, start, end);
+
+        assert_eq!(intervals.len(), 2);
+        assert_eq!(
+            intervals[0].ended_at_ms,
+            Some(paris_ms("2026-12-21", "11:00:00"))
+        );
+        assert_eq!(
+            intervals[1].started_at_ms,
+            paris_ms("2026-12-21", "13:00:00")
+        );
+        assert_eq!(intervals[1].ended_at_ms, None);
+    }
+
+    #[test]
+    fn seed_interval_merge_preserves_existing_open_intervals() {
+        let mut state = EngineState::default();
+        state
+            .binary_intervals
+            .push(BinaryInterval::new(IntervalKind::Burner, 100));
+
+        merge_seed_interval(
+            &mut state,
+            BinaryInterval {
+                kind: IntervalKind::Burner,
+                started_at_ms: 100,
+                ended_at_ms: Some(200),
+            },
+        );
+        merge_seed_interval(&mut state, BinaryInterval::new(IntervalKind::Burner, 300));
+        merge_seed_interval(
+            &mut state,
+            BinaryInterval {
+                kind: IntervalKind::Burner,
+                started_at_ms: 400,
+                ended_at_ms: Some(500),
+            },
+        );
+
+        assert_eq!(state.binary_intervals.len(), 2);
+        assert_eq!(state.binary_intervals[0].started_at_ms, 100);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, None);
+        assert_eq!(state.binary_intervals[1].started_at_ms, 400);
+    }
+
+    #[test]
+    fn official_daily_seed_preserves_existing_telemetry_estimates() {
+        let now = paris_ms("2026-12-21", "12:00:00");
+        let mut state = EngineState::default();
+
+        seed_official_daily_energy(&mut state, "2026-12-19", 42.0, now);
+        let seeded = state.daily_energy.get("2026-12-19").unwrap();
+        assert_eq!(seeded.estimated_kwh, 42.0);
+        assert_eq!(seeded.gazpar_kwh, Some(42.0));
+        assert!(seeded.finalized);
+
+        let mut existing = DailyEnergy::empty("2026-12-20", 123);
+        existing.estimated_kwh = 35.0;
+        state.daily_energy.insert("2026-12-20".to_owned(), existing);
+        seed_official_daily_energy(&mut state, "2026-12-20", 42.0, now);
+        let existing = state.daily_energy.get("2026-12-20").unwrap();
+        assert_eq!(existing.estimated_kwh, 35.0);
+        assert_eq!(existing.gazpar_kwh, Some(42.0));
+        assert_eq!(existing.updated_at_ms, 123);
+    }
+
+    #[tokio::test]
+    async fn apply_history_seed_persists_samples_intervals_daily_rows_and_latch() {
+        let store = StoreActor::open(":memory:").unwrap();
+        let now = paris_ms("2026-12-21", "20:58:00");
+        let start = paris_ms("2026-12-20", "00:00:00");
+        let mut snapshot = WorldSnapshot {
+            outside_temperature: valid(5.0),
+            burner: valid(true),
+            dhw_charging: valid(false),
+            dhw_target: valid(10.0),
+            gaz_kwh_hier: valid(50.0),
+            gaz_kwh_avant_hier: valid(40.0),
+            gaz_kwh_j_3: valid(30.0),
+            ..WorldSnapshot::default()
+        };
+        snapshot.dhw_burner_h_today = SensorReading::Unknown;
+        let history = HistorySeed {
+            outside_ok: true,
+            binary_ok: true,
+            outside: vec![
+                history_point(OUTSIDE_TEMPERATURE_ENTITY, "4.0", now - 7_200_000),
+                history_point(OUTSIDE_TEMPERATURE_ENTITY, "6.0", now - 3_600_000),
+            ],
+            binary: vec![
+                history_point(BURNER_ENTITY, "off", start - 3_600_000),
+                history_point(DHW_CHARGING_ENTITY, "off", start - 3_600_000),
+                history_point(BURNER_ENTITY, "on", paris_ms("2026-12-21", "19:00:00")),
+                history_point(
+                    DHW_CHARGING_ENTITY,
+                    "on",
+                    paris_ms("2026-12-21", "19:00:00"),
+                ),
+                history_point(BURNER_ENTITY, "off", paris_ms("2026-12-21", "19:30:00")),
+                history_point(
+                    DHW_CHARGING_ENTITY,
+                    "off",
+                    paris_ms("2026-12-21", "19:30:00"),
+                ),
+                history_point(BURNER_ENTITY, "on", paris_ms("2026-12-21", "20:30:00")),
+            ],
+        };
+        let mut state = EngineState::default();
+
+        let summary = apply_history_seed(&store, &mut state, &snapshot, &history, now)
+            .await
+            .unwrap();
+
+        assert_eq!(summary.temp_samples, 3);
+        assert_eq!(summary.intervals, 3);
+        assert_eq!(summary.daily_rows, 4);
+        assert!(summary.first_charge_done_latched);
+        assert_eq!(state.temp_samples.len(), 3);
+        assert_eq!(state.binary_intervals.len(), 3);
+        assert_eq!(
+            state
+                .binary_intervals
+                .iter()
+                .filter(|interval| interval.kind == IntervalKind::Burner
+                    && interval.ended_at_ms.is_none())
+                .count(),
+            1
+        );
+        assert_eq!(state.first_charge_done_date.as_deref(), Some("2026-12-21"));
+        assert_eq!(
+            store
+                .temp_between("outside", now - 86_400_000, now + 1)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            store
+                .intervals_between(None, start, now + 1)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        let official = store.daily_get("2026-12-19").await.unwrap().unwrap();
+        assert_eq!(official.estimated_kwh, 40.0);
+        assert_eq!(official.gazpar_kwh, Some(40.0));
+        let today = store.daily_get("2026-12-21").await.unwrap().unwrap();
+        assert!(today.dhw_burner_s >= 1_800.0);
+        assert!(store.kv_get(ENGINE_STATE_KEY).await.unwrap().is_some());
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_history_seed_falls_back_to_current_point_and_official_days() {
+        let store = StoreActor::open(":memory:").unwrap();
+        let now = paris_ms("2026-12-21", "12:00:00");
+        let snapshot = WorldSnapshot {
+            outside_temperature: valid(5.0),
+            gaz_kwh_hier: valid(50.0),
+            gaz_kwh_avant_hier: valid(40.0),
+            gaz_kwh_j_3: valid(30.0),
+            ..WorldSnapshot::default()
+        };
+        let mut state = EngineState::default();
+
+        let summary =
+            apply_history_seed(&store, &mut state, &snapshot, &HistorySeed::default(), now)
+                .await
+                .unwrap();
+
+        assert_eq!(summary.temp_samples, 1);
+        assert_eq!(summary.intervals, 0);
+        assert_eq!(summary.daily_rows, 3);
+        assert!(!summary.first_charge_done_latched);
+        assert_eq!(state.temp_samples.len(), 1);
+        assert!(state.binary_intervals.is_empty());
+        assert!(!state.daily_energy.contains_key("2026-12-21"));
+        assert_eq!(
+            state.daily_energy.get("2026-12-20").unwrap().estimated_kwh,
+            50.0
+        );
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publish_changed_values_dedups_and_caches_only_successes() {
+        let fake = FakePublisher::new();
+        let publisher: &dyn StatePublisher = &fake;
+        let definition = SensorDefinition::new("sensor.test", "hestia_test", "Test");
+        let definitions = BTreeMap::from([("sensor.test".to_owned(), definition)]);
+        let mut cache = std::collections::HashMap::new();
+        let value = SensorValue::new("sensor.test", "19.0").with_attribute("code", "optimal");
+
+        publish_changed_values(
+            publisher,
+            &definitions,
+            &mut cache,
+            std::slice::from_ref(&value),
+        )
+        .await;
+        assert_eq!(cache.get("sensor.test"), Some(&value));
+        let sent = fake.published_messages().len();
+        assert!(sent > 0);
+
+        publish_changed_values(
+            publisher,
+            &definitions,
+            &mut cache,
+            std::slice::from_ref(&value),
+        )
+        .await;
+        assert_eq!(fake.published_messages().len(), sent);
+
+        let changed = SensorValue::new("sensor.test", "20.0").with_attribute("code", "optimal");
+        publish_changed_values(
+            publisher,
+            &definitions,
+            &mut cache,
+            std::slice::from_ref(&changed),
+        )
+        .await;
+        assert!(fake.published_messages().len() > sent);
+        assert_eq!(cache.get("sensor.test"), Some(&changed));
+
+        let wrong_definition = SensorDefinition::new("sensor.other", "hestia_other", "Other");
+        let invalid_definitions = BTreeMap::from([("sensor.test".to_owned(), wrong_definition)]);
+        let mut failed_cache = std::collections::HashMap::new();
+        publish_changed_values(
+            publisher,
+            &invalid_definitions,
+            &mut failed_cache,
+            std::slice::from_ref(&value),
+        )
+        .await;
+        assert!(failed_cache.is_empty());
+    }
+
+    #[test]
+    fn heartbeat_gate_silences_a_missing_helper_until_it_appears() {
+        let mut states = BTreeMap::new();
+        let mut missing_logged = false;
+
+        assert!(!should_send_ws_heartbeat(&states, &mut missing_logged));
+        assert!(missing_logged);
+        assert!(!should_send_ws_heartbeat(&states, &mut missing_logged));
+
+        states.insert(
+            HEARTBEAT_ENTITY.to_owned(),
+            HaState {
+                entity_id: HEARTBEAT_ENTITY.to_owned(),
+                state: "2026-12-21 12:00:00".to_owned(),
+                attributes: Default::default(),
+            },
+        );
+        assert!(should_send_ws_heartbeat(&states, &mut missing_logged));
+    }
+
+    fn shadow_entry(
+        id: i64,
+        subject: &str,
+        rust_value: Option<&str>,
+        ha_live_value: Option<&str>,
+        diverged: bool,
+    ) -> ShadowDiffEntry {
+        ShadowDiffEntry {
+            id,
+            ts_ms: id,
+            subject: subject.to_owned(),
+            rust_value: rust_value.map(str::to_owned),
+            ha_live_value: ha_live_value.map(str::to_owned),
+            diverged,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn shadow_summary_groups_subjects_and_keeps_the_latest_values() {
+        let rows = vec![
+            shadow_entry(1, "vicare_target", Some("19"), Some("18"), true),
+            shadow_entry(2, "ecs_target", Some("50"), Some("10"), true),
+            shadow_entry(3, "vicare_target", Some("20"), None, false),
+        ];
+
+        let summary = summarize_shadow_rows(&rows);
+
+        assert_eq!(summary.len(), 2);
+        assert_eq!(summary[0].subject, "ecs_target");
+        assert_eq!(summary[0].total, 1);
+        assert_eq!(summary[0].diverged, 1);
+        assert_eq!(summary[1].subject, "vicare_target");
+        assert_eq!(summary[1].total, 2);
+        assert_eq!(summary[1].diverged, 1);
+        assert_eq!(summary[1].last_rust, "20");
+        assert_eq!(summary[1].last_ha, "");
+    }
+
+    #[tokio::test]
+    async fn all_off_seed_history_backs_zero_without_an_evaluation_timestamp() {
+        let store = StoreActor::open(":memory:").unwrap();
+        let now = paris_ms("2026-12-21", "12:00:00");
+        let start = seed_window_start_ms(now).unwrap();
+        let snapshot = WorldSnapshot {
+            outside_temperature: valid(5.0),
+            dju_base_temperature: valid(18.0),
+            burner: valid(false),
+            dhw_charging: valid(false),
+            gaz_kwh_jour: SensorReading::Unknown,
+            ..WorldSnapshot::default()
+        };
+        let history = HistorySeed {
+            binary_ok: true,
+            binary: vec![
+                history_point(BURNER_ENTITY, "off", start),
+                history_point(DHW_CHARGING_ENTITY, "off", start),
+            ],
+            ..HistorySeed::default()
+        };
+        let mut state = EngineState::default();
+
+        let summary = apply_history_seed(&store, &mut state, &snapshot, &history, now)
+            .await
+            .unwrap();
+        assert_eq!(summary.intervals, 0);
+        assert_eq!(summary.daily_rows, 2);
+        state.last_evaluation_ms = None;
+
+        let output = engine::evaluate(
+            &snapshot,
+            &state,
+            now + 60_000,
+            &crate::domain::model::DomainConfig::default(),
+            &[],
+        );
+        let ratio = output
+            .sensors
+            .iter()
+            .find(|sensor| sensor.entity_id == "sensor.gaz_ratio_objectif_jour")
+            .unwrap();
+        assert_eq!(ratio.value, "0.0");
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn persist_state_rejects_non_finite_values_before_writing() {
+        let path = std::env::temp_dir().join(format!(
+            "hestia-persist-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let store = StoreActor::open(&path).unwrap();
+
+        let mut engine_float = EngineState::default();
+        engine_float.last_dju = Some(f64::NAN);
+        let mut daily_float = EngineState::default();
+        let mut day = DailyEnergy::empty("2026-01-15", 0);
+        day.total_burner_s = f64::INFINITY;
+        daily_float.daily_energy.insert(day.paris_date.clone(), day);
+        let mut sample_float = EngineState::default();
+        sample_float
+            .temp_samples
+            .push(TempSample::new("outside", 1, f64::NEG_INFINITY));
+
+        for (field, state) in [
+            ("last_dju", engine_float),
+            ("daily_energy[2026-01-15].total_burner_s", daily_float),
+            ("temp_samples[0].temp_c", sample_float),
+        ] {
+            let error = persist_state(&store, &state, 1).await.unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
+            assert_eq!(store.kv_get(ENGINE_STATE_KEY).await.unwrap(), None);
+        }
+
+        store.shutdown().await.unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_cli_creates_an_independently_readable_destination() {
+        let source = std::env::temp_dir().join(format!(
+            "hestia-backup-source-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let destination = std::env::temp_dir().join(format!(
+            "hestia-backup-destination-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let config = Config::from_lookup(|key| match key {
+            "HA_URL" => Some("http://127.0.0.1:8123".to_owned()),
+            "HA_TOKEN" => Some("dummy".to_owned()),
+            "MQTT_HOST" => Some("127.0.0.1".to_owned()),
+            "HESTIA_SQLITE_PATH" => Some(source.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let store = StoreActor::open(&source).unwrap();
+        store.kv_set("key", "value", 1).await.unwrap();
+        store.shutdown().await.unwrap();
+
+        backup(config, destination.clone()).await.unwrap();
+
+        let backup = StoreActor::open(&destination).unwrap();
+        assert_eq!(backup.integrity_check().await.unwrap(), "ok");
+        assert_eq!(
+            backup.kv_get("key").await.unwrap(),
+            Some("value".to_owned())
+        );
+        backup.shutdown().await.unwrap();
+        for path in [&source, &destination] {
+            for suffix in ["", "-wal", "-shm"] {
+                std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+            }
+        }
+    }
+
+    fn backup_test_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "hestia-{tag}-backup-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ))
+    }
+
+    fn valid_backup(tag: &str) -> PathBuf {
+        let path = backup_test_path(tag);
+        let store = crate::store::SqliteStore::open_in_memory().unwrap();
+        store.kv_set("key", "value", 1).unwrap();
+        store.backup(&path).unwrap();
+        path
+    }
+
+    async fn assert_backup_rejected_without_mutation(path: &Path, expected_error: &str) {
+        let before = std::fs::read(path).unwrap();
+        let result = verify_backup_destination(path).await;
+        let after = std::fs::read(path).unwrap();
+        let sidecars_exist = ["-wal", "-shm"]
+            .iter()
+            .any(|suffix| PathBuf::from(format!("{}{suffix}", path.display())).exists());
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+        }
+
+        let error = result.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(expected_error),
+            "expected `{expected_error}` in `{message}`"
+        );
+        assert_eq!(after, before, "verification changed the destination bytes");
+        assert!(!sidecars_exist, "verification created SQLite sidecars");
+    }
+
+    #[tokio::test]
+    async fn backup_destination_verification_rejects_an_empty_file_without_mutating_it() {
+        let path = backup_test_path("empty");
+        std::fs::write(&path, b"").unwrap();
+        assert_backup_rejected_without_mutation(
+            &path,
+            "missing required Hestia table `schema_meta`",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn backup_destination_verification_rejects_a_foreign_database_without_mutating_it() {
+        let path = backup_test_path("foreign");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY); INSERT INTO unrelated VALUES (1);")
+            .unwrap();
+        connection.close().unwrap();
+        assert_backup_rejected_without_mutation(
+            &path,
+            "missing required Hestia table `schema_meta`",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn backup_destination_verification_rejects_a_non_database() {
+        let path = backup_test_path("invalid");
+        std::fs::write(&path, b"not a sqlite database").unwrap();
+        assert_backup_rejected_without_mutation(&path, "backup destination").await;
+    }
+
+    #[tokio::test]
+    async fn backup_destination_verification_rejects_a_wrong_schema_version() {
+        let path = valid_backup("wrong-version");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let updated = connection
+            .execute("UPDATE schema_meta SET version = 99 WHERE version = 1", [])
+            .unwrap();
+        assert_eq!(updated, 1);
+        connection.close().unwrap();
+
+        assert_backup_rejected_without_mutation(&path, "expected schema version 1, found 99").await;
+    }
+
+    #[tokio::test]
+    async fn backup_destination_verification_rejects_logical_corruption() {
+        let path = valid_backup("corrupt");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        // Leave every Hestia table and the schema version readable, but orphan
+        // the index b-tree so integrity_check returns a non-ok diagnostic.
+        connection
+            .execute_batch(
+                "PRAGMA writable_schema = ON;
+                 DELETE FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_action_log_ts';
+                 PRAGMA schema_version = 42;",
+            )
+            .unwrap();
+        connection.close().unwrap();
+
+        assert_backup_rejected_without_mutation(&path, "integrity_check failed").await;
+    }
+}

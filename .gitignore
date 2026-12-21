@@ -1,0 +1,22 @@
+# Read-only reference snapshot; never commit local HA configuration or secrets.
+fichierha/
+
+# Local secrets and environment files.
+.env
+.env.*
+!.env.example
+secrets.yaml
+**/secrets.yaml
+
+# Runtime state and local databases.
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Rust build artifacts and local tooling.
+target/
+.superpowers/
+.worktrees/
+*.rs.bk
+*.log

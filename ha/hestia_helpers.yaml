@@ -1,0 +1,270 @@
+# =============================================================================
+# Package Home Assistant — hestia_helpers.yaml
+# Helpers UI conservés + scripts proxies de commande + miroirs de rollback.
+#
+# Règles verrouillées :
+#   * AUCUN `initial:` sur les input_number (décision D-Q12) : les réglages
+#     utilisateur sont restaurés par HA et ne sont plus écrasés au reboot.
+#   * Les scripts boost n'appellent JAMAIS ViCare directement : ils émettent
+#     l'événement HA `hestia_command` ; hestiad décide et écrit (quota,
+#     verrous, in_flight_writes).
+#   * timer.hot_water_boost est un MIROIR VISUEL unidirectionnel (hestiad y
+#     appelle timer.start/cancel pour Lovelace) — jamais une entrée de
+#     commande ; SQLite est la seule source de vérité du boost.
+#   * Les miroirs vicare_last_mode_change / securite_vanne_chambre_bloquee
+#     sont écrits par hestiad pendant la Phase 3 pour qu'un rollback d'urgence
+#     réveille les anciens YAML avec les vrais cooldowns et le vrai verrou TRV.
+#
+# Validation HA (check_config) à la charge de l'opérateur sur le système
+# live — jamais depuis le dépôt hestiad.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Consignes de chauffage (UI). Valeurs typiques en commentaire ; pas d'initial:.
+# -----------------------------------------------------------------------------
+input_number:
+  heating_chambre_sleep:
+    name: "Consigne chambre nuit"          # typique 17 °C
+    min: 5
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:bed
+    mode: box
+  heating_chambre_eco:
+    name: "Consigne chambre éco"           # typique 16 °C
+    min: 5
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:bed-outline
+    mode: box
+  heating_chambre_away:
+    name: "Consigne chambre absence"       # 14,0 °C (décision verrouillée)
+    min: 5
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:bag-suitcase
+    mode: box
+  heating_salon_day:
+    name: "Consigne salon jour"            # typique 19 °C
+    min: 5
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:sofa
+    mode: box
+  heating_salon_evening:
+    name: "Consigne salon soirée"          # typique 19,5–20 °C
+    min: 5
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:sofa-outline
+    mode: box
+  heating_salon_night:
+    name: "Consigne salon nuit"            # typique 17 °C
+    min: 5
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:weather-night
+    mode: box
+  heating_salon_away:
+    name: "Consigne salon absence longue"  # 16 °C (>= 4 h)
+    min: 5
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:bag-suitcase-outline
+    mode: box
+  heating_salon_away_short:
+    name: "Consigne salon absence courte"  # 18 °C (2–4 h)
+    min: 5
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:walk
+    mode: box
+  gaz_price_kwh:
+    name: "Prix du gaz"                    # typique ~0,10 €/kWh
+    min: 0
+    max: 1
+    step: 0.001
+    unit_of_measurement: "€/kWh"
+    icon: mdi:currency-eur
+    mode: box
+  dju_base_temperature:
+    name: "Température de base DJU"        # typique 18 °C
+    min: 0
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer-lines
+    mode: box
+  gaz_converter_factor_kwh_m3:
+    name: "Facteur de conversion Gazpar"   # typique ~10,5 kWh/m³ (> 9,0 requis)
+    min: 9
+    max: 12
+    step: 0.01
+    unit_of_measurement: "kWh/m³"
+    icon: mdi:counter
+    mode: box
+
+# -----------------------------------------------------------------------------
+# Interrupteurs UI & miroirs de sécurité/rollback.
+# -----------------------------------------------------------------------------
+input_boolean:
+  chauffage_mode_absence_forcee:
+    name: "Absence forcée (chauffage)"
+    icon: mdi:home-export-outline
+  ecs_coupure_weekend_absent:
+    name: "Couper l'ECS le week-end en absence"
+    icon: mdi:water-off
+  heating_curve_autotuning_enabled:
+    name: "Auto-calibration loi d'eau (pente 20h30)"
+    icon: mdi:tune
+  ecs_rattrapage_legionelle:
+    name: "Rattrapage anti-légionelle requis"
+    icon: mdi:bacteria-outline
+  ecs_rattrapage_matinal_requis:
+    name: "Rattrapage ECS matinal requis"
+    icon: mdi:water-boiler-alert
+  # Bascule/rollback propre entre YAML legacy et hestiad.
+  hestia_takeover_active:
+    name: "Hestia a le contrôle (takeover)"
+    icon: mdi:swap-horizontal
+  # MIROIR DE ROLLBACK (Phase 3) : écrit par hestiad, lu par les anciens YAML
+  # ET par le watchdog (ne jamais rouvrir le TRV si on). Pas d'initial: —
+  # l'état doit survivre aux redémarrages HA.
+  securite_vanne_chambre_bloquee:
+    name: "Sécurité vanne chambre bloquée (miroir)"
+    icon: mdi:radiator-disabled
+
+input_datetime:
+  chauffage_retour_prevu:
+    name: "Retour prévu (préchauffage 3 h avant)"
+    has_date: true
+    has_time: true
+    icon: mdi:home-import-outline
+  # MIROIR DE ROLLBACK (Phase 3) : dernier changement de mode ViCare réel,
+  # écrit par hestiad pour préserver les cooldowns en cas de retour YAML.
+  vicare_last_mode_change:
+    name: "Dernier changement de mode ViCare (miroir)"
+    has_date: true
+    has_time: true
+    icon: mdi:history
+  house_empty_since:
+    name: "Maison vide depuis"
+    has_date: true
+    has_time: true
+    icon: mdi:home-export-outline
+  thermostat1_last_set:
+    name: "Dernière commande du robinet chambre"
+    has_date: true
+    has_time: true
+    icon: mdi:history
+  heating_curve_last_shift_change:
+    name: "Dernier changement de shift de la loi d'eau"
+    has_date: true
+    has_time: true
+    icon: mdi:history
+  heating_curve_last_slope_change:
+    name: "Dernier changement de pente de la loi d'eau"
+    has_date: true
+    has_time: true
+    icon: mdi:history
+
+# -----------------------------------------------------------------------------
+# Compteurs Gazpar officiels (dependent de sensor.gazpar_energy/volume dans HA).
+# -----------------------------------------------------------------------------
+utility_meter:
+  gaz_kwh_jour:
+    source: sensor.gazpar_energy
+    unique_id: gaz_kwh_jour
+    cycle: daily
+    periodically_resetting: false
+    name: "Gaz kWh jour"
+  gaz_kwh_mois:
+    source: sensor.gazpar_energy
+    unique_id: gaz_kwh_mois
+    cycle: monthly
+    periodically_resetting: false
+    name: "Gaz kWh mois"
+  gaz_kwh_annee:
+    source: sensor.gazpar_energy
+    unique_id: gaz_kwh_annee
+    cycle: yearly
+    periodically_resetting: false
+    name: "Gaz kWh année"
+  gaz_m3_jour:
+    source: sensor.gazpar_volume
+    unique_id: gaz_m3_jour
+    cycle: daily
+    periodically_resetting: false
+    name: "Gaz m³ jour"
+  gaz_m3_mois:
+    source: sensor.gazpar_volume
+    unique_id: gaz_m3_mois
+    cycle: monthly
+    periodically_resetting: false
+    name: "Gaz m³ mois"
+  gaz_m3_annee:
+    source: sensor.gazpar_volume
+    unique_id: gaz_m3_annee
+    cycle: yearly
+    periodically_resetting: false
+    name: "Gaz m³ année"
+
+# -----------------------------------------------------------------------------
+# MIROIR VISUEL UNIQUEMENT — jamais une entrée de commande.
+# hestiad appelle timer.start/timer.cancel pour l'affichage Lovelace et
+# n'écoute JAMAIS timer.started/timer.cancelled (zéro boucle d'événements).
+# -----------------------------------------------------------------------------
+timer:
+  hot_water_boost:
+    name: "Boost ECS (miroir visuel)"
+    duration: "01:00:00"
+    icon: mdi:water-boiler
+
+# -----------------------------------------------------------------------------
+# Scripts proxies de commande — ZÉRO appel ViCare direct.
+# -----------------------------------------------------------------------------
+script:
+  # Boost ECS 1 h : émet l'événement HA dédié ; hestiad applique les verrous
+  # (plage 19h–22h, first_charge_done, quota) et écrit la consigne.
+  hot_water_boost_1h:
+    alias: "Boost ECS 1 h (proxy hestiad)"
+    icon: mdi:water-plus
+    sequence:
+      - event: hestia_command
+        event_data:
+          action: ecs_boost_1h
+
+  # Annulation du boost depuis Lovelace (même canal d'événement).
+  hot_water_boost_cancel:
+    alias: "Annulation boost ECS (proxy hestiad)"
+    icon: mdi:water-off-outline
+    sequence:
+      - event: hestia_command
+        event_data:
+          action: ecs_boost_cancel
+
+  # Réarmement manuel du verrou TRV : aucune remise à zéro temporisée
+  # automatique ; hestiad vérifie les preuves physiques et le mode absence.
+  rearm_trv_lock:
+    alias: "Réarmer le verrou du robinet chambre (proxy hestiad)"
+    icon: mdi:valve-closed
+    sequence:
+      - event: hestia_command
+        event_data:
+          action: rearm_trv_lock
+
+  # Relais strict vers script.hot_water_boost_1h — aucune écriture ViCare
+  # directe, aucune logique propre.
+  boost_eau_chaude_2_douches:
+    alias: "Boost eau chaude 2 douches (relais)"
+    icon: mdi:shower
+    sequence:
+      - service: script.hot_water_boost_1h

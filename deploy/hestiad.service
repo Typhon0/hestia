@@ -1,0 +1,46 @@
+# hestiad.service — démon de régulation Hestia
+# Cible : LXC Proxmox DÉDIÉ, binaire statique x86_64-unknown-linux-musl
+# installé dans /usr/local/bin/hestiad. Documentation : docs/operations.md.
+#
+# Installation :
+#   install -m 0644 deploy/hestiad.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now hestiad.service
+
+[Unit]
+Description=hestiad — démon de régulation chauffage Hestia (Viessmann C5:48)
+Documentation=file:/usr/local/share/hestia/docs/architecture.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Utilisateur système fixe dédié (jamais root, jamais DynamicUser=yes).
+User=hestia
+Group=hestia
+# Répertoire d'état /var/lib/hestia (SQLite hestia.db), créé et possédé par hestia.
+StateDirectory=hestia
+# Configuration et secrets (root:hestia, chmod 0640) — gabarit : .env.example.
+EnvironmentFile=/etc/hestia/hestiad.env
+ExecStart=/usr/local/bin/hestiad run
+
+# Redémarrage automatique ; l'arrêt gracieux (SIGTERM) envoie un MQTT
+# DISCONNECT propre SANS publier offline (pas de LWT fantôme).
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Durcissement.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
