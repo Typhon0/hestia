@@ -18,7 +18,7 @@ use std::time::Duration;
 use support::{base_snapshot, evaluate_at, paris_ms, sensor, valid};
 
 #[test]
-fn t01_vicare_null_temperature_never_causes_a_write() {
+fn t01_vicare_null_temperature_suppresses_target_but_not_safety_mode() {
     let now = paris_ms("2026-12-21", "12:00:00");
     let mut snapshot = base_snapshot();
     snapshot.vicare_mode = valid(VicareMode::Dhw);
@@ -29,7 +29,21 @@ fn t01_vicare_null_temperature_never_causes_a_write() {
     let mut state = EngineState::default();
 
     let decision = heating::evaluate(&snapshot, &mut state, now, false, false);
-    assert!(decision.commands.is_empty());
+    assert_eq!(
+        decision
+            .commands
+            .iter()
+            .filter(|command| matches!(
+                &command.action,
+                CommandAction::SetVicareMode(VicareMode::ForcedNormal)
+            ))
+            .count(),
+        1
+    );
+    assert!(!decision
+        .commands
+        .iter()
+        .any(|command| matches!(&command.action, CommandAction::SetVicareHeatingTarget(_))));
 
     snapshot.vicare_mode = valid(VicareMode::ForcedNormal);
     snapshot.heating_state = valid("heat".to_owned());
@@ -48,7 +62,7 @@ fn t01_vicare_null_temperature_never_causes_a_write() {
 }
 
 #[test]
-fn t01_null_temperature_also_suppresses_the_phase3_mirror() {
+fn t01_null_temperature_still_allows_the_phase3_mirror() {
     let now = paris_ms("2026-12-21", "12:00:00");
     let mut snapshot = base_snapshot();
     snapshot.vicare_mode = valid(VicareMode::ForcedNormal);
@@ -62,11 +76,18 @@ fn t01_null_temperature_also_suppresses_the_phase3_mirror() {
 
     let decision = heating::evaluate(&snapshot, &mut state, now, false, false);
 
-    assert!(
-        decision.commands.is_empty(),
-        "T1 is an absolute zero-write rule, including the Phase 3 mirror: {:?}",
-        decision.commands
-    );
+    assert!(decision.commands.iter().any(|command| {
+        command.domain == ControlDomain::Mirror
+            && matches!(
+                &command.action,
+                CommandAction::SetHelper { entity_id, .. }
+                    if entity_id == "input_datetime.vicare_last_mode_change"
+            )
+    }));
+    assert!(!decision
+        .commands
+        .iter()
+        .any(|command| matches!(&command.action, CommandAction::SetVicareHeatingTarget(_))));
 }
 
 #[test]
@@ -194,6 +215,7 @@ fn t10_absence_tiers_preheat_and_frost_bypass_are_explicit() {
     ] {
         snapshot.house_empty_since_ms = valid(now - elapsed_ms);
         let mut state = EngineState {
+            house_empty_since_ms: Some(now - elapsed_ms),
             last_zone_home: Some(0),
             ..EngineState::default()
         };
@@ -688,7 +710,25 @@ fn t06_stuck_radiator_locks_without_timed_rearm_and_rearms_on_physical_proof() {
         0,
         &[],
     );
-    assert!(!later.valve_lock.is_locked());
+    assert!(
+        later.valve_lock.is_locked(),
+        "physical rearm is blocked while away"
+    );
+
+    let _ = trv::evaluate(
+        &snapshot,
+        &mut later,
+        now + 2 * 3_600_000 + 2_000,
+        Some(14.0),
+        Some(true),
+        false,
+        0,
+        &[DomainEvent::RearmTrvLock],
+    );
+    assert!(
+        !later.valve_lock.is_locked(),
+        "an explicit manual rearm remains valid while away"
+    );
 }
 
 #[test]
@@ -1160,4 +1200,395 @@ async fn t19_mqtt_republish_retain_disconnect_and_external_sensor_hysteresis() {
         .commands
         .iter()
         .any(|command| matches!(&command.action, CommandAction::SetExternalTemperature(19))));
+}
+
+fn lot1_locked_state(now_ms: i64, battery_pct: f64) -> EngineState {
+    EngineState {
+        valve_lock: ValveLockState::Locked {
+            locked_at_ms: now_ms - 60_000,
+            reason: "lot1 test lock".to_owned(),
+        },
+        last_trv_battery_pct: Some(battery_pct),
+        last_zone_home: Some(1),
+        ..EngineState::default()
+    }
+}
+
+#[test]
+fn lot1_locked_bedroom_demand_is_cut_except_for_frost() {
+    let now = paris_ms("2026-12-21", "12:00:00");
+    for helper_locked in [false, true] {
+        let mut snapshot = base_snapshot();
+        snapshot.vicare_mode = valid(VicareMode::Dhw);
+        snapshot.heating_state = valid("off".to_owned());
+        snapshot.salon_temperature = valid(19.0);
+        snapshot.bedroom_temperature = valid(15.0);
+        snapshot.security_valve_locked = valid(helper_locked);
+        let mut state = EngineState {
+            valve_lock: if helper_locked {
+                ValveLockState::Normal
+            } else {
+                ValveLockState::Locked {
+                    locked_at_ms: now - 60_000,
+                    reason: "lot1 test lock".to_owned(),
+                }
+            },
+            bedroom_demand: true,
+            ..EngineState::default()
+        };
+
+        let decision = heating::evaluate(&snapshot, &mut state, now, false, false);
+        assert!(!decision.bedroom_demand, "helper_locked={helper_locked}");
+        assert_eq!(decision.desired_mode, Some(VicareMode::Dhw));
+        assert!(!decision.commands.iter().any(|command| matches!(
+            &command.action,
+            CommandAction::SetVicareMode(VicareMode::ForcedNormal)
+        )));
+
+        snapshot.bedroom_temperature = valid(7.9);
+        let frost = heating::evaluate(&snapshot, &mut state, now + 1_000, false, false);
+        assert!(frost.bedroom_demand, "helper_locked={helper_locked}");
+        assert_eq!(frost.desired_mode, Some(VicareMode::ForcedNormal));
+        assert!(frost.commands.iter().any(|command| matches!(
+            &command.action,
+            CommandAction::SetVicareMode(VicareMode::ForcedNormal)
+        )));
+    }
+}
+
+#[test]
+fn lot1_healthy_battery_without_replacement_edge_stays_locked() {
+    let now = paris_ms("2026-12-21", "12:00:00");
+    let mut snapshot = anomaly_snapshot(now);
+    snapshot.trv_battery = valid(80.0);
+    let mut state = lot1_locked_state(now, 80.0);
+
+    let _ = trv::evaluate(
+        &snapshot,
+        &mut state,
+        now,
+        Some(14.0),
+        Some(true),
+        false,
+        0,
+        &[],
+    );
+
+    assert!(state.valve_lock.is_locked());
+    assert_eq!(state.last_trv_battery_pct, Some(80.0));
+}
+
+#[test]
+fn lot1_battery_replacement_edge_rearms_only_when_not_away() {
+    let now = paris_ms("2026-12-21", "12:00:00");
+    for away in [false, true] {
+        let mut snapshot = anomaly_snapshot(now);
+        snapshot.trv_battery = valid(95.0);
+        snapshot.zone_home = valid(if away { 0 } else { 1 });
+        snapshot.absence_forced = valid(away);
+        let mut state = lot1_locked_state(now, 25.0);
+        state.last_zone_home = Some(if away { 0 } else { 1 });
+
+        let _ = trv::evaluate(
+            &snapshot,
+            &mut state,
+            now,
+            Some(14.0),
+            Some(true),
+            false,
+            0,
+            &[],
+        );
+
+        assert_eq!(state.valve_lock.is_locked(), away, "away={away}");
+        assert_eq!(state.last_trv_battery_pct, Some(95.0));
+    }
+}
+
+#[test]
+fn lot1_temperature_physical_rearm_is_blocked_while_away() {
+    let now = paris_ms("2026-12-21", "12:00:00");
+    for proof in ["current", "bedroom"] {
+        for away in [false, true] {
+            let mut snapshot = anomaly_snapshot(now);
+            snapshot.trv_battery = valid(20.0);
+            if proof == "current" {
+                snapshot.trv_current_temperature = valid(18.5);
+            } else {
+                snapshot.bedroom_temperature = valid(17.0);
+            }
+            snapshot.zone_home = valid(if away { 0 } else { 1 });
+            snapshot.absence_forced = valid(away);
+            let mut state = lot1_locked_state(now, 20.0);
+            state.last_zone_home = Some(if away { 0 } else { 1 });
+
+            let _ = trv::evaluate(
+                &snapshot,
+                &mut state,
+                now,
+                Some(14.0),
+                Some(true),
+                false,
+                0,
+                &[],
+            );
+
+            assert_eq!(
+                state.valve_lock.is_locked(),
+                away,
+                "proof={proof} away={away}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lot1_null_vicare_temperature_allows_safety_modes_but_never_targets() {
+    let now = paris_ms("2026-12-21", "12:00:00");
+    let mut frost = base_snapshot();
+    frost.bedroom_temperature = valid(7.9);
+    let mut both_lost = base_snapshot();
+    both_lost.bedroom_temperature = SensorReading::Unavailable;
+    both_lost.salon_temperature = SensorReading::Unknown;
+    let mut demand = base_snapshot();
+    demand.salon_temperature = valid(18.0);
+
+    for (name, mut snapshot) in [
+        ("frost", frost),
+        ("both_lost", both_lost),
+        ("demand", demand),
+    ] {
+        snapshot.vicare_mode = valid(VicareMode::Dhw);
+        snapshot.heating_state = valid("off".to_owned());
+        snapshot.vicare_temperature = SensorReading::NullAttribute;
+        let mut state = EngineState::default();
+
+        let decision = heating::evaluate(&snapshot, &mut state, now, false, false);
+
+        assert_eq!(
+            decision
+                .commands
+                .iter()
+                .filter(|command| matches!(
+                    &command.action,
+                    CommandAction::SetVicareMode(VicareMode::ForcedNormal)
+                ))
+                .count(),
+            1,
+            "{name}"
+        );
+        assert!(
+            !decision
+                .commands
+                .iter()
+                .any(|command| matches!(&command.action, CommandAction::SetVicareHeatingTarget(_))),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn lot1_forced_absence_overrides_evening_legionella_and_return_schedules() {
+    let evening = paris_ms("2026-12-21", "19:30:00");
+    let mut snapshot = base_snapshot();
+    snapshot.absence_forced = valid(true);
+    snapshot.ecs_weekend_absent = valid(false);
+    snapshot.dhw_target = valid(50.0);
+    let mut state = EngineState::default();
+    let decision = ecs::evaluate(&snapshot, &mut state, evening, &[], Some(0.0));
+    assert_eq!(decision.target_c, Some(10.0));
+    assert!(matches!(state.ecs_state, EcsState::Off));
+
+    let sunday = paris_ms("2026-12-20", "20:31:00");
+    let mut snapshot = base_snapshot();
+    snapshot.absence_forced = valid(true);
+    snapshot.ecs_weekend_absent = valid(false);
+    snapshot.dhw_target = valid(60.0);
+    snapshot.dhw_storage_temperature = valid(55.0);
+    let mut state = EngineState {
+        ecs_state: EcsState::AntiLegionellaActive,
+        ecs_rattrapage_legionelle: true,
+        ecs_rattrapage_matinal_requis: true,
+        ..EngineState::default()
+    };
+    let decision = ecs::evaluate(&snapshot, &mut state, sunday, &[], Some(0.0));
+    assert_eq!(decision.target_c, Some(10.0));
+    assert!(matches!(state.ecs_state, EcsState::Off));
+    assert!(state.ecs_rattrapage_legionelle);
+    assert!(state.ecs_rattrapage_matinal_requis);
+
+    let returned = paris_ms("2026-12-21", "20:00:00");
+    let mut snapshot = base_snapshot();
+    snapshot.absence_forced = valid(true);
+    snapshot.ecs_weekend_absent = valid(false);
+    snapshot.dhw_target = valid(50.0);
+    snapshot.dhw_storage_temperature = valid(44.0);
+    let mut state = EngineState {
+        last_zone_home_for_ecs: Some(0),
+        ecs_rattrapage_matinal_requis: true,
+        ..EngineState::default()
+    };
+    let decision = ecs::evaluate(&snapshot, &mut state, returned, &[], Some(0.0));
+    assert_eq!(decision.target_c, Some(10.0));
+    assert!(matches!(state.ecs_state, EcsState::Off));
+    assert!(state.ecs_rattrapage_matinal_requis);
+}
+
+#[test]
+fn lot1_forced_absence_cancels_active_boost_without_clearing_catchup_flags() {
+    let now = paris_ms("2026-12-21", "20:00:00");
+    let mut snapshot = base_snapshot();
+    snapshot.absence_forced = valid(true);
+    snapshot.ecs_weekend_absent = valid(false);
+    snapshot.dhw_target = valid(50.0);
+    let mut state = EngineState {
+        ecs_state: EcsState::BoostActive {
+            ends_at_utc: now + 60_000,
+            restore_c: 50,
+        },
+        ecs_rattrapage_legionelle: true,
+        ecs_rattrapage_matinal_requis: true,
+        ..EngineState::default()
+    };
+
+    let decision = ecs::evaluate(&snapshot, &mut state, now, &[], Some(0.0));
+
+    assert_eq!(decision.target_c, Some(10.0));
+    assert!(matches!(state.ecs_state, EcsState::Off));
+    assert!(state.ecs_rattrapage_legionelle);
+    assert!(state.ecs_rattrapage_matinal_requis);
+    assert!(decision.commands.iter().any(|command| matches!(
+        &command.action,
+        CommandAction::CancelTimer { entity_id } if entity_id == "timer.hot_water_boost"
+    )));
+}
+
+#[test]
+fn lot1_forced_absence_rejects_a_new_boost() {
+    let now = paris_ms("2026-12-21", "12:00:00");
+    let mut snapshot = base_snapshot();
+    snapshot.absence_forced = valid(true);
+    snapshot.dhw_target = valid(10.0);
+    let mut state = EngineState {
+        ecs_rattrapage_legionelle: true,
+        ecs_rattrapage_matinal_requis: true,
+        ..EngineState::default()
+    };
+
+    let decision = ecs::evaluate(
+        &snapshot,
+        &mut state,
+        now,
+        &[DomainEvent::EcsBoost1h],
+        Some(0.0),
+    );
+
+    assert_eq!(decision.target_c, Some(10.0));
+    assert!(matches!(state.ecs_state, EcsState::Off));
+    assert!(state.ecs_rattrapage_legionelle);
+    assert!(state.ecs_rattrapage_matinal_requis);
+    assert!(!decision
+        .commands
+        .iter()
+        .any(|command| matches!(&command.action, CommandAction::StartTimer { .. })));
+}
+
+#[test]
+fn lot1_home_away_transition_uses_sqlite_time_and_mirrors_it() {
+    let now = paris_ms("2026-12-21", "12:00:00");
+    let mut snapshot = base_snapshot();
+    snapshot.zone_home = valid(0);
+    snapshot.house_empty_since_ms = valid(now - 3 * 60 * 60_000);
+    let state = EngineState {
+        last_zone_home: Some(1),
+        ..EngineState::default()
+    };
+
+    let output = evaluate_at(&snapshot, &state, now, &[]);
+
+    assert_eq!(output.state.house_empty_since_ms, Some(now));
+    assert_eq!(
+        sensor(&output, "sensor.consigne_chauffage_salon")
+            .unwrap()
+            .value,
+        "19.0",
+        "a new departure is a ShortOuting, not the stale three-hour MediumAway"
+    );
+    assert!(output.commands.iter().any(|command| {
+        command.domain == ControlDomain::Mirror
+            && matches!(
+                &command.action,
+                CommandAction::SetHelper {
+                    entity_id,
+                    value: hestia::domain::types::HelperValue::Timestamp(timestamp),
+                } if entity_id == "input_datetime.house_empty_since" && *timestamp == now
+            )
+    }));
+
+    let repeated = evaluate_at(&snapshot, &output.state, now + 60_000, &[]);
+    assert_eq!(repeated.state.house_empty_since_ms, Some(now));
+    let medium = evaluate_at(&snapshot, &output.state, now + 3 * 60 * 60_000, &[]);
+    assert_eq!(medium.state.house_empty_since_ms, Some(now));
+    assert_eq!(
+        sensor(&medium, "sensor.consigne_chauffage_salon")
+            .unwrap()
+            .value,
+        "18.0"
+    );
+}
+
+#[test]
+fn lot1_stale_ha_echo_does_not_overwrite_sqlite_presence_or_ecs_flags() {
+    let now = paris_ms("2026-12-21", "12:00:00");
+    let mut snapshot = base_snapshot();
+    snapshot.zone_home = valid(0);
+    snapshot.house_empty_since_ms = valid(now - 3 * 60 * 60_000);
+    snapshot.ecs_rattrapage_legionelle = valid(false);
+    snapshot.ecs_rattrapage_matinal_requis = valid(false);
+    let mut state = EngineState {
+        house_empty_since_ms: Some(now),
+        last_zone_home: Some(0),
+        ecs_rattrapage_legionelle: true,
+        ecs_rattrapage_matinal_requis: true,
+        ..EngineState::default()
+    };
+
+    state.observe_ha_transitions(&snapshot);
+
+    assert_eq!(state.house_empty_since_ms, Some(now));
+    assert!(state.ecs_rattrapage_legionelle);
+    assert!(state.ecs_rattrapage_matinal_requis);
+}
+
+#[test]
+fn lot1_seed_helpers_import_ha_values_once() {
+    let mut snapshot = base_snapshot();
+    snapshot.zone_home = SensorReading::Unknown;
+    snapshot.house_empty_since_ms = valid(1_234);
+    snapshot.ecs_rattrapage_legionelle = valid(true);
+    snapshot.ecs_rattrapage_matinal_requis = valid(true);
+    let mut state = EngineState::default();
+
+    state.seed_helpers_from_snapshot(&snapshot);
+    assert_eq!(state.house_empty_since_ms, Some(1_234));
+    assert!(state.ecs_rattrapage_legionelle);
+    assert!(state.ecs_rattrapage_matinal_requis);
+
+    snapshot.house_empty_since_ms = valid(9_999);
+    snapshot.ecs_rattrapage_legionelle = valid(false);
+    snapshot.ecs_rattrapage_matinal_requis = valid(false);
+    state.observe_ha_transitions(&snapshot);
+    assert_eq!(state.house_empty_since_ms, Some(1_234));
+    assert!(state.ecs_rattrapage_legionelle);
+    assert!(state.ecs_rattrapage_matinal_requis);
+}
+
+#[test]
+fn lot1_engine_state_json_without_battery_field_remains_compatible() {
+    let mut json = serde_json::to_value(EngineState::default()).unwrap();
+    json.as_object_mut().unwrap().remove("last_trv_battery_pct");
+
+    let restored: EngineState = serde_json::from_value(json).unwrap();
+
+    assert_eq!(restored.last_trv_battery_pct, None);
 }

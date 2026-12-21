@@ -173,6 +173,8 @@ pub struct EngineState {
     pub trv_last_external_value: Option<i64>,
     pub trv_last_eval_ms: Option<i64>,
     pub trv_last_recovery_ms: Option<i64>,
+    #[serde(default)]
+    pub last_trv_battery_pct: Option<f64>,
     pub valve_lock: ValveLockState,
 
     pub curve_last_shift_change_ms: Option<i64>,
@@ -241,6 +243,7 @@ impl Default for EngineState {
             trv_last_external_value: None,
             trv_last_eval_ms: None,
             trv_last_recovery_ms: None,
+            last_trv_battery_pct: None,
             valve_lock: ValveLockState::Normal,
             curve_last_shift_change_ms: None,
             curve_last_slope_change_ms: None,
@@ -297,8 +300,13 @@ impl EngineState {
         if let Some(value) = snapshot.curve_last_slope_change_ms.valid() {
             observe_cooldown(&mut self.curve_last_slope_change_ms, *value);
         }
-        if let Some(value) = snapshot.house_empty_since_ms.valid() {
-            self.house_empty_since_ms = Some(*value);
+        if self.house_empty_since_ms.is_none()
+            && self.last_zone_home.is_none()
+            && snapshot.zone_home.valid().is_some_and(|count| *count == 0)
+        {
+            if let Some(value) = snapshot.house_empty_since_ms.valid() {
+                self.house_empty_since_ms = Some(*value);
+            }
         }
         if let Some(value) = snapshot.vicare_temperature.valid() {
             self.vicare_last_target_c = Some(*value);
@@ -311,6 +319,15 @@ impl EngineState {
         }
         if let Some(value) = snapshot.trv_external_input.valid() {
             self.trv_last_external_value = Some(value.round() as i64);
+        }
+    }
+
+    /// Import helper-owned values explicitly during the one-shot HA seed.
+    /// Normal evaluations must not call this: SQLite is authoritative between
+    /// seeds while HA catches up with Rust-originated helper writes.
+    pub fn seed_helpers_from_snapshot(&mut self, snapshot: &WorldSnapshot) {
+        if let Some(value) = snapshot.house_empty_since_ms.valid() {
+            self.house_empty_since_ms = Some(*value);
         }
         if let Some(value) = snapshot.ecs_rattrapage_legionelle.valid() {
             self.ecs_rattrapage_legionelle = *value;
@@ -356,6 +373,7 @@ impl EngineState {
         for (field, value) in [
             ("vicare_last_target_c", self.vicare_last_target_c),
             ("trv_last_target_c", self.trv_last_target_c),
+            ("last_trv_battery_pct", self.last_trv_battery_pct),
             ("last_dju", self.last_dju),
             ("last_gas_converter_factor", self.last_gas_converter_factor),
         ] {

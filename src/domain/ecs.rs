@@ -305,6 +305,9 @@ fn process_events(
 }
 
 fn boost_blocked(input: &EvalInput) -> bool {
+    if input.forced == Some(true) {
+        return true;
+    }
     if !input.frame.in_evening() {
         return false;
     }
@@ -438,12 +441,24 @@ fn set_flag(
     ));
 }
 
+fn forced_absence_schedule(state: &mut EngineState, decision: &mut EcsDecision) -> Schedule {
+    let boost_active = matches!(&state.ecs_state, EcsState::BoostActive { .. });
+    state.ecs_state = EcsState::Off;
+    if boost_active {
+        push_cancel_timer(decision, "forced absence cancelled ECS boost");
+    }
+    Schedule::new(OFF_C, "forced absence; ECS suspended")
+}
+
 fn select_target(
     input: &EvalInput,
     state: &mut EngineState,
     restore_override: Option<u8>,
     decision: &mut EcsDecision,
 ) -> Schedule {
+    if input.forced == Some(true) {
+        return forced_absence_schedule(state, decision);
+    }
     if let Some(target_c) = restore_override {
         set_off_or_evening(state, target_c);
         return Schedule::new(target_c, "manual boost cancel restore");

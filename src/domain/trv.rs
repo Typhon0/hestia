@@ -160,6 +160,7 @@ fn evaluate_inner(
         previous_eval_ms,
         anomaly,
         events,
+        away,
         returned_home,
     );
     let anomaly_active = !matches!(&state.valve_lock, ValveLockState::Normal);
@@ -446,7 +447,7 @@ fn recovery_allowed(last_recovery_ms: Option<i64>, now_ms: i64) -> bool {
     }
 }
 
-fn physical_rearm(snapshot: &WorldSnapshot) -> bool {
+fn physical_rearm(snapshot: &WorldSnapshot, previous_battery_pct: Option<f64>) -> bool {
     let current_ok = match read_finite(&snapshot.trv_current_temperature) {
         Some(value) => value > REARM_CURRENT_C,
         None => false,
@@ -455,11 +456,11 @@ fn physical_rearm(snapshot: &WorldSnapshot) -> bool {
         Some(value) => value > REARM_BEDROOM_C,
         None => false,
     };
-    let battery_ok = match read_finite(&snapshot.trv_battery) {
-        Some(value) => value > REARM_BATTERY_PERCENT,
-        None => false,
-    };
-    current_ok || bedroom_ok || battery_ok
+    let battery_replaced = previous_battery_pct
+        .is_some_and(|previous| previous <= REARM_BATTERY_PERCENT)
+        && read_finite(&snapshot.trv_battery)
+            .is_some_and(|current| current > REARM_BATTERY_PERCENT);
+    current_ok || bedroom_ok || battery_replaced
 }
 
 /// Advance the persistent valve safety state without sleeping or doing I/O.
@@ -468,6 +469,7 @@ fn physical_rearm(snapshot: &WorldSnapshot) -> bool {
 /// a cold gap shorter than ten minutes retains it, while a continuous gap at
 /// or above ten minutes clears it.  Auto-recovery is a timestamped,
 /// non-blocking state, and `Locked` has no wall-clock rearm path.
+#[allow(clippy::too_many_arguments)]
 fn update_valve_lock(
     snapshot: &WorldSnapshot,
     state: &mut EngineState,
@@ -475,8 +477,37 @@ fn update_valve_lock(
     previous_eval_ms: Option<i64>,
     anomaly: AnomalyInput,
     events: &[DomainEvent],
+    away: bool,
     returned_home: bool,
 ) -> LockUpdate {
+    let update = advance_valve_lock(
+        snapshot,
+        state,
+        now_ms,
+        previous_eval_ms,
+        anomaly,
+        events,
+        away,
+        returned_home,
+    );
+    if let Some(current) = read_finite(&snapshot.trv_battery) {
+        state.last_trv_battery_pct = Some(current);
+    }
+    update
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_valve_lock(
+    snapshot: &WorldSnapshot,
+    state: &mut EngineState,
+    now_ms: i64,
+    previous_eval_ms: Option<i64>,
+    anomaly: AnomalyInput,
+    events: &[DomainEvent],
+    away: bool,
+    returned_home: bool,
+) -> LockUpdate {
+    let previous_battery_pct = state.last_trv_battery_pct;
     let previous = std::mem::take(&mut state.valve_lock);
     let mut update = LockUpdate::default();
     let rearm_event = explicit_rearm(events);
@@ -610,7 +641,8 @@ fn update_valve_lock(
             locked_at_ms,
             reason,
         } => {
-            if rearm_event || physical_rearm(snapshot) {
+            let can_physical_rearm = !away && physical_rearm(snapshot, previous_battery_pct);
+            if rearm_event || can_physical_rearm {
                 state.valve_lock = ValveLockState::Normal;
                 update.rearmed = true;
                 update.mirror_rearmed = true;

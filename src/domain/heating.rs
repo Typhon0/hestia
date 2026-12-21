@@ -32,6 +32,7 @@ const LOST_SENSOR_SAFETY_TARGET_C: f64 = 17.0;
 const TARGET_EPSILON_C: f64 = 0.05;
 const UNAVAILABLE: &str = "unavailable";
 const VICARE_MODE_CHANGE_MIRROR_ENTITY: &str = "input_datetime.vicare_last_mode_change";
+const HOUSE_EMPTY_SINCE_MIRROR_ENTITY: &str = "input_datetime.house_empty_since";
 
 /// The complete pure heating result consumed by the engine and by adapters.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -207,24 +208,29 @@ fn update_presence(
     let current_home = valid_copy(&snapshot.zone_home);
     let someone_home = current_home.or(previous_home).map(|count| count > 0);
 
-    if let Some(count) = current_home {
-        if count > 0 {
-            state.house_empty_since_ms = None;
-        } else if previous_home.is_some_and(|previous| previous > 0)
-            && state.house_empty_since_ms.is_none()
-        {
-            // Only an observed home-to-empty transition starts a new interval.
-            // Missing history at startup remains unknown, never a synthetic
-            // short outing or a numeric duration fallback.
-            state.house_empty_since_ms = Some(now_ms);
-        }
-        state.last_zone_home = Some(count);
-    }
-
     if someone_home == Some(true) {
         state.house_empty_since_ms = None;
-    } else if let Some(empty_since) = valid_copy(&snapshot.house_empty_since_ms) {
-        state.house_empty_since_ms = Some(empty_since);
+    } else if current_home == Some(0) {
+        match previous_home {
+            Some(previous) if previous > 0 => {
+                // Only an observed home-to-empty transition starts a new
+                // interval. A stale HA helper must not replace this timestamp.
+                if state.house_empty_since_ms.is_none() {
+                    state.house_empty_since_ms = Some(now_ms);
+                }
+            }
+            None if state.house_empty_since_ms.is_none() => {
+                // Direct domain callers do not pass through the engine's cold
+                // boot observer, so preserve the same explicit seed fallback.
+                if let Some(empty_since) = valid_copy(&snapshot.house_empty_since_ms) {
+                    state.house_empty_since_ms = Some(empty_since);
+                }
+            }
+            Some(_) | None => {}
+        }
+    }
+    if let Some(count) = current_home {
+        state.last_zone_home = Some(count);
     }
 
     let (forced, forced_since_ms) = update_forced_absence(snapshot, state, now_ms);
@@ -474,6 +480,13 @@ fn calculate_demands(
         state.bedroom_demand,
         aeration_chambre_active,
     );
+    let bedroom_locked =
+        state.valve_lock.is_locked() || snapshot.security_valve_locked.valid() == Some(&true);
+    let bedroom = if bedroom_locked && !bedroom_frost {
+        false
+    } else {
+        bedroom
+    };
     RoomDemands {
         salon,
         bedroom,
@@ -711,19 +724,6 @@ fn build_commands(
     both_lost: bool,
     now_ms: i64,
 ) -> Vec<Command> {
-    // NullAttribute/Unavailable/Unknown (and ParseError) are explicit no-write
-    // states.  In particular, a restart must not turn a null target into 0C.
-    let writes_allowed = match &snapshot.vicare_temperature {
-        SensorReading::Valid(value) => value.is_finite(),
-        SensorReading::NullAttribute
-        | SensorReading::Unavailable
-        | SensorReading::Unknown
-        | SensorReading::ParseError(_) => false,
-    };
-    if !writes_allowed {
-        return Vec::new();
-    }
-
     let mut commands = Vec::new();
     if let Some(desired) = desired_mode {
         if mode_change_needed(observed, desired)
@@ -751,6 +751,8 @@ fn build_commands(
         }
     }
 
+    // Mode and mirror safety writes are independent of target telemetry.
+    // Only target synchronization requires a Valid, finite current target.
     if let (Some(desired_target), Some(current_target)) =
         (vicare_target, numeric(&snapshot.vicare_temperature))
     {
@@ -768,6 +770,9 @@ fn build_commands(
         }
     }
     if let Some(command) = mirror_mode_change_command(snapshot, state) {
+        commands.push(command);
+    }
+    if let Some(command) = mirror_house_empty_since_command(snapshot, state) {
         commands.push(command);
     }
     commands
@@ -793,6 +798,25 @@ fn mirror_mode_change_command(snapshot: &WorldSnapshot, state: &EngineState) -> 
             value: HelperValue::Timestamp(timestamp_ms),
         },
         "mirror ViCare mode cooldown for rollback",
+    ))
+}
+
+/// Mirror the authoritative departure timestamp until HA echoes it back.
+fn mirror_house_empty_since_command(
+    snapshot: &WorldSnapshot,
+    state: &EngineState,
+) -> Option<Command> {
+    let timestamp_ms = state.house_empty_since_ms?;
+    if valid_copy(&snapshot.house_empty_since_ms) == Some(timestamp_ms) {
+        return None;
+    }
+    Some(Command::new(
+        ControlDomain::Mirror,
+        CommandAction::SetHelper {
+            entity_id: HOUSE_EMPTY_SINCE_MIRROR_ENTITY.to_owned(),
+            value: HelperValue::Timestamp(timestamp_ms),
+        },
+        "mirror house departure timestamp for rollback",
     ))
 }
 
@@ -1046,7 +1070,11 @@ mod tests {
         let mut snapshot = snapshot();
         snapshot.zone_home = valid(0);
         snapshot.house_empty_since_ms = valid(now - 60 * 60 * 1_000);
-        let mut state = EngineState::default();
+        let mut state = EngineState {
+            house_empty_since_ms: Some(now - 60 * 60 * 1_000),
+            last_zone_home: Some(0),
+            ..EngineState::default()
+        };
 
         let short = evaluate(&snapshot, &mut state, now, false, false);
         assert_eq!(short.absence_tier, Some(AbsenceTier::ShortOuting));
@@ -1054,12 +1082,14 @@ mod tests {
         assert_eq!(short.bedroom_target, Some(17.0));
 
         snapshot.house_empty_since_ms = valid(now - 3 * 60 * 60 * 1_000);
+        state.house_empty_since_ms = Some(now - 3 * 60 * 60 * 1_000);
         let medium = evaluate(&snapshot, &mut state, now, false, false);
         assert_eq!(medium.absence_tier, Some(AbsenceTier::MediumAway));
         assert_eq!(medium.salon_target, Some(18.0));
         assert_eq!(medium.bedroom_target, Some(16.0));
 
         snapshot.house_empty_since_ms = valid(now - 4 * 60 * 60 * 1_000);
+        state.house_empty_since_ms = Some(now - 4 * 60 * 60 * 1_000);
         let long = evaluate(&snapshot, &mut state, now, false, false);
         assert_eq!(long.absence_tier, Some(AbsenceTier::LongAway));
         assert_eq!(long.salon_target, Some(16.0));
@@ -1114,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_vicare_temperature_suppresses_mode_and_target_writes() {
+    fn invalid_vicare_temperature_suppresses_target_but_not_mode_writes() {
         let now = day_ms();
         let mut snapshot = snapshot();
         snapshot.salon_temperature = valid(18.0);
@@ -1123,12 +1153,11 @@ mod tests {
 
         let decision = evaluate(&snapshot, &mut state, now, false, false);
 
-        assert!(!decision.commands.iter().any(|command| {
-            matches!(
-                command.action,
-                CommandAction::SetVicareMode(_) | CommandAction::SetVicareHeatingTarget(_)
-            )
-        }));
+        assert_eq!(mode_commands(&decision).len(), 1);
+        assert!(!decision
+            .commands
+            .iter()
+            .any(|command| { matches!(command.action, CommandAction::SetVicareHeatingTarget(_)) }));
     }
 
     #[test]

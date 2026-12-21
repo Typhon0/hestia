@@ -136,6 +136,9 @@ pub async fn run(config: Config) -> Result<()> {
 /// One-shot helper seed. Existing SQLite state, especially an active boost,
 /// is loaded first and is never replaced by a boot-time default.
 pub async fn seed_from_ha(config: Config) -> Result<()> {
+    // Hold the guard through store shutdown; contention fails before any I/O.
+    let _instance_lock =
+        InstanceLock::acquire(&config.sqlite_path).context("acquire seed instance lock")?;
     let ws = WsClient::new(config.ha_ws_url.clone(), config.ha_token.clone());
     ws.connect().await.context("HA websocket seed connection")?;
     let result = async {
@@ -145,6 +148,7 @@ pub async fn seed_from_ha(config: Config) -> Result<()> {
         let now = SystemClock.now_ms();
         let mut state = load_state(&store, now).await?;
         state.observe_ha_transitions(&snapshot);
+        state.seed_helpers_from_snapshot(&snapshot);
 
         let rest = RestClient::new(config.ha_url.clone(), config.ha_token.clone());
         let end_iso = format_timestamp(now)?;
@@ -1137,6 +1141,15 @@ fn should_send_ws_heartbeat(states: &BTreeMap<String, HaState>, missing_logged: 
     false
 }
 
+/// Return true only for the first close notification so it is logged once.
+fn mark_mqtt_commands_closed(mqtt_commands_open: &mut bool) -> bool {
+    if !*mqtt_commands_open {
+        return false;
+    }
+    *mqtt_commands_open = false;
+    true
+}
+
 struct Daemon {
     config: Config,
     clock: SystemClock,
@@ -1234,6 +1247,7 @@ impl Daemon {
         self.evaluate_once(now).await?;
         self.send_heartbeat(now).await?;
 
+        let mut mqtt_commands_open = true;
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
@@ -1257,14 +1271,18 @@ impl Daemon {
                         }
                         Err(error) => {
                             tracing::warn!(%error, "HA websocket lost; resync required");
-                            if let Err(reconnect_error) = self.reconnect().await {
-                                tracing::warn!(%reconnect_error, "HA reconnect failed");
+                            match self.reconnect().await {
+                                Ok(ReconnectOutcome::Connected) => {}
+                                Ok(ReconnectOutcome::Shutdown) => break,
+                                Err(reconnect_error) => {
+                                    tracing::warn!(%reconnect_error, "HA reconnect failed");
+                                }
                             }
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
                     }
                 }
-                command = self.commands.recv() => {
+                command = self.commands.recv(), if mqtt_commands_open => {
                     match command {
                         Some(event) => {
                             self.pending_events.push(event);
@@ -1272,7 +1290,11 @@ impl Daemon {
                             self.evaluate_once(now).await?;
                         }
                         None => {
-                            tracing::warn!("MQTT command channel closed");
+                            if mark_mqtt_commands_closed(&mut mqtt_commands_open) {
+                                tracing::warn!(
+                                    "MQTT command channel closed; continuing on HA WebSocket only"
+                                );
+                            }
                         }
                     }
                 }
@@ -1319,11 +1341,11 @@ impl Daemon {
         }
     }
 
-    async fn reconnect(&mut self) -> Result<()> {
+    async fn reconnect(&mut self) -> Result<ReconnectOutcome> {
         let mut backoff_s = 1u64;
         for _attempt in 0..6 {
-            match self.ws.connect().await {
-                Ok(()) => {
+            match race_shutdown(self.ws.connect(), wait_for_shutdown()).await? {
+                ShutdownRace::Completed(Ok(())) => {
                     let states = self.ws.get_states().await.context("reconnect resync")?;
                     self.states = state_map(states);
                     let now = self.clock.now_ms();
@@ -1331,13 +1353,22 @@ impl Daemon {
                         self.observe_state(state, now);
                     }
                     self.evaluate_once(now).await?;
-                    return Ok(());
+                    return Ok(ReconnectOutcome::Connected);
                 }
-                Err(error) => {
+                ShutdownRace::Completed(Err(error)) => {
                     tracing::warn!(%error, backoff_s, "HA reconnect attempt failed");
                 }
+                ShutdownRace::Shutdown => return Ok(ReconnectOutcome::Shutdown),
             }
-            tokio::time::sleep(Duration::from_secs(backoff_s)).await;
+            match race_shutdown(
+                tokio::time::sleep(Duration::from_secs(backoff_s)),
+                wait_for_shutdown(),
+            )
+            .await?
+            {
+                ShutdownRace::Completed(()) => {}
+                ShutdownRace::Shutdown => return Ok(ReconnectOutcome::Shutdown),
+            }
             backoff_s = (backoff_s * 2).min(60);
         }
         Err(anyhow!("HA websocket did not recover after six attempts"))
@@ -1551,35 +1582,7 @@ impl Daemon {
         current: Option<bool>,
         now_ms: i64,
     ) -> Result<()> {
-        let open = self
-            .store
-            .open_interval(kind)
-            .await
-            .context("open interval read")?;
-        match (current, open) {
-            (Some(true), None) => {
-                let started_at_ms = self
-                    .state
-                    .binary_intervals
-                    .iter()
-                    .rev()
-                    .find(|interval| interval.kind == kind && interval.ended_at_ms.is_none())
-                    .map(|interval| interval.started_at_ms)
-                    .unwrap_or(now_ms);
-                self.store
-                    .interval_start(kind, started_at_ms)
-                    .await
-                    .context("start binary interval")?;
-            }
-            (Some(false), Some(_)) => {
-                self.store
-                    .interval_close_open(kind, now_ms)
-                    .await
-                    .context("close binary interval")?;
-            }
-            (Some(true), Some(_)) | (Some(false), None) | (None, _) => {}
-        }
-        Ok(())
+        sync_interval_store(&self.store, &self.state, kind, current, now_ms).await
     }
 
     async fn send_heartbeat(&mut self, now_ms: i64) -> Result<()> {
@@ -1639,6 +1642,67 @@ impl Daemon {
             Ok(())
         } else {
             Err(anyhow!(errors.join("; ")))
+        }
+    }
+}
+
+async fn sync_interval_store(
+    store: &StoreActor,
+    state: &EngineState,
+    kind: IntervalKind,
+    current: Option<bool>,
+    now_ms: i64,
+) -> Result<()> {
+    let open = store
+        .open_interval(kind)
+        .await
+        .context("open interval read")?;
+    match (current, open) {
+        (Some(true), None) => {
+            let started_at_ms = state
+                .binary_intervals
+                .iter()
+                .rev()
+                .find(|interval| interval.kind == kind && interval.ended_at_ms.is_none())
+                .map(|interval| interval.started_at_ms);
+            if let Some(started_at_ms) = started_at_ms {
+                store
+                    .interval_start(kind, started_at_ms)
+                    .await
+                    .context("start binary interval")?;
+            }
+        }
+        (Some(false), Some(_)) => {
+            store
+                .interval_close_open(kind, now_ms)
+                .await
+                .context("close binary interval")?;
+        }
+        (Some(true), Some(_)) | (Some(false), None) | (None, _) => {}
+    }
+    Ok(())
+}
+
+enum ReconnectOutcome {
+    Connected,
+    Shutdown,
+}
+
+enum ShutdownRace<T> {
+    Completed(T),
+    Shutdown,
+}
+
+async fn race_shutdown<F, S>(future: F, shutdown: S) -> Result<ShutdownRace<F::Output>>
+where
+    F: std::future::Future,
+    S: std::future::Future<Output = Result<()>>,
+{
+    tokio::select! {
+        output = future => Ok(ShutdownRace::Completed(output)),
+        result = shutdown => {
+            result?;
+            Ok(ShutdownRace::Shutdown)
         }
     }
 }
@@ -2413,6 +2477,107 @@ mod tests {
         let second = InstanceLock::acquire(&sqlite_path).unwrap();
         drop(second);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn seed_from_ha_rejects_active_instance_lock_before_network_or_store() {
+        let root = std::env::temp_dir().join(format!(
+            "hestia-seed-lock-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let sqlite_path = root.join("hestia.db");
+        let held = InstanceLock::acquire(&sqlite_path).unwrap();
+        let config = Config::from_lookup(|key| match key {
+            "HA_URL" => Some("http://127.0.0.1:9".to_owned()),
+            "HA_WS_URL" => Some("ws://127.0.0.1:9/api/websocket".to_owned()),
+            "HA_TOKEN" => Some("dummy".to_owned()),
+            "MQTT_HOST" => Some("127.0.0.1".to_owned()),
+            "HESTIA_SQLITE_PATH" => Some(sqlite_path.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap();
+
+        let error = tokio::time::timeout(Duration::from_secs(2), seed_from_ha(config))
+            .await
+            .expect("seed lock contention was not rejected promptly")
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("acquire seed instance lock"), "{message}");
+        assert!(message.contains("another hestiad process"), "{message}");
+        assert!(!sqlite_path.exists(), "seed opened SQLite before locking");
+
+        drop(held);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn dropped_mqtt_command_sender_latches_branch_closed() {
+        let (command_tx, mut command_rx) = mpsc::channel::<DomainEvent>(1);
+        drop(command_tx);
+        assert!(command_rx.recv().await.is_none());
+
+        let mut mqtt_commands_open = true;
+        assert!(mark_mqtt_commands_closed(&mut mqtt_commands_open));
+        assert!(!mqtt_commands_open);
+        assert!(!mark_mqtt_commands_closed(&mut mqtt_commands_open));
+    }
+
+    #[tokio::test]
+    async fn shutdown_race_cancels_pending_connect_and_backoff() {
+        let connect = tokio::time::timeout(
+            Duration::from_millis(50),
+            race_shutdown(std::future::pending::<()>(), async { Ok(()) }),
+        )
+        .await
+        .expect("pending connect ignored shutdown")
+        .unwrap();
+        assert!(matches!(connect, ShutdownRace::Shutdown));
+
+        let backoff = tokio::time::timeout(
+            Duration::from_millis(50),
+            race_shutdown(tokio::time::sleep(Duration::from_secs(60)), async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(())
+            }),
+        )
+        .await
+        .expect("backoff sleep ignored shutdown")
+        .unwrap();
+        assert!(matches!(backoff, ShutdownRace::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn sync_interval_cold_boot_on_without_open_state_interval_is_noop() {
+        let store = StoreActor::open(":memory:").unwrap();
+        let state = EngineState::default();
+
+        sync_interval_store(&store, &state, IntervalKind::Burner, Some(true), 1_000)
+            .await
+            .unwrap();
+
+        assert!(store
+            .open_interval(IntervalKind::Burner)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .intervals_between(None, 0, 2_000)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let mut observed = EngineState::default();
+        observed
+            .binary_intervals
+            .push(BinaryInterval::new(IntervalKind::Burner, 500));
+        sync_interval_store(&store, &observed, IntervalKind::Burner, Some(true), 1_000)
+            .await
+            .unwrap();
+        let rows = store.intervals_between(None, 0, 2_000).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].started_at_ms, 500);
+        store.shutdown().await.unwrap();
     }
 
     #[test]
