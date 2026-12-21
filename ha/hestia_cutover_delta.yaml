@@ -1,0 +1,31 @@
+# =============================================================================
+# Delta de bascule Hestia — définitions à déployer avec les packages legacy
+# avant la bascule. Ne PAS charger ce delta en même temps que
+# ha/hestia_helpers.yaml : ce dernier est le remplacement complet de Phase 4.
+# Validation et rechargement HA restent des actions opérateur sur le système live.
+# =============================================================================
+
+input_boolean:
+  # Pas d'initial: HA restaure l'état de takeover après un redémarrage.
+  hestia_takeover_active:
+    name: "Hestia a le contrôle (takeover)"
+    icon: mdi:swap-horizontal
+
+script:
+  # Annulation du boost depuis Lovelace (même canal d'événement que hestiad).
+  hot_water_boost_cancel:
+    alias: "Annulation boost ECS (proxy hestiad)"
+    icon: mdi:water-off-outline
+    sequence:
+      - event: hestia_command
+        event_data:
+          action: ecs_boost_cancel
+
+  # Réarmement manuel du verrou TRV, soumis aux preuves physiques dans hestiad.
+  rearm_trv_lock:
+    alias: "Réarmer le verrou du robinet chambre (proxy hestiad)"
+    icon: mdi:valve-closed
+    sequence:
+      - event: hestia_command
+        event_data:
+          action: rearm_trv_lock

@@ -37,6 +37,7 @@ Fichiers fournis dans `deploy/` :
 | `hestiad.service` | Démon principal : `User=hestia`, `Group=hestia`, `StateDirectory=hestia` (`/var/lib/hestia`), `ProtectSystem=strict`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectHome=yes`, `EnvironmentFile=/etc/hestia/hestiad.env`, `ExecStart=/usr/local/bin/hestiad run` |
 | `hestiad-backup.service` | Oneshot de sauvegarde, **également `User=hestia`** (jamais root) |
 | `hestiad-backup.timer` | Déclenchement quotidien **vers 03:15** (`Persistent=true`) |
+| `hestiad-user.service` | Exécution locale persistante **sans CT** via `systemd --user` et `scripts/run_local.sh` |
 
 ```bash
 install -m 0644 deploy/hestiad.service deploy/hestiad-backup.service deploy/hestiad-backup.timer /etc/systemd/system/
@@ -47,6 +48,26 @@ systemctl enable --now hestiad-backup.timer
 
 > Ne pas utiliser `DynamicUser=yes` : il provoque des `Permission denied`
 > sur des `ReadWritePaths` arbitraires. L'utilisateur `hestia` est fixe.
+
+### Exécution locale sans CT
+
+```bash
+cargo build --release
+scripts/run_local.sh                 # shadow soak ou production locale
+
+# Exécution persistante facultative via systemd --user :
+loginctl enable-linger "$USER"
+systemctl --user enable --now hestiad-user.service
+journalctl --user -u hestiad-user.service -f
+```
+
+`scripts/run_local.sh` source `.env` sans afficher les valeurs, force
+`HESTIA_SQLITE_PATH` vers `HESTIA_LOCAL_DB` si défini, sinon vers
+`<dépôt>/hestia-shadow.db` (jamais le chemin système `/var/lib/hestia` hérité du
+fichier), valide `--check-config`, puis exécute `hestiad run`.
+`deploy/hestiad-user.service` utilise `Restart=on-failure`, `RestartSec=5` et
+journald ; ajuster `%h/repos/hestia` si le clone est ailleurs. Ce unit utilisateur
+ne contient pas `DynamicUser=yes`.
 
 ## 3. Secrets
 
@@ -59,6 +80,9 @@ systemctl enable --now hestiad-backup.timer
   `INFLUX_TOKEN`.
 - `config.rs` **masque systématiquement** ces valeurs dans les logs et le
   `Debug` ; les URL avec identifiants embarqués sont refusées à la validation.
+- `scripts/cutover.sh` lit `.env` ou l'environnement sans afficher les secrets ;
+  son `preflight` exige notamment un `DISCORD_WEBHOOK_URL` **non vide** et ne
+  rejoue jamais les sorties capturées des processus dans les logs.
 - Rotation : remplacer la valeur dans `hestiad.env` puis
   `systemctl restart hestiad`. Révoquer l'ancien token côté HA / broker /
   fournisseur du webhook.
@@ -171,29 +195,31 @@ Vérification post-bascule : aucune entité `sensor.*_2` /
 
 ## 7. Rollback (< 2 min pour la régulation)
 
-**Pendant les Phases 2–3** (anciens YAML encore présents) — grâce aux
-**miroirs passifs** maintenus par `hestiad` (`input_datetime.vicare_last_mode_change`,
-`input_boolean.securite_vanne_chambre_bloquee`), les automations YAML se
-réveillent avec les **vrais cooldowns et le vrai verrou TRV** (pas de burst
-ViCare ni de déverrouillage fantôme) :
+Les **miroirs passifs** (`input_datetime.vicare_last_mode_change` et
+`input_boolean.securite_vanne_chambre_bloquee`) réveillent les automations YAML
+avec les vrais cooldowns et le vrai verrou TRV. La procédure de rollback ciblé
+utilise le même inventaire que la bascule (section 9) :
 
-1. **T+00 s** — si `hestia_degraded_mode` est `on`, ne pas arrêter le démon :
-   rétablir le WS et attendre son effacement automatique après **deux
-   heartbeats distincts et frais**. Ne jamais forcer ce helper à `off` ;
-2. **T+15 s** — une fois le mode dégradé levé, désactiver seulement
-   `input_boolean.hestia_watchdog_active`, puis `systemctl stop hestiad` ;
-3. **T+30 s** — réactiver les automations YAML (script REST documenté +
-   `POST /api/services/automation/reload`) ; la régulation repart à chaud en
-   < 10 s (la télémétrie `history_stats` retirée en Phase 2 exige un
-   redémarrage HA ~45 s, sans bloquer la régulation) ;
-4. **T+60 s** — vérifier `climate.vitrocrossal_300_cu3a_heating` et
-   `automation.gestion_chauffage_intelligente_vicare` (`state: on`).
+1. Si `hestia_degraded_mode` est `on`, rétablir le WS et attendre son effacement
+   après **deux heartbeats distincts et frais** ; ne jamais forcer ce helper à
+   `off`. Désactiver ensuite `hestia_watchdog_active` et arrêter `hestiad` ;
+2. Vérifier la liste sans écrire, puis réactiver uniquement les domaines voulus :
 
-**Après la Phase 4** (2–4 min) : les anciens packages YAML ayant été
-supprimés, restaurer les fichiers depuis le tag Git HA pré-Phase 4, restaurer
-l'état des cooldowns/verrou depuis le dernier backup SQLite
-(`hestiad dump-state`), puis **redémarrage complet de HA** (`check_config`
-obligatoire avant restart, exécuté par l'opérateur — jamais par le démon).
+   ```bash
+   scripts/cutover.sh enable --domains <liste>
+   scripts/cutover.sh enable --domains <liste> --apply
+   ```
+
+   `--domains all` est également disponible pour un rollback complet. Le script
+   confirme chaque état `on` par une nouvelle lecture HA. Il refuse `--apply`
+   si `hestia_degraded_mode == on`, sauf `--force` explicite à titre exceptionnel ;
+3. Vérifier `climate.vitrocrossal_300_cu3a_heating` et les automations
+   réactivées, puis surveiller les journaux avant de rendre la main à l'UI.
+
+**Après la Phase 4** (2–4 min) : restaurer les fichiers depuis le tag Git HA
+pré-Phase 4, restaurer l'état des cooldowns/verrou depuis le dernier backup
+SQLite (`hestiad dump-state`), puis effectuer le **redémarrage complet de HA**
+(`check_config` opérateur obligatoire avant restart).
 
 ## 8. Purge & rétention SQLite
 
@@ -201,16 +227,111 @@ Purge quotidienne à **03:30 Europe/Paris** (par `hestiad` lui-même) :
 `temp_samples` 7 j, `binary_intervals` 90 j, `action_log` 90 j,
 `shadow_diff_log` 30 j, `daily_energy` **illimité**.
 
-## 9. Phases de migration & critères de sortie
+## 9. Cutover local verrouillé & inventaire des 28 automations
 
-| Phase | Contenu | Critère de sortie |
-| --- | --- | --- |
-| **0** | Socle dépôt, doc, connexion WS, heartbeat 60 s, watchdog **inactif** (`off`) | `cargo test` vert ; `HESTIA_CONTROL_DOMAINS=none` ; 0 écriture ViCare/TRV |
-| **1** | **Shadow** ≥ **3 jours réels** (≥ 1 charge ECS + 1 nuit + 3 minuits), publication `hestia_shadow_*`, `shadow_diff_log` | 0 crash, **0 divergence critique de sécurité**, écart énergie ≤ ±1 % (hors bug minuit HA), ≤ 50 écritures ViCare/j projetées |
-| **2** | Bascule télémétrie/cycles/gaz ; `HESTIA_CONTROL_DOMAINS=gas_factor` ; purge du registre d'entités avant activation des `default_entity_id` | 3 passages de minuit propres, **zéro `*_2`**, dashboards complets, audit Python OK |
-| **3a–3d** | Régulation par paliers : `curve` → `ecs` (planifier **juste avant un dimanche soir** pour valider l'anti-légionelle en direct) → `aeration` → `heating,trv,mirror` (en journée, présence physique) ; désactivation simultanée des YAML correspondants | Validation 24–48 h par palier ; zéro double écriture |
-| **3e** | Activation watchdog (`hestia_watchdog_active=on`) ; test réel : stop `hestiad` **6 min** → notif + mode dégradé (verrou TRV respecté) ; coupure Mosquitto simulée > 5 min → **zéro split-brain** | Reprise propre après 2 timestamps de heartbeat distincts et frais (`second > first`, fraîcheur ≤ 90 s) |
-| **4** | Nettoyage final (voir §10) | Tag `v1.0.0`, backup quotidien vérifié par restauration test |
+### 9.1 Artefacts HA et lectures de contrôle
+
+- `ha/hestia_cutover_delta.yaml` contient uniquement `hestia_takeover_active`,
+  `hot_water_boost_cancel` et `rearm_trv_lock` : ce **delta** se déploie avec les
+  packages legacy avant la bascule. Ne jamais le charger avec
+  `ha/hestia_helpers.yaml`, qui est le **remplacement complet de Phase 4** et non
+  un complément au delta ou aux legacy ;
+- `ha/scripts_ecs_proxy_snippet.yaml` remplace uniquement `hot_water_boost_1h`
+  dans `scripts.yaml` **lors de la bascule `ecs`**. Le relais
+  `script.boost_eau_chaude_2_douches` vers `script.hot_water_boost_1h` est conservé ;
+- `scripts/cutover.sh status` et `collisions` sont des lectures HA sans écriture.
+  `disable`/`enable` sont des dry-runs par défaut ; seul `--apply` appelle les
+  services HA puis relit les états pour confirmation.
+
+### 9.2 Inventaire exact par `ControlDomain`
+
+- **gas_factor (4)** : `automation.gazpar_memorisation_facteur_conversion_pcs`,
+  `automation.gaz_alerte_surconsommation_en_absence_20_kwh`,
+  `automation.gaz_alerte_surconsommation_ou_derive_ecs`,
+  `automation.vitrocrossal_alerte_court_cycle` ;
+- **curve (2)** : `automation.loi_d_eau_auto_tuning_dynamique`,
+  `automation.loi_d_eau_auto_calibration_pente_grand_froid` ;
+- **ecs (8)** : `automation.ecs_activation_plage_soir_19h`,
+  `automation.ecs_extinction_plage_nuit_jour_23h`,
+  `automation.ecs_rattrapage_matinal_de_secours`,
+  `automation.ecs_retablissement_au_retour_domicile`,
+  `automation.ecs_synchronisation_consigne_au_demarrage`,
+  `automation.ecs_alerte_defaut_de_chauffe`,
+  `automation.cycle_anti_legionelle_hebdomadaire_ecs`,
+  `automation.hot_water_boost_end` ;
+- **aeration (2)** : `automation.detection_aeration_chambre`,
+  `automation.detection_aeration_salon` ;
+- **heating (7)** : `automation.gestion_chauffage_intelligente_vicare`,
+  `automation.chauffage_activation_absence_prolongee_forcee`,
+  `automation.chauffage_fin_absence_prolongee_forcee`,
+  `automation.chauffage_enregistrement_heure_depart`,
+  `automation.chauffage_enregistrement_heure_retour`,
+  `automation.chauffage_prechauffage_anticipe_avant_retour`,
+  `automation.chauffage_alerte_sondes_d_ambiance_indisponibles` ;
+- **trv (5)** : `automation.synchronisation_sonde_externe_vanne_chambre`,
+  `automation.alerte_batterie_et_anomalie_vanne_chambre`,
+  `automation.securite_detection_radiateur_chambre_bloque`,
+  `automation.securite_auto_rattrapage_vanne_chambre_cycle_5_25degc`,
+  `automation.securite_rearmement_radiateur_chambre` ;
+- **mirror (0)** : aucune automation à désactiver.
+
+### 9.3 Preflight Go/No-Go
+
+```bash
+scripts/cutover.sh status
+scripts/cutover.sh collisions
+scripts/cutover.sh preflight
+```
+
+`preflight` ne renvoie 0 que si les sept contrôles passent : binaire et
+`--check-config`, `DISCORD_WEBHOOK_URL` non vide, six helpers/scripts présents,
+`hestia_degraded_mode == off`, historique `shadow_diff_log` ≥ 72 h, **0 épisode
+persistant** dans `report-shadow`, et aucun `*_2` inattendu (seul l'orphelin
+documenté est exempté). Chaque ligne
+`[PASS]`/`[FAIL]` est explicite. Les épisodes de divergence utilisent le seuil de
+150 s sans masquer les lignes brutes d'audit ; le nombre de collisions canoniques
+reste affiché lorsque `HESTIA_PUBLISH_SHADOW_PREFIX=true`.
+
+### 9.4 Séquence de bascule complète directe
+
+1. **Backup d'abord** : sauvegarder la configuration HA par les moyens opérateur,
+   puis SQLite vers une destination accessible, par exemple
+   `hestiad backup --out /var/backups/hestia/hestia-$(date +%F).db` ;
+2. Déployer le watchdog et le **delta** (pas `hestia_helpers.yaml` avec les
+   legacy), puis faire valider/recharger HA par l'opérateur ;
+3. Après un soak shadow ≥ 72 h, obtenir un `preflight` entièrement vert ;
+4. Contrôler la liste puis désactiver les **28 automations** :
+
+   ```bash
+   scripts/cutover.sh disable --domains all
+   scripts/cutover.sh disable --domains all --apply
+   ```
+
+5. Repérer la définition live de `script.hot_water_boost_1h` dans `scripts.yaml`
+   **et/ou** le package legacy `heating_manager_bedroom.yaml`, puis la remplacer
+   **à son emplacement** par le proxy `hestia_command`. Utiliser
+   `ha/scripts_ecs_proxy_snippet.yaml` tel quel dans `scripts.yaml`, ou remplacer
+   le bloc du package / supprimer l'ancien avant d'installer le snippet : jamais
+   de double définition ni d'écritures ViCare directes résiduelles. Conserver le
+   relais 2 douches ;
+6. Modifier manuellement `.env`, sans afficher les secrets :
+
+   ```ini
+   HESTIA_CONTROL_DOMAINS=gas_factor,curve,ecs,aeration,heating,trv,mirror
+   HESTIA_PUBLISH_SHADOW_PREFIX=false
+   ```
+
+7. Après revue de `scripts/cutover.sh collisions`, purger dans le registre HA les
+   **66 collisions et orphelins verrouillés** avant la republication canonique ;
+8. Redémarrer `hestiad` (`systemctl --user restart hestiad-user.service` en local,
+   ou `systemctl restart hestiad` sur CT), vérifier les entités canoniques et
+   l'absence de nouveaux `*_2`, puis seulement déclarer le takeover actif ;
+9. Faire le **drill watchdog** : stop de 6 min → alerte et mode dégradé avec
+   verrou TRV respecté ; rétablissement après deux heartbeats distincts et frais.
+   Une coupure Mosquitto > 5 min ne doit provoquer aucun split-brain.
+
+Pour un rollback ciblé, `--domains <liste>` reste disponible avec `enable` ; la
+procédure et le guardrail degraded-mode sont détaillés en section 7.
 
 ## 10. Nettoyage Phase 4 (checklist)
 
@@ -223,19 +344,22 @@ Purge quotidienne à **03:30 Europe/Paris** (par `hestiad` lui-même) :
    `hestia_helpers.yaml` (ils réinitialisaient les réglages à chaque reboot
    HA) — déjà appliqué dans le fichier fourni.
 3. **Alexa** : retirer `input_number.hot_water_boost_restore_temp` de la
-   section `alexa:` de `configuration.yaml` (l'entité est supprimée ;
+   section `alexa:` de `configuration.yaml` — réf.
+   `fichierha/configuration.yaml:59` (l'entité est supprimée ;
    `sensor.temperature_exterieure_moyenne_24h` et
    `binary_sensor.chute_temperature_*` restent exposés, republiés par MQTT
    Discovery sous les mêmes IDs).
 4. **Dashboard salon** : supprimer/nettoyer les 3 cartes legacy
    `climate.smart_*` (`climate.smart_radiator_thermostat_bureau`,
    `climate.smart_thermostat_salon`,
-   `climate.smart_radiator_thermostat_chambre`) dans `salon_dashboard.yaml`.
+   `climate.smart_radiator_thermostat_chambre`) dans `salon_dashboard.yaml` —
+   réf. `fichierha/salon_dashboard.yaml:178,221,257`.
 5. Mettre à jour `maison_energie_dashboard.yaml` vers
    `binary_sensor.securite_vanne_chambre_bloquee` +
    `script.rearm_trv_lock`, puis supprimer
-   `input_boolean.securite_vanne_chambre_bloquee` (le miroir Phase 3 a protégé
-   le rollback jusqu'ici).
+   `input_boolean.securite_vanne_chambre_bloquee` — réf.
+   `fichierha/maison_energie_dashboard.yaml:435,439,609` (le miroir Phase 3 a
+   protégé le rollback jusqu'ici).
 6. Suppression manuelle de `fichierha/` par l'utilisateur quand souhaité
    (jamais commitée).
 7. Mise à jour finale de `README.md` et `docs/*.md`, tag Git `v1.0.0`.
@@ -243,13 +367,18 @@ Purge quotidienne à **03:30 Europe/Paris** (par `hestiad` lui-même) :
 ## 11. Commandes de vérification (opérateur)
 
 ```bash
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --all-features
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --offline
+bash -n scripts/cutover.sh scripts/run_local.sh
 hestiad --check-config                 # validation config sans effet de bord
+scripts/cutover.sh status              # lectures HA, aucune écriture
+scripts/cutover.sh collisions
+scripts/cutover.sh preflight           # Go/No-Go, aucune écriture HA
 git status && git diff --staged        # audit : zéro .env, secrets.yaml, token
 journalctl -u hestiad -f               # logs temps réel
 systemctl list-timers hestiad-backup.timer
 ```
 
 > Les validations HA (`POST /api/config/core/check_config`, rechargements,
-> tests watchdog réels) sont des **actions opérateur** exécutées sur le
-> système live aux phases 2–4 — jamais depuis ce dépôt ni par le démon.
+> tests watchdog réels) et tout `disable`/`enable --apply` sont des **actions
+> opérateur** exécutées sur le système live lors du cutover ou de la Phase 4 —
+> jamais depuis ce dépôt ni par le démon.

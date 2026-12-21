@@ -1,0 +1,21 @@
+# Template systemd --user pour une exécution locale persistante.
+# Ajuster %h/repos/hestia si le dépôt est cloné ailleurs, puis :
+#   loginctl enable-linger "$USER"
+#   systemctl --user enable --now hestiad-user.service
+
+[Unit]
+Description=hestiad — exécution locale Hestia (utilisateur systemd)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/repos/hestia
+ExecStart=%h/repos/hestia/scripts/run_local.sh
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

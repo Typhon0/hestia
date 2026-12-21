@@ -1,0 +1,14 @@
+# TO REPLACE `hot_water_boost_1h` INSIDE HA's `scripts.yaml` ONLY WHEN CUTOVER `ecs`.
+# Avant installation, remplacer ou supprimer toute définition legacy de même ID
+# (notamment dans heating_manager_bedroom.yaml) : jamais de doublon ni d'écritures
+# ViCare directes résiduelles. Feuille directe, sans clé `script:` parente.
+# `script.boost_eau_chaude_2_douches` relaye déjà vers `script.hot_water_boost_1h` ;
+# il faut donc remplacer uniquement cette cible, sans modifier le relais.
+
+hot_water_boost_1h:
+  alias: "Boost ECS 1 h (proxy hestiad)"
+  icon: mdi:water-plus
+  sequence:
+    - event: hestia_command
+      event_data:
+        action: ecs_boost_1h
