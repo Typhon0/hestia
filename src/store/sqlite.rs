@@ -144,6 +144,36 @@ impl SqliteStore {
         Self::initialize(conn, path.to_path_buf(), false)
     }
 
+    /// Open an existing file without creating, migrating, checkpointing, or
+    /// changing its journal mode. `query_only` also blocks accidental writes
+    /// through the regular store methods.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;",
+        )?;
+        let store = Self {
+            conn,
+            path: path.to_path_buf(),
+            in_memory: false,
+        };
+        let current = store.schema_version()?;
+        if current > SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew {
+                found: current,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if current < SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooOld {
+                found: current,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        Ok(store)
+    }
+
     /// Open a private in-memory database. WAL does not apply to in-memory
     /// databases; every other feature behaves identically.
     pub fn open_in_memory() -> Result<Self, StoreError> {

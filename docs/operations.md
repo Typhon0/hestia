@@ -55,7 +55,8 @@ systemctl enable --now hestiad-backup.timer
   Git. Gabarit documenté : **`.env.example`** (noms de variables verrouillés,
   zéro secret réel).
 - Variables secrètes : `HA_TOKEN` (token long-lived **dédié** à `hestiad`),
-  `MQTT_USER`/`MQTT_PASS`, `DISCORD_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN`.
+  `MQTT_USER`/`MQTT_PASS`, `DISCORD_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN`,
+  `INFLUX_TOKEN`.
 - `config.rs` **masque systématiquement** ces valeurs dans les logs et le
   `Debug` ; les URL avec identifiants embarqués sont refusées à la validation.
 - Rotation : remplacer la valeur dans `hestiad.env` puis
@@ -107,6 +108,43 @@ systemctl enable --now hestiad-backup.timer
   sqlite3 /var/backups/hestia/hestia-$(date +%F).db "PRAGMA integrity_check;"
   # attendu : ok
   ```
+
+### CT 127 — import historique InfluxDB v2 et verrou d'instance
+
+Configurer la paire optionnelle `INFLUX_URL` + `INFLUX_TOKEN` (ainsi que
+`INFLUX_ORG`/`INFLUX_BUCKET` si leurs valeurs par défaut ne conviennent pas).
+Le token est masqué dans `Debug` et n'apparaît ni dans les erreurs ni dans les
+logs. Avec le démon arrêté, la séquence de démarrage CT 127 est :
+
+```bash
+systemctl stop hestiad
+hestiad seed-from-ha
+hestiad backfill-month --days 60
+systemctl start hestiad
+```
+
+`backfill-month` traite par défaut le mois Paris courant avant aujourd'hui ;
+`--since AAAA-MM-JJ` et `--days N` (exactement N jours passés) sont mutuellement
+exclusifs. Par défaut, les intervalles et estimations HA existants sont préservés
+et seuls `avg_dju`, `ref_kwh`, `target_kwh` et `gazpar_kwh` absents sont complétés.
+`--overwrite-existing` est **destructeur** : dès qu'une date est présente dans
+au moins une des sept séries (même `outside_c` ou `dju` seule), toute la ligne est
+reconstruite et les séries absentes prennent leurs défauts `0`/`None`. Seules
+`gazpar_m3` et `converter_factor` sont conservées. Exécuter d'abord `--dry-run`
+et vérifier le range ; ne pas utiliser cette option pour un simple enrichissement.
+
+- `--dry-run` calcule et imprime le même plan sans verrou et sans créer ni migrer
+  le fichier de base, grâce à `read-only` + `query_only`. Le contenu logique est
+  inchangé ; SQLite peut toutefois créer ou exiger les sidecars `-wal`/`-shm` et
+  un accès en écriture au répertoire pour lire une base en mode WAL. Sur un montage en
+  lecture seule sans sidecars accessibles, la commande échoue explicitement ;
+- en mode apply, le démon et le backfill détiennent un verrou OS non bloquant sur
+  **`<sqlite_path>.lock`** (par exemple `/var/lib/hestia/hestia.db.lock`) pendant
+  toute leur vie, y compris le shutdown SQLite. Il faut donc arrêter `hestiad`
+  avant un apply ; le fichier peut rester après la sortie, le verrou OS est relâché ;
+- la ligne de synthèse donne `inserted`/`enriched`/`skipped` et les sommes du
+  range `début..aujourd'hui`, date du jour **exclue**. Un second apply identique
+  ne réécrit aucune ligne.
 
 ## 6. Migration Mosquitto zéro impact
 

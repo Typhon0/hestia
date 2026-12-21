@@ -25,6 +25,9 @@
 //! | `HESTIA_MAX_VICARE_WRITES_PER_DAY` | daily ViCare request quota | 200 |
 //! | `DISCORD_WEBHOOK_URL` | Discord webhook URL (secret) | unset |
 //! | `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` | Telegram notifier pair (token secret) | unset |
+//! | `INFLUX_URL` + `INFLUX_TOKEN` | optional InfluxDB v2 backfill pair (token secret) | unset |
+//! | `INFLUX_ORG` | InfluxDB organization | `homeassistant` |
+//! | `INFLUX_BUCKET` | InfluxDB bucket | `heating` |
 //! | `HESTIA_PUITS_NORMAL_ENABLED` | enable the "puits normal" installation mode | false |
 //! | `HESTIA_CORRECTED_METRICS` | use corrected metrics | true |
 
@@ -56,6 +59,10 @@ const KEY_SHADOW_DISCORD: &str = "HESTIA_SHADOW_DISCORD";
 const KEY_DISCORD_WEBHOOK_URL: &str = "DISCORD_WEBHOOK_URL";
 const KEY_TELEGRAM_BOT_TOKEN: &str = "TELEGRAM_BOT_TOKEN";
 const KEY_TELEGRAM_CHAT_ID: &str = "TELEGRAM_CHAT_ID";
+const KEY_INFLUX_URL: &str = "INFLUX_URL";
+const KEY_INFLUX_TOKEN: &str = "INFLUX_TOKEN";
+const KEY_INFLUX_ORG: &str = "INFLUX_ORG";
+const KEY_INFLUX_BUCKET: &str = "INFLUX_BUCKET";
 const KEY_PUITS_NORMAL: &str = "HESTIA_PUITS_NORMAL_ENABLED";
 const KEY_CORRECTED_METRICS: &str = "HESTIA_CORRECTED_METRICS";
 const KEY_TIMEZONE: &str = "HESTIA_TZ";
@@ -70,6 +77,8 @@ pub const DEFAULT_SHADOW_PREFIX: &str = "hestia_shadow_";
 pub const DEFAULT_VICARE_TARGET_SERVICE: &str = "number";
 pub const DEFAULT_NOTIFY_SERVICE: &str = "notify.mobile_app_iphone_de_loic";
 pub const DEFAULT_TIMEZONE: &str = "Europe/Paris";
+pub const DEFAULT_INFLUX_ORG: &str = "homeassistant";
+pub const DEFAULT_INFLUX_BUCKET: &str = "heating";
 
 /// Marker printed in place of every secret in `Debug` output.
 const REDACTED: &str = "<redacted>";
@@ -87,6 +96,27 @@ impl fmt::Debug for TelegramConfig {
             .debug_struct("TelegramConfig")
             .field("bot_token", &REDACTED)
             .field("chat_id", &self.chat_id)
+            .finish()
+    }
+}
+
+/// InfluxDB v2 backfill credentials. The token is always redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InfluxConfig {
+    pub url: String,
+    pub org: String,
+    pub bucket: String,
+    pub token: String,
+}
+
+impl fmt::Debug for InfluxConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InfluxConfig")
+            .field("url", &self.url)
+            .field("org", &self.org)
+            .field("bucket", &self.bucket)
+            .field("token", &REDACTED)
             .finish()
     }
 }
@@ -117,6 +147,7 @@ pub struct Config {
     pub shadow_discord: bool,
     pub discord_webhook_url: Option<String>,
     pub telegram: Option<TelegramConfig>,
+    pub influx: Option<InfluxConfig>,
     pub puits_normal_enabled: bool,
     pub corrected_metrics: bool,
 }
@@ -154,6 +185,7 @@ impl fmt::Debug for Config {
                 &self.discord_webhook_url.as_ref().map(|_| REDACTED),
             )
             .field("telegram", &self.telegram)
+            .field("influx", &self.influx)
             .field("puits_normal_enabled", &self.puits_normal_enabled)
             .field("corrected_metrics", &self.corrected_metrics)
             .finish()
@@ -233,6 +265,7 @@ impl Config {
             None => None,
         };
         let telegram = parse_telegram(&get)?;
+        let influx = parse_influx(&get)?;
 
         let puits_normal_enabled = parse_bool(&get, KEY_PUITS_NORMAL, false)?;
         let corrected_metrics = parse_bool(&get, KEY_CORRECTED_METRICS, true)?;
@@ -258,6 +291,7 @@ impl Config {
             shadow_discord,
             discord_webhook_url,
             telegram,
+            influx,
             puits_normal_enabled,
             corrected_metrics,
         })
@@ -328,6 +362,12 @@ fn parse_url(key: &'static str, raw: &str, schemes: &[&str]) -> Result<Url, Conf
         ));
     }
     Ok(url)
+}
+
+/// Validate and normalize the optional InfluxDB base URL for config and client use.
+pub(crate) fn normalize_influx_url(raw: &str) -> Result<String, ConfigError> {
+    parse_url(KEY_INFLUX_URL, raw, &["http", "https"])?;
+    Ok(raw.trim().trim_end_matches('/').to_owned())
 }
 
 /// Derive the Home Assistant websocket URL (`/api/websocket`) from the base
@@ -478,6 +518,30 @@ fn parse_telegram(
     }
 }
 
+fn parse_influx(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<InfluxConfig>, ConfigError> {
+    let url = optional(get, KEY_INFLUX_URL);
+    let token = optional_secret(get, KEY_INFLUX_TOKEN);
+    let (url, token) = match (url, token) {
+        (None, None) => return Ok(None),
+        (Some(url), Some(token)) => (url, token),
+        _ => {
+            return Err(ConfigError::IncompletePair(
+                KEY_INFLUX_URL,
+                KEY_INFLUX_TOKEN,
+            ))
+        }
+    };
+    Ok(Some(InfluxConfig {
+        url: normalize_influx_url(&url)?,
+        org: optional(get, KEY_INFLUX_ORG).unwrap_or_else(|| DEFAULT_INFLUX_ORG.to_owned()),
+        bucket: optional(get, KEY_INFLUX_BUCKET)
+            .unwrap_or_else(|| DEFAULT_INFLUX_BUCKET.to_owned()),
+        token,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +579,7 @@ mod tests {
         assert_eq!(config.daily_quota, 200);
         assert_eq!(config.discord_webhook_url, None);
         assert_eq!(config.telegram, None);
+        assert_eq!(config.influx, None);
         assert!(!config.puits_normal_enabled);
         assert!(config.corrected_metrics);
     }
@@ -786,6 +851,114 @@ mod tests {
         assert!(debug.contains("http://127.0.0.1:8123"));
         assert!(debug.contains("broker"));
         assert!(debug.contains("42"));
+    }
+
+    #[test]
+    fn influx_partial_pair_is_rejected() {
+        for pairs in [
+            vec![
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("INFLUX_URL", "http://127.0.0.1:8086"),
+            ],
+            vec![
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("INFLUX_TOKEN", "influx-secret"),
+            ],
+        ] {
+            assert_eq!(
+                Config::from_lookup(lookup(&pairs)),
+                Err(ConfigError::IncompletePair(
+                    KEY_INFLUX_URL,
+                    KEY_INFLUX_TOKEN
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn influx_complete_pair_uses_defaults_and_trims_trailing_slashes() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("INFLUX_URL", "http://127.0.0.1:8086///"),
+            ("INFLUX_TOKEN", "influx-secret"),
+        ];
+
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+
+        assert_eq!(
+            config.influx,
+            Some(InfluxConfig {
+                url: "http://127.0.0.1:8086".to_owned(),
+                org: "homeassistant".to_owned(),
+                bucket: "heating".to_owned(),
+                token: "influx-secret".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn influx_custom_org_and_bucket_are_preserved() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("INFLUX_URL", "https://influx.example.com/root/"),
+            ("INFLUX_TOKEN", "influx-secret"),
+            ("INFLUX_ORG", "custom-org"),
+            ("INFLUX_BUCKET", "custom-bucket"),
+        ];
+
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        let influx = config.influx.unwrap();
+
+        assert_eq!(influx.url, "https://influx.example.com/root");
+        assert_eq!(influx.org, "custom-org");
+        assert_eq!(influx.bucket, "custom-bucket");
+    }
+
+    #[test]
+    fn influx_rejects_a_non_http_scheme() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("INFLUX_URL", "ftp://127.0.0.1:8086"),
+            ("INFLUX_TOKEN", "influx-secret"),
+        ];
+
+        assert!(matches!(
+            Config::from_lookup(lookup(&pairs)),
+            Err(ConfigError::InvalidUrl(KEY_INFLUX_URL, _))
+        ));
+    }
+
+    #[test]
+    fn influx_debug_redacts_the_token() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("INFLUX_URL", "http://127.0.0.1:8086"),
+            ("INFLUX_TOKEN", "influx-token-value"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        let influx = config.influx.as_ref().unwrap();
+
+        let direct = format!("{influx:?}");
+        let nested = format!("{config:?}");
+
+        for debug in [&direct, &nested] {
+            assert!(!debug.contains("influx-token-value"), "leaked: {debug}");
+            assert!(debug.contains(REDACTED));
+        }
+        assert!(direct.contains("homeassistant"));
+        assert!(direct.contains("heating"));
     }
 
     #[test]

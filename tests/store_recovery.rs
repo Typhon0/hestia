@@ -1055,3 +1055,63 @@ fn quota_ledger_sums_only_billable_costs_by_exact_paris_date() {
     assert_eq!(store.vicare_writes_for_date("2026-01-02").unwrap(), 1);
     assert_eq!(store.vicare_writes_for_date("2026-01-03").unwrap(), 0);
 }
+
+#[test]
+fn read_only_open_never_creates_or_migrates_a_database() {
+    let dir = temp_dir("read-only-no-create");
+    let missing = dir.join("missing.db");
+
+    let error = SqliteStore::open_read_only(&missing).unwrap_err();
+    assert!(format!("{error}").contains("sqlite"), "unexpected: {error}");
+    assert!(!missing.exists(), "read-only open created the database");
+
+    let foreign = dir.join("foreign.db");
+    let connection = rusqlite::Connection::open(&foreign).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE unrelated (id INTEGER PRIMARY KEY); INSERT INTO unrelated VALUES (1);",
+        )
+        .unwrap();
+    connection.close().unwrap();
+
+    let error = SqliteStore::open_read_only(&foreign).unwrap_err();
+    assert!(
+        format!("{error}").contains("schema version"),
+        "unexpected: {error}"
+    );
+    let connection = rusqlite::Connection::open(&foreign).unwrap();
+    let hestia_tables: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(hestia_tables, 0, "read-only open ran migrations");
+    connection.close().unwrap();
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn read_only_actor_reads_committed_wal_state_and_rejects_writes() {
+    let dir = temp_dir("read-only-wal");
+    let db = dir.join("hestia.db");
+    let writer = SqliteStore::open(&db).unwrap();
+    writer.kv_set("key", "committed-in-wal", 10).unwrap();
+
+    let reader = StoreActor::open_read_only(&db).unwrap();
+    assert_eq!(
+        reader.kv_get("key").await.unwrap(),
+        Some("committed-in-wal".to_owned())
+    );
+    let write = reader.kv_set("key", "must-not-land", 20).await;
+    assert!(write.is_err(), "read-only actor accepted a write");
+    assert_eq!(
+        writer.kv_get("key").unwrap(),
+        Some("committed-in-wal".to_owned())
+    );
+
+    reader.shutdown().await.unwrap();
+    drop(writer);
+    fs::remove_dir_all(&dir).ok();
+}

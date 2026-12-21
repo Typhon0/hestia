@@ -55,17 +55,17 @@ const FRACTION_MIN: f64 = 0.05;
 const FRACTION_MAX: f64 = 1.0;
 
 /// Reference (pre-optimisation) consumption model: `15 + 7.25 * DJU` kWh/day.
-const REF_BASE_KWH: f64 = 15.0;
-const REF_SLOPE: f64 = 7.25;
+pub const REF_BASE_KWH: f64 = 15.0;
+pub const REF_SLOPE: f64 = 7.25;
 /// Optimised target model: `12 + 6.20 * DJU` kWh/day.
-const TARGET_BASE_KWH: f64 = 12.0;
-const TARGET_SLOPE: f64 = 6.20;
+pub const TARGET_BASE_KWH: f64 = 12.0;
+pub const TARGET_SLOPE: f64 = 6.20;
 
 /// GRDF-calibrated estimator (15/12/2026): 8.0 kW heating cruise,
 /// 0.10 kWh per burner start, 20.5 kW DHW charging.
-const HEAT_KW: f64 = 8.0;
-const START_KWH: f64 = 0.10;
-const DHW_KW: f64 = 20.5;
+pub const HEAT_KW: f64 = 8.0;
+pub const START_KWH: f64 = 0.10;
+pub const DHW_KW: f64 = 20.5;
 
 /// Evening alert: local wall-clock threshold (22:15) and trigger thresholds.
 const EVENING_ALERT_HM: (u32, u32) = (22, 15);

@@ -10,6 +10,7 @@ secrets.yaml
 
 # Runtime state and local databases.
 *.db
+*.db.lock
 *.db-wal
 *.db-shm
 *.db-journal

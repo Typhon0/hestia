@@ -22,6 +22,8 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("database schema version {found} is newer than this binary supports ({supported})")]
     SchemaTooNew { found: i64, supported: i64 },
+    #[error("database schema version {found} is older than the required version {supported}; migrate the database before read-only use")]
+    SchemaTooOld { found: i64, supported: i64 },
     #[error("migration failed: {0}")]
     Migration(String),
     #[error("WAL journal mode unavailable, got `{0}`")]

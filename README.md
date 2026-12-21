@@ -78,10 +78,21 @@ hestiad run                         # démon (commande par défaut)
 hestiad --check-config              # validation hors ligne, sans réseau ni SQLite
 hestiad seed-from-ha                # seed Phase 1 depuis HA (connexion WS volontaire)
 hestiad report-shadow               # synthèse locale de shadow_diff_log
-hestiad backfill-month              # stub tant qu'aucune source InfluxDB n'est configurée
+hestiad backfill-month --days 60 --dry-run  # plan InfluxDB sans modifier SQLite
+hestiad backfill-month --days 60    # import apply, verrouillé contre le démon
 hestiad backup --out /path/hestia.db # VACUUM INTO + contrôle d'intégrité de la copie
 hestiad dump-state                  # JSON local de safety_locks + kv_state
 ```
+
+`backfill-month` requiert `INFLUX_URL` + `INFLUX_TOKEN` (`INFLUX_ORG` et
+`INFLUX_BUCKET` sont optionnels). Sans `--since`/`--days`, il traite le mois
+Paris courant avant aujourd'hui ; `--since AAAA-MM-JJ` choisit une date de
+début et `--days N` exactement N jours passés. `--dry-run` ouvre SQLite en
+lecture seule sans verrou ni migration. En mode apply, `<sqlite_path>.lock`
+exclut le démon et tout autre backfill. `--overwrite-existing` reconstruit toute
+la ligne dès qu'une date est couverte par au moins une des sept séries, même une
+série périphérique : les données sans série prendront leurs défauts `0`/`None`.
+Toujours vérifier le range avec `--dry-run` avant cette option destructive.
 
 ## Documentation
 

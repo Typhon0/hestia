@@ -52,6 +52,12 @@ impl StoreActor {
         Ok(Self::spawn(SqliteStore::open(path)?))
     }
 
+    /// Open an existing database read-only; unlike `open`, this never creates
+    /// or migrates the database and is suitable for dry-run reporting.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Ok(Self::spawn(SqliteStore::open_read_only(path)?))
+    }
+
     /// Run one closure against the store on the actor thread and await its
     /// result.
     async fn run<T, F>(&self, job: F) -> Result<T, StoreError>
