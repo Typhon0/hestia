@@ -216,8 +216,8 @@ automation:
           #     est 'on' ET le salon (thermo_2) est déjà >= 18 °C, la SEULE
           #     condition chambre < 15,5 °C ne force PAS la chaudière — le
           #     radiateur chambre est verrouillé, le forçage ne chaufferait
-          #     que le salon déjà confortable. Ce cas est intercepté par la
-          #     garde du branchement par défaut ci-dessous (aucun ordre).
+          #     que le salon déjà confortable. Ce cas est intercepté par le
+          #     branchement (d) ci-dessous (bascule dhw).
           - conditions:
               - condition: or
                 conditions:
@@ -272,14 +272,16 @@ automation:
                     data:
                       temperature: 20
 
-          # (d) Températures confortables : salon >= 18 °C ET chambre >= 16,5 °C
-          #     -> dhw (chauffage coupé, ECS autorisée).
+          # (d) Températures confortables : salon >= 18 °C ET (chambre >= 16,5 °C
+          #     OU verrou TRV chambre actif) -> dhw (chauffage coupé, ECS
+          #     autorisée). Radiateur chambre verrouillé + salon >= 18 °C :
+          #     plus rien à chauffer, la chaudière bascule proprement en dhw.
           - conditions:
               - condition: template
                 value_template: >
                   {% set t1 = states('sensor.thermo_1_temperature') | float(none) %}
                   {% set t2 = states('sensor.thermo_2_temperature') | float(none) %}
-                  {{ t1 is not none and t2 is not none and t2 >= 18.0 and t1 >= 16.5 }}
+                  {{ t1 is not none and t2 is not none and t2 >= 18.0 and (t1 >= 16.5 or states('input_boolean.securite_vanne_chambre_bloquee') == 'on') }}
             sequence:
               - if:
                   - condition: template
@@ -294,9 +296,9 @@ automation:
 
         # Défaut sûr réservé aux DEUX sondes numériques dans la zone grise :
         # forcedNormal 18 °C. Toute sonde invalide est interceptée en (a), sans TRV.
-        # Garde verrou TRV : vanne chambre verrouillée + salon >= 18 °C +
-        # chambre < 15,5 °C (hors gel, traité en (b)) -> ne RIEN forcer ; ce
-        # cas est volontairement exclu du branchement (c) ci-dessus.
+        # Vanne chambre verrouillée + salon >= 18 °C : ce cas est désormais
+        # traité en (d) (dhw) avant d'atteindre ce défaut ; la garde du
+        # template ci-dessous est conservée en défense en profondeur.
         default:
           - condition: template
             value_template: >

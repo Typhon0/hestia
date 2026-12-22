@@ -619,8 +619,9 @@ fn accumulate_portion(
 /// may already be pruned, so recomputing them could corrupt persisted totals).
 /// `finalized` marks a Paris date as fully elapsed. Rollover writes an
 /// unfinalized yesterday from its aggregate; without an aggregate it only
-/// finalizes the entry, preserving persisted totals. Finalized entries are
-/// preserved because retained intervals may be partial.
+/// finalizes an existing entry, preserving persisted totals, and never
+/// fabricates a missing yesterday row (cold boot has no history to finalize).
+/// Finalized entries are preserved because retained intervals may be partial.
 fn update_daily_energy(
     state: &mut EngineState,
     aggregates: &BTreeMap<String, DayAggregate>,
@@ -641,10 +642,13 @@ fn update_daily_energy(
         write_day_aggregate(entry, &DayAggregate::default(), true, now_ms);
     }
     if !aggregates.contains_key(yesterday) {
-        let entry = state.daily_mut(yesterday, now_ms);
-        if !entry.finalized {
-            entry.finalized = true;
-            entry.updated_at_ms = now_ms;
+        // No new intervals for yesterday: finalize an existing unfinalized
+        // row, but never fabricate a finalized 0 kWh row on cold boot.
+        if let Some(entry) = state.daily_energy.get_mut(yesterday) {
+            if !entry.finalized {
+                entry.finalized = true;
+                entry.updated_at_ms = now_ms;
+            }
         }
     }
 }
@@ -1517,17 +1521,21 @@ mod tests {
     }
 
     #[test]
-    fn lot2_zero_interval_yesterday_is_created_and_finalized() {
+    fn lot2_cold_boot_without_yesterday_history_fabricates_no_row() {
         let now = paris_ms(NEXT_DAY.0, NEXT_DAY.1, NEXT_DAY.2, 0, 5, 0);
         let mut state = state_with(Some(false), Some(false));
 
         let _ = evaluate(&snapshot(valid(false), valid(false)), &mut state, now);
 
-        let yesterday = day_entry(&state, "2026-01-15");
-        assert!(yesterday.finalized);
-        assert_close(yesterday.total_burner_s, 0.0);
-        assert_eq!(yesterday.burner_starts, 0);
+        // Cold boot has no yesterday history: no finalized 0 kWh row may be
+        // fabricated. Today's live counter still exists.
+        assert_eq!(state.daily_energy.get("2026-01-15"), None);
+        assert!(state.daily_energy.contains_key("2026-01-16"));
+    }
 
+    #[test]
+    fn lot2_unfinalized_yesterday_row_is_finalized_without_new_intervals() {
+        let now = paris_ms(NEXT_DAY.0, NEXT_DAY.1, NEXT_DAY.2, 0, 5, 0);
         let mut existing = state_with(Some(false), Some(false));
         {
             let entry = existing.daily_mut("2026-01-15", 50);

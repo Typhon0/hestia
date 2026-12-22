@@ -753,9 +753,11 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Queue every message without blocking the caller. `try_publish` never
 /// awaits channel capacity; a full or closed request queue must not stall the
-/// daemon's event loop. Dropped messages are safe because the next ConnAck
-/// republishes the latest cached state.
-fn send_messages(client: &AsyncClient, messages: &[PublishedMessage]) {
+/// daemon's event loop. Every message is still attempted and each failure is
+/// logged; the first failure is returned so callers do not treat dropped
+/// states as published (the next ConnAck republishes the latest cached state).
+fn send_messages(client: &AsyncClient, messages: &[PublishedMessage]) -> Result<(), PublishError> {
+    let mut first_error = None;
     for message in messages {
         if let Err(error) = client.try_publish(
             message.topic.clone(),
@@ -768,7 +770,14 @@ fn send_messages(client: &AsyncClient, messages: &[PublishedMessage]) {
                 topic = %message.topic,
                 "MQTT publish dropped (request queue full or closed)"
             );
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
         }
+    }
+    match first_error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
     }
 }
 
@@ -1006,6 +1015,7 @@ pub struct MqttDiscoveryPublisher {
     disconnect_requested: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     republishing: Arc<AtomicBool>,
+    republish_needed: Arc<AtomicBool>,
     publish_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -1020,6 +1030,7 @@ impl Clone for MqttDiscoveryPublisher {
             disconnect_requested: Arc::clone(&self.disconnect_requested),
             connected: Arc::clone(&self.connected),
             republishing: Arc::clone(&self.republishing),
+            republish_needed: Arc::clone(&self.republish_needed),
             publish_lock: Arc::clone(&self.publish_lock),
         }
     }
@@ -1069,6 +1080,7 @@ impl MqttDiscoveryPublisher {
             disconnect_requested: Arc::new(AtomicBool::new(false)),
             connected: Arc::new(AtomicBool::new(false)),
             republishing: Arc::new(AtomicBool::new(false)),
+            republish_needed: Arc::new(AtomicBool::new(false)),
             publish_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -1137,25 +1149,23 @@ impl MqttDiscoveryPublisher {
             core.upsert_value(value.clone());
         }
         if !self.connected.load(Ordering::Acquire) {
+            // Not connected: CoreState caches the value for the next ConnAck.
             return Ok(());
         }
         let messages = state_messages_with_config(&definition, value, &self.config);
         let _guard = self.publish_lock.lock().await;
-        send_messages(&self.client, &messages);
-        Ok(())
+        send_messages(&self.client, &messages)
     }
 
     pub async fn republish_all(&self) -> Result<(), PublishError> {
         let _guard = self.publish_lock.lock().await;
         let plan = self.republish_plan();
-        send_messages(&self.client, &plan);
-        Ok(())
+        send_messages(&self.client, &plan)
     }
 
     pub async fn set_availability(&self, online: bool) -> Result<(), PublishError> {
         let _guard = self.publish_lock.lock().await;
-        send_messages(&self.client, &[availability_message(online)]);
-        Ok(())
+        send_messages(&self.client, &[availability_message(online)])
     }
 
     pub async fn graceful_disconnect(&self) -> Result<(), PublishError> {
@@ -1193,18 +1203,35 @@ impl MqttDiscoveryPublisher {
     /// `handle_event` self-deadlocks because the republish queues requests
     /// onto the same event loop that is blocked waiting for it.
     fn spawn_republish(&self) {
+        // Record the need BEFORE claiming the running flag so a ConnAck
+        // arriving while a previous republish is finishing is never lost.
+        self.republish_needed.store(true, Ordering::Release);
         if self.republishing.swap(true, Ordering::AcqRel) {
-            // A previous republish is still running; it reads the latest
-            // cached state when it acquires the lock, so piling on a
-            // duplicate task during flaky reconnects is unnecessary.
+            // A previous republish is still running; its loop picks up the
+            // pending need, so piling on a duplicate task is unnecessary.
             return;
         }
         let publisher = self.clone();
         tokio::spawn(async move {
-            let result = publisher.republish_and_subscribe().await;
-            publisher.republishing.store(false, Ordering::Release);
-            if let Err(error) = result {
-                tracing::warn!(%error, "MQTT republish after ConnAck failed");
+            loop {
+                while publisher.republish_needed.swap(false, Ordering::AcqRel) {
+                    if let Err(error) = publisher.republish_and_subscribe().await {
+                        tracing::warn!(%error, "MQTT republish after ConnAck failed");
+                    }
+                }
+                publisher.republishing.store(false, Ordering::Release);
+                // Boundary re-check: a ConnAck that landed between the last
+                // `republish_needed` swap and clearing `republishing` set the
+                // flag again but saw the running flag held, so no new task
+                // was spawned. Re-acquire the flag and loop to cover that
+                // request (never losing try_subscribe on a clean session);
+                // if another task claimed it first, that task handles it.
+                if !publisher.republish_needed.load(Ordering::Acquire) {
+                    break;
+                }
+                if publisher.republishing.swap(true, Ordering::AcqRel) {
+                    break;
+                }
             }
         });
     }
@@ -1214,7 +1241,7 @@ impl MqttDiscoveryPublisher {
     async fn republish_and_subscribe(&self) -> Result<(), PublishError> {
         let _guard = self.publish_lock.lock().await;
         let plan = self.republish_plan();
-        send_messages(&self.client, &plan);
+        send_messages(&self.client, &plan)?;
         self.client
             .try_subscribe(COMMAND_FILTER, QoS::AtLeastOnce)?;
         Ok(())
@@ -1704,14 +1731,83 @@ mod tests {
         // queue; the rest are dropped by try_publish without blocking.
         let _ = drain_after_spawn(&mut eventloop).await;
 
-        // Even with a full queue, publish_sensor returns promptly.
+        // Even with a full queue, publish_sensor returns promptly; the
+        // dropped publish is reported as Err so the runtime does not cache
+        // the state as published.
         let result = tokio::time::timeout(
             Duration::from_secs(2),
             publisher.publish_sensor(&definition, &SensorValue::new("sensor.alpha", "22.0")),
         )
         .await
         .expect("publish_sensor blocked on a full queue");
-        assert!(result.is_ok());
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn second_connack_during_active_republish_triggers_follow_up() {
+        let (sender, _receiver) = mpsc::channel(4);
+        let definition = definition("sensor.alpha", "hestia_sensor_alpha");
+        let publisher = MqttDiscoveryPublisher::new(
+            MqttConfig::new("127.0.0.1", 1883),
+            vec![definition.clone()],
+            sender,
+        )
+        .unwrap();
+        let mut eventloop = publisher.take_eventloop().unwrap();
+
+        // Hold the publish lock so the first republish task stays active.
+        let guard = publisher.publish_lock.lock().await;
+        let connack = Event::Incoming(Packet::ConnAck(rumqttc::ConnAck::new(
+            rumqttc::ConnectReturnCode::Success,
+            false,
+        )));
+        publisher.handle_event(connack.clone()).await.unwrap();
+        // Let the spawned task start, consume the first need, and block on
+        // the held publish lock mid-republish.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(publisher.republishing.load(Ordering::Acquire));
+        assert!(!publisher.republish_needed.load(Ordering::Acquire));
+
+        // A second ConnAck during the active republish must set
+        // republish_needed so the running task loops once more instead of
+        // dropping the request.
+        publisher.handle_event(connack).await.unwrap();
+        assert!(publisher.republish_needed.load(Ordering::Acquire));
+        drop(guard);
+
+        // Collect requests until both republish rounds have queued their
+        // plan and command subscription.
+        let mut requests = Vec::new();
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+            requests.extend(drain_requests(&mut eventloop));
+            let subscribes = requests
+                .iter()
+                .filter(|request| matches!(request, rumqttc::Request::Subscribe(_)))
+                .count();
+            if subscribes >= 2 && !publisher.republishing.load(Ordering::Acquire) {
+                break;
+            }
+        }
+
+        let subscribes = requests
+            .iter()
+            .filter(|request| matches!(request, rumqttc::Request::Subscribe(_)))
+            .count();
+        let availability = publish_topics(&requests)
+            .iter()
+            .filter(|topic| **topic == AVAILABILITY_TOPIC)
+            .count();
+        assert_eq!(
+            subscribes, 2,
+            "each ConnAck must restore the command subscription"
+        );
+        assert_eq!(
+            availability, 2,
+            "each ConnAck must trigger a full republish"
+        );
     }
 
     #[test]

@@ -1519,9 +1519,19 @@ impl Daemon {
                                 Ok(ReconnectOutcome::Shutdown) => break,
                                 Err(reconnect_error) => {
                                     tracing::warn!(%reconnect_error, "HA reconnect failed");
+                                    // Back off only on failure, and stay
+                                    // responsive to shutdown during the wait.
+                                    match race_shutdown(
+                                        tokio::time::sleep(Duration::from_secs(1)),
+                                        wait_for_shutdown(),
+                                    )
+                                    .await?
+                                    {
+                                        ShutdownRace::Completed(()) => {}
+                                        ShutdownRace::Shutdown => break,
+                                    }
                                 }
                             }
-                            tokio::time::sleep(Duration::from_secs(1)).await;
                         }
                     }
                 }

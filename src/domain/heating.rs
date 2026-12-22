@@ -768,12 +768,14 @@ fn build_commands(
 
 /// Mirror a newer confirmed/observed cooldown for a safe Phase 3 rollback.
 /// The executor's `mirror` domain gate is authoritative; this command has no
-/// ViCare cost and never confirms itself.
+/// ViCare cost and never confirms itself. Timestamps are compared at 1-second
+/// granularity: HA `input_datetime` helpers echo at second resolution, so a
+/// sub-second difference must not retrigger the mirror (echo loop).
 fn mirror_mode_change_command(snapshot: &WorldSnapshot, state: &EngineState) -> Option<Command> {
     let timestamp_ms = state.vicare_last_mode_change_ms?;
     let observed_ms = valid_copy(&snapshot.vicare_last_mode_change_ms);
     let needed = match observed_ms {
-        Some(observed_ms) => timestamp_ms > observed_ms,
+        Some(observed_ms) => timestamp_ms.div_euclid(1_000) > observed_ms.div_euclid(1_000),
         None => true,
     };
     if !needed {
@@ -790,12 +792,16 @@ fn mirror_mode_change_command(snapshot: &WorldSnapshot, state: &EngineState) -> 
 }
 
 /// Mirror the authoritative departure timestamp until HA echoes it back.
+/// Compared at 1-second granularity: HA `input_datetime` helpers echo at
+/// second resolution, so a sub-second difference is already converged.
 fn mirror_house_empty_since_command(
     snapshot: &WorldSnapshot,
     state: &EngineState,
 ) -> Option<Command> {
     let timestamp_ms = state.house_empty_since_ms?;
-    if valid_copy(&snapshot.house_empty_since_ms) == Some(timestamp_ms) {
+    if valid_copy(&snapshot.house_empty_since_ms).map(|ms| ms.div_euclid(1_000))
+        == Some(timestamp_ms.div_euclid(1_000))
+    {
         return None;
     }
     Some(Command::new(
@@ -1470,5 +1476,40 @@ mod tests {
 
         state.confirm(command, now);
         assert_eq!(state.vicare_last_target_c, Some(21.0));
+    }
+
+    #[test]
+    fn mirror_commands_ignore_subsecond_echo_differences() {
+        // HA input_datetime helpers echo at 1-second resolution: a state
+        // timestamp with non-zero milliseconds is already converged when HA
+        // echoes the same second, and must not retrigger the mirror.
+        let echoed_ms = 1_766_361_600_000;
+        let mut snapshot = snapshot();
+        snapshot.vicare_last_mode_change_ms = valid(echoed_ms);
+        snapshot.house_empty_since_ms = valid(echoed_ms);
+        let state = EngineState {
+            vicare_last_mode_change_ms: Some(1_766_361_600_450),
+            house_empty_since_ms: Some(1_766_361_600_450),
+            ..EngineState::default()
+        };
+
+        assert!(super::mirror_mode_change_command(&snapshot, &state).is_none());
+        assert!(super::mirror_house_empty_since_command(&snapshot, &state).is_none());
+    }
+
+    #[test]
+    fn mirror_commands_emit_on_full_second_difference() {
+        let echoed_ms = 1_766_361_600_000;
+        let mut snapshot = snapshot();
+        snapshot.vicare_last_mode_change_ms = valid(echoed_ms);
+        snapshot.house_empty_since_ms = valid(echoed_ms);
+        let state = EngineState {
+            vicare_last_mode_change_ms: Some(1_766_361_601_000),
+            house_empty_since_ms: Some(1_766_361_601_000),
+            ..EngineState::default()
+        };
+
+        assert!(super::mirror_mode_change_command(&snapshot, &state).is_some());
+        assert!(super::mirror_house_empty_since_command(&snapshot, &state).is_some());
     }
 }
