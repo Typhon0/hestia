@@ -158,19 +158,25 @@ impl SqliteStore {
             path: path.to_path_buf(),
             in_memory: false,
         };
-        let current = store.schema_version()?;
-        if current > SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
-                found: current,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        if current < SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooOld {
-                found: current,
-                supported: SCHEMA_VERSION,
-            });
-        }
+        store.check_schema_version()?;
+        Ok(store)
+    }
+
+    /// Open an existing file for an online backup (`VACUUM INTO`) without
+    /// creating, migrating, checkpointing, or changing its journal mode. The
+    /// source connection is read-only, but unlike [`SqliteStore::open_read_only`]
+    /// `query_only` stays off so `VACUUM INTO` can write the destination file.
+    /// The busy timeout is raised to 30 s up front, matching [`SqliteStore::backup`].
+    pub fn open_for_backup(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 30000;")?;
+        let store = Self {
+            conn,
+            path: path.to_path_buf(),
+            in_memory: false,
+        };
+        store.check_schema_version()?;
         Ok(store)
     }
 
@@ -240,6 +246,25 @@ impl SqliteStore {
             self.conn
                 .query_row("SELECT MAX(version) FROM schema_meta", [], |row| row.get(0))?;
         Ok(version.unwrap_or(0))
+    }
+
+    /// Require the database schema version to match this binary exactly,
+    /// without migrating. Shared by the read-only open variants.
+    fn check_schema_version(&self) -> Result<(), StoreError> {
+        let current = self.schema_version()?;
+        if current > SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew {
+                found: current,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if current < SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooOld {
+                found: current,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        Ok(())
     }
 
     fn migrate(&self) -> Result<(), StoreError> {
@@ -1112,5 +1137,91 @@ impl SafetyRow {
                 "unknown safety lock state `{other}`"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "hestia-sqlite-{tag}-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ))
+    }
+
+    fn cleanup(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+        }
+    }
+
+    /// `VACUUM INTO` must work through `open_for_backup` while another live
+    /// writer connection holds the WAL-mode database open.
+    #[test]
+    fn open_for_backup_vacuums_a_live_wal_database() {
+        let source = temp_db_path("live-wal");
+        let destination = temp_db_path("live-wal-backup");
+        // The writer connection stays open for the whole test: the database
+        // is in WAL mode with an active -wal/-shm pair.
+        let writer = SqliteStore::open(&source).unwrap();
+        writer.kv_set("key", "value", 1).unwrap();
+
+        let backup = SqliteStore::open_for_backup(&source).unwrap();
+        backup.backup(&destination).unwrap();
+
+        let copy = SqliteStore::open_read_only(&destination).unwrap();
+        assert_eq!(copy.kv_get("key").unwrap(), Some("value".to_owned()));
+        assert_eq!(copy.integrity_check().unwrap(), "ok");
+        drop(copy);
+        drop(backup);
+
+        // The live writer is unaffected by the backup.
+        writer.kv_set("key", "value2", 2).unwrap();
+        drop(writer);
+        cleanup(&source);
+        cleanup(&destination);
+    }
+
+    /// Unsupported schema versions are rejected without migrating or
+    /// otherwise mutating the database file.
+    #[test]
+    fn open_for_backup_rejects_unsupported_schema_versions_without_migrating() {
+        let path = temp_db_path("schema-version");
+        let store = SqliteStore::open(&path).unwrap();
+        store.kv_set("key", "value", 1).unwrap();
+        drop(store);
+
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute("UPDATE schema_meta SET version = 99 WHERE version = 1", [])
+            .unwrap();
+        connection.close().unwrap();
+
+        let before = std::fs::read(&path).unwrap();
+        let error = SqliteStore::open_for_backup(&path).unwrap_err();
+        assert!(
+            matches!(error, StoreError::SchemaTooNew { found: 99, .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute("UPDATE schema_meta SET version = 0 WHERE version = 99", [])
+            .unwrap();
+        connection.close().unwrap();
+
+        let before = std::fs::read(&path).unwrap();
+        let error = SqliteStore::open_for_backup(&path).unwrap_err();
+        assert!(
+            matches!(error, StoreError::SchemaTooOld { found: 0, .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        cleanup(&path);
     }
 }

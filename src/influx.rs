@@ -333,12 +333,6 @@ fn estimate_energy(
     }
 }
 
-/// Round to 1 decimal place, matching `gas.rs`'s `round_to(value, 1)` so
-/// InfluxDB-backfilled rows and live-computed rows agree exactly.
-fn round_to_1(value: f64) -> f64 {
-    (value * 10.0).round() / 10.0
-}
-
 fn build_influx_day(
     series: &InfluxSeries,
     date: NaiveDate,
@@ -381,8 +375,9 @@ fn build_influx_day(
         estimated_heat_kwh: estimated.heat,
         estimated_dhw_kwh: estimated.dhw,
         avg_dju,
-        ref_kwh: avg_dju.map(|dju| round_to_1(REF_BASE_KWH + REF_SLOPE * dju)),
-        target_kwh: avg_dju.map(|dju| round_to_1(TARGET_BASE_KWH + TARGET_SLOPE * dju)),
+        ref_kwh: avg_dju.map(|dju| crate::domain::gas::round_to(REF_BASE_KWH + REF_SLOPE * dju, 1)),
+        target_kwh: avg_dju
+            .map(|dju| crate::domain::gas::round_to(TARGET_BASE_KWH + TARGET_SLOPE * dju, 1)),
         gazpar_kwh,
         gazpar_m3: None,
         converter_factor: None,

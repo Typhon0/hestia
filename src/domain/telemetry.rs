@@ -45,7 +45,7 @@ use super::types::{
     Alert, BinaryInterval, Command, CycleHealth, DailyEnergy, IntervalKind, SensorReading,
     SensorValue, Severity,
 };
-use chrono::{DateTime, Duration, TimeZone};
+use chrono::{Duration, TimeZone};
 use chrono_tz::Europe::Paris;
 use std::collections::BTreeMap;
 
@@ -434,14 +434,11 @@ fn count_starts_last_hour(state: &EngineState, now_ms: i64) -> u64 {
 // Paris calendar helpers
 // ---------------------------------------------------------------------------
 
-/// Converts a unix-ms timestamp to Europe/Paris local time.
-fn paris_local(ms: i64) -> Option<DateTime<chrono_tz::Tz>> {
-    crate::clock::paris_datetime(ms).ok()
-}
-
 /// Exact Europe/Paris calendar date (`YYYY-MM-DD`) containing `ms`.
 fn paris_date(ms: i64) -> Option<String> {
-    paris_local(ms).map(|dt| dt.format("%Y-%m-%d").to_string())
+    crate::clock::paris_datetime(ms)
+        .ok()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
 }
 
 /// Returns `(today, yesterday, start_of_yesterday_ms)` for the Paris calendar
@@ -449,7 +446,7 @@ fn paris_date(ms: i64) -> Option<String> {
 /// (23 h/25 h) are handled by construction; Paris midnights are never
 /// ambiguous or nonexistent (transitions happen at 02:00/03:00).
 fn paris_day_frame(now_ms: i64) -> Option<(String, String, i64)> {
-    let dt = paris_local(now_ms)?;
+    let dt = crate::clock::paris_datetime(now_ms).ok()?;
     let today = dt.format("%Y-%m-%d").to_string();
     let yesterday_date = dt.date_naive().checked_add_signed(Duration::days(-1))?;
     let yesterday = yesterday_date.format("%Y-%m-%d").to_string();
@@ -473,7 +470,7 @@ fn split_by_paris_midnight(start_ms: i64, end_ms: i64) -> Vec<(String, i64, i64)
     let mut pieces = Vec::new();
     let mut cursor = start_ms;
     while cursor < end_ms {
-        let Some(dt) = paris_local(cursor) else {
+        let Some(dt) = crate::clock::paris_datetime(cursor).ok() else {
             break;
         };
         let date = dt.format("%Y-%m-%d").to_string();
@@ -995,7 +992,7 @@ fn dhw_off_long_enough(state: &EngineState, dhw_on: Option<bool>, now_ms: i64) -
 /// comparison is prorated, so intraday health cannot wait for late evening.
 pub fn gas_ratio_pct(day: Option<&DailyEnergy>, now_ms: i64) -> Option<f64> {
     let day = day?;
-    let local = paris_local(now_ms)?;
+    let local = crate::clock::paris_datetime(now_ms).ok()?;
     let target = day.target_kwh? * super::gas::diurnal_fraction(&local);
     if target <= 0.0 || !target.is_finite() {
         return None;
@@ -1121,7 +1118,8 @@ fn history_sensors(
     today: Option<&DailyEnergy>,
     now_ms: i64,
 ) -> Vec<SensorValue> {
-    let yesterday = paris_local(now_ms)
+    let yesterday = crate::clock::paris_datetime(now_ms)
+        .ok()
         .and_then(|local| local.date_naive().checked_add_signed(Duration::days(-1)))
         .map(|date| date.format("%Y-%m-%d").to_string())
         .and_then(|date| state.daily_energy.get(&date));

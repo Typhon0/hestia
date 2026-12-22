@@ -8,7 +8,7 @@
 use super::model::{EngineState, WorldSnapshot};
 use super::types::{
     Alert, Command, CommandAction, Confirmation, ControlDomain, DomainEvent, HelperValue,
-    SensorReading, SensorValue, Severity, ValveLockState, VicareMode,
+    SensorValue, Severity, ValveLockState, VicareMode,
 };
 use chrono::Timelike;
 
@@ -145,7 +145,7 @@ fn evaluate_inner(
 ) -> TrvDecision {
     let previous_eval_ms = state.trv_last_eval_ms;
     let previous_zone_home = state.last_zone_home;
-    let current_zone_home = read_value(&snapshot.zone_home);
+    let current_zone_home = snapshot.zone_home.valid().copied();
     let away = is_away(snapshot, state);
     let returned_home =
         is_returning_home(previous_zone_home, current_zone_home, state, snapshot, away);
@@ -165,7 +165,7 @@ fn evaluate_inner(
     let anomaly_active = !matches!(&state.valve_lock, ValveLockState::Normal);
     let frost = is_frost(snapshot);
     let locked = matches!(&state.valve_lock, ValveLockState::Locked { .. })
-        || read_value(&snapshot.security_valve_locked) == Some(true);
+        || snapshot.security_valve_locked.valid().copied() == Some(true);
     let control = build_control(
         snapshot,
         state,
@@ -208,7 +208,7 @@ fn evaluate_inner(
     if let Some(count) = current_zone_home {
         state.last_zone_home = Some(count);
     }
-    match read_value(&snapshot.absence_forced) {
+    match snapshot.absence_forced.valid().copied() {
         Some(true) => {
             if state.absence_forced_since_ms.is_none() {
                 state.absence_forced_since_ms = Some(now_ms);
@@ -219,17 +219,6 @@ fn evaluate_inner(
     }
     state.trv_last_eval_ms = Some(now_ms);
     decision
-}
-
-/// Read a sensor without converting any failure mode into a numeric default.
-fn read_value<T: Clone>(reading: &SensorReading<T>) -> Option<T> {
-    match reading {
-        SensorReading::Valid(value) => Some(value.clone()),
-        SensorReading::Unavailable
-        | SensorReading::Unknown
-        | SensorReading::NullAttribute
-        | SensorReading::ParseError(_) => None,
-    }
 }
 
 fn finite_option(value: Option<f64>) -> Option<f64> {
@@ -259,7 +248,7 @@ fn current_target(snapshot: &WorldSnapshot, state: &EngineState) -> Option<f64> 
 }
 
 fn last_set_ms(snapshot: &WorldSnapshot, state: &EngineState) -> Option<i64> {
-    let observed = read_value(&snapshot.trv_last_set_ms);
+    let observed = snapshot.trv_last_set_ms.valid().copied();
     match (state.trv_last_set_ms, observed) {
         (Some(left), Some(right)) => Some(left.max(right)),
         (Some(left), None) => Some(left),
@@ -269,18 +258,18 @@ fn last_set_ms(snapshot: &WorldSnapshot, state: &EngineState) -> Option<i64> {
 }
 
 fn is_frost(snapshot: &WorldSnapshot) -> bool {
-    read_value(&snapshot.frost_protection) == Some(true) || snapshot.any_frost_risk()
+    snapshot.frost_protection.valid().copied() == Some(true) || snapshot.any_frost_risk()
 }
 
 fn is_away(snapshot: &WorldSnapshot, state: &EngineState) -> bool {
-    let forced = read_value(&snapshot.absence_forced);
+    let forced = snapshot.absence_forced.valid().copied();
     if forced == Some(true) {
         return true;
     }
-    if let Some(count) = read_value(&snapshot.zone_home) {
+    if let Some(count) = snapshot.zone_home.valid().copied() {
         return count == 0;
     }
-    if read_value(&snapshot.house_empty_since_ms).is_some() {
+    if snapshot.house_empty_since_ms.valid().copied().is_some() {
         return true;
     }
     // An explicit false is newer than the persisted forced-away marker.  A
@@ -316,21 +305,20 @@ fn is_returning_home(
     }
     match current_zone_home {
         Some(count) => count > 0,
-        None => read_value(&snapshot.absence_forced) == Some(false),
+        None => snapshot.absence_forced.valid().copied() == Some(false),
     }
 }
 
-fn paris_local(now_ms: i64) -> Option<chrono::DateTime<chrono_tz::Tz>> {
-    crate::clock::paris_datetime(now_ms).ok()
-}
-
 fn paris_minutes(now_ms: i64) -> Option<u32> {
-    let local = paris_local(now_ms)?;
+    let local = crate::clock::paris_datetime(now_ms).ok()?;
     Some(local.hour() * 60 + local.minute())
 }
 
 fn same_paris_date(left_ms: i64, right_ms: i64) -> bool {
-    match (paris_local(left_ms), paris_local(right_ms)) {
+    match (
+        crate::clock::paris_datetime(left_ms).ok(),
+        crate::clock::paris_datetime(right_ms).ok(),
+    ) {
         (Some(left), Some(right)) => left.date_naive() == right.date_naive(),
         _ => false,
     }
@@ -370,9 +358,9 @@ fn anomaly_input(
     let trv_set = current_target(snapshot, state);
     let trv_current = snapshot.trv_current_temperature.finite();
     let boiler = snapshot.boiler_temperature.finite();
-    let pump_on = read_value(&snapshot.circulation_pump) == Some(true);
-    let dhw_off = read_value(&snapshot.dhw_charging) == Some(false);
-    let mode_allows_heat = match read_value(&snapshot.vicare_mode) {
+    let pump_on = snapshot.circulation_pump.valid().copied() == Some(true);
+    let dhw_off = snapshot.dhw_charging.valid().copied() == Some(false);
+    let mode_allows_heat = match snapshot.vicare_mode.valid().copied() {
         Some(VicareMode::Dhw) => false,
         Some(VicareMode::DhwAndHeating)
         | Some(VicareMode::ForcedNormal)
@@ -839,7 +827,7 @@ fn make_target_command(
 /// Window detection is explicitly disabled when HA reports it enabled.  No
 /// command in this module enables HVAC heat; the TRV is an actuator only.
 fn window_detection_command(snapshot: &WorldSnapshot) -> Option<Command> {
-    match read_value(&snapshot.window_detection) {
+    match snapshot.window_detection.valid().copied() {
         Some(true) => Some(Command::new(
             ControlDomain::Trv,
             CommandAction::SetWindowDetectionOff,
@@ -854,7 +842,7 @@ fn external_temperature_command(
     state: &EngineState,
     now_ms: i64,
 ) -> Option<Command> {
-    let selection = read_value(&snapshot.trv_sensor)?;
+    let selection = snapshot.trv_sensor.valid().cloned()?;
     if !selection.eq_ignore_ascii_case("external") {
         return None;
     }
@@ -897,7 +885,7 @@ fn mirror_lock_command(
     update: &LockUpdate,
 ) -> Option<Command> {
     let locked = matches!(&state.valve_lock, ValveLockState::Locked { .. });
-    let observed = read_value(&snapshot.security_valve_locked);
+    let observed = snapshot.security_valve_locked.valid().copied();
     let changed = update.newly_locked || update.mirror_rearmed;
     // Mirror every observed mismatch, including a stale `true` left by a
     // restart.  With no observation, only a real transition justifies a write.
@@ -954,7 +942,7 @@ fn calibration_alert(
     state: &mut EngineState,
     now_ms: i64,
 ) -> Option<Alert> {
-    match read_value(&snapshot.trv_calibrated) {
+    match snapshot.trv_calibrated.valid().copied() {
         Some(true) => {
             state.calibration_loss_since_ms = None;
             state.last_calibration_alert_ms = None;
@@ -991,7 +979,7 @@ fn valve_alarm_alert(
     state: &mut EngineState,
     now_ms: i64,
 ) -> Option<Alert> {
-    match read_value(&snapshot.trv_valve_alarm) {
+    match snapshot.trv_valve_alarm.valid().copied() {
         Some(true) => {
             if state.last_valve_alarm_alert_ms.is_some() {
                 return None;
@@ -1054,8 +1042,8 @@ fn collect_alerts(
     // reminder timestamp deduplicates by Paris calendar date, including DST
     // days with 23 or 25 elapsed hours, and prevents 10:00 spam.
     let attention = matches!(&state.valve_lock, ValveLockState::Locked { .. })
-        || read_value(&snapshot.trv_calibrated) == Some(false)
-        || read_value(&snapshot.trv_valve_alarm) == Some(true)
+        || snapshot.trv_calibrated.valid().copied() == Some(false)
+        || snapshot.trv_valve_alarm.valid().copied() == Some(true)
         || match snapshot.trv_voltage.finite() {
             Some(value) => value < LOW_VOLTAGE_MV,
             None => false,

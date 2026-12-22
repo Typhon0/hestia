@@ -58,6 +58,13 @@ impl StoreActor {
         Ok(Self::spawn(SqliteStore::open_read_only(path)?))
     }
 
+    /// Open an existing database for an online backup (`VACUUM INTO`); unlike
+    /// `open`, this never creates, migrates, or checkpoints the database and
+    /// never changes its journal mode.
+    pub fn open_for_backup(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Ok(Self::spawn(SqliteStore::open_for_backup(path)?))
+    }
+
     /// Run one closure against the store on the actor thread and await its
     /// result.
     async fn run<T, F>(&self, job: F) -> Result<T, StoreError>

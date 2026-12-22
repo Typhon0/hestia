@@ -70,6 +70,7 @@ impl RestClient {
         let client = Client::builder()
             .use_rustls_tls()
             .timeout(REST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| error.to_string());
         Self {
@@ -563,5 +564,57 @@ mod tests {
         assert!(client.states_url().is_err());
         let request = ServiceRequest::new("light", "turn_on", "light.one", json!(true));
         assert!(service_body(&request).is_err());
+    }
+
+    #[tokio::test]
+    async fn get_states_fails_on_a_redirect_without_following_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Redirect target: any connection here means the client followed the
+        // 302, which the disabled redirect policy must prevent.
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_address = target.local_addr().unwrap();
+        let target = tokio::net::TcpListener::from_std(target).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 4096];
+            let mut raw = Vec::new();
+            loop {
+                let read = stream.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+                if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&raw).into_owned();
+            assert!(request.contains("GET /api/states"), "unexpected: {request}");
+            let response = format!(
+                "HTTP/1.1 302 Found\r\n\
+                 Location: http://{target_address}/redirected\r\n\
+                 Content-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = RestClient::new(format!("http://{address}"), "dummy-token".to_owned());
+        let error = client.get_states().await.unwrap_err();
+        server.await.unwrap();
+        assert!(
+            error.to_string().contains("302"),
+            "the 302 must surface as an error, got: {error}"
+        );
+
+        let followed = tokio::time::timeout(Duration::from_millis(300), target.accept()).await;
+        assert!(followed.is_err(), "client followed the 302 redirect");
     }
 }

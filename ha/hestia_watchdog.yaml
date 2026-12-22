@@ -296,17 +296,8 @@ automation:
 
         # Défaut sûr réservé aux DEUX sondes numériques dans la zone grise :
         # forcedNormal 18 °C. Toute sonde invalide est interceptée en (a), sans TRV.
-        # Vanne chambre verrouillée + salon >= 18 °C : ce cas est désormais
-        # traité en (d) (dhw) avant d'atteindre ce défaut ; la garde du
-        # template ci-dessous est conservée en défense en profondeur.
+        # Vanne chambre verrouillée + salon >= 18 °C est déjà traité en (d) (dhw).
         default:
-          - condition: template
-            value_template: >
-              {% set t1 = states('sensor.thermo_1_temperature') | float(none) %}
-              {% set t2 = states('sensor.thermo_2_temperature') | float(none) %}
-              {{ not (states('input_boolean.securite_vanne_chambre_bloquee') == 'on'
-                      and t1 is not none and t2 is not none
-                      and t2 >= 18.0 and t1 < 15.5) }}
           - if:
               - condition: template
                 value_template: >

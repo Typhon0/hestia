@@ -152,22 +152,12 @@ struct Targets {
     bedroom: Option<f64>,
 }
 
-fn valid_copy<T: Copy>(reading: &SensorReading<T>) -> Option<T> {
-    match reading {
-        SensorReading::Valid(value) => Some(*value),
-        SensorReading::Unavailable
-        | SensorReading::Unknown
-        | SensorReading::NullAttribute
-        | SensorReading::ParseError(_) => None,
-    }
-}
-
 fn elapsed_ms(now_ms: i64, since_ms: i64) -> Option<i64> {
     now_ms.checked_sub(since_ms).filter(|elapsed| *elapsed >= 0)
 }
 
 fn latest_observed_timestamp(cached: Option<i64>, reading: &SensorReading<i64>) -> Option<i64> {
-    match (cached, valid_copy(reading)) {
+    match (cached, reading.valid().copied()) {
         (Some(left), Some(right)) => Some(left.max(right)),
         (Some(left), None) => Some(left),
         (None, Some(right)) => Some(right),
@@ -190,7 +180,7 @@ fn update_presence(
     now_ms: i64,
 ) -> PresenceContext {
     let previous_home = state.last_zone_home;
-    let current_home = valid_copy(&snapshot.zone_home);
+    let current_home = snapshot.zone_home.valid().copied();
     let someone_home = current_home.or(previous_home).map(|count| count > 0);
 
     if someone_home == Some(true) {
@@ -207,7 +197,7 @@ fn update_presence(
             None if state.house_empty_since_ms.is_none() => {
                 // Direct domain callers do not pass through the engine's cold
                 // boot observer, so preserve the same explicit seed fallback.
-                if let Some(empty_since) = valid_copy(&snapshot.house_empty_since_ms) {
+                if let Some(empty_since) = snapshot.house_empty_since_ms.valid().copied() {
                     state.house_empty_since_ms = Some(empty_since);
                 }
             }
@@ -239,7 +229,7 @@ fn update_forced_absence(
     state: &mut EngineState,
     now_ms: i64,
 ) -> (bool, Option<i64>) {
-    let forced_reading = valid_copy(&snapshot.absence_forced);
+    let forced_reading = snapshot.absence_forced.valid().copied();
     match forced_reading {
         Some(true) => {
             if state.absence_forced_since_ms.is_none() {
@@ -267,7 +257,7 @@ fn classify_absence(
         (Some(false), Some(since)) => elapsed_ms(now_ms, since),
         _ => None,
     };
-    let return_expected_ms = valid_copy(&snapshot.return_expected_ms);
+    let return_expected_ms = snapshot.return_expected_ms.valid().copied();
     let preheat = someone_home == Some(false)
         && return_expected_ms
             .and_then(|returned| returned.checked_sub(now_ms))
@@ -296,7 +286,7 @@ fn classify_absence(
 
 fn normal_targets(snapshot: &WorldSnapshot, now_ms: i64) -> Targets {
     let hour = local_hour(now_ms);
-    let salon = match valid_copy(&snapshot.schedule_salon) {
+    let salon = match snapshot.schedule_salon.valid().copied() {
         Some(true) => match hour {
             Some(value) if value < 8.0 || value >= 21.5 => snapshot.heating_salon_night.finite(),
             Some(value) if value >= 18.0 => snapshot.heating_salon_evening.finite(),
@@ -306,7 +296,7 @@ fn normal_targets(snapshot: &WorldSnapshot, now_ms: i64) -> Targets {
         Some(false) => snapshot.heating_salon_night.finite(),
         None => None,
     };
-    let bedroom = match valid_copy(&snapshot.schedule_bedroom) {
+    let bedroom = match snapshot.schedule_bedroom.valid().copied() {
         Some(true) => snapshot.heating_chambre_sleep.finite(),
         Some(false) => snapshot.heating_chambre_eco.finite(),
         None => None,
@@ -382,7 +372,7 @@ fn observe_heating(
     state: &mut EngineState,
     now_ms: i64,
 ) -> ObservedHeating {
-    let mode = valid_copy(&snapshot.vicare_mode);
+    let mode = snapshot.vicare_mode.valid().copied();
     let active = snapshot.heating_active();
     let observed_change = latest_observed_timestamp(
         state.vicare_last_mode_change_ms,
@@ -416,7 +406,7 @@ fn update_dhw_and_check_post_hot(
     state: &mut EngineState,
     now_ms: i64,
 ) -> bool {
-    let charging = valid_copy(&snapshot.dhw_charging);
+    let charging = snapshot.dhw_charging.valid().copied();
     match charging {
         Some(true) => {
             // A new charge ends any earlier post-charge dissipation window.
@@ -773,7 +763,7 @@ fn build_commands(
 /// sub-second difference must not retrigger the mirror (echo loop).
 fn mirror_mode_change_command(snapshot: &WorldSnapshot, state: &EngineState) -> Option<Command> {
     let timestamp_ms = state.vicare_last_mode_change_ms?;
-    let observed_ms = valid_copy(&snapshot.vicare_last_mode_change_ms);
+    let observed_ms = snapshot.vicare_last_mode_change_ms.valid().copied();
     let needed = match observed_ms {
         Some(observed_ms) => timestamp_ms.div_euclid(1_000) > observed_ms.div_euclid(1_000),
         None => true,
@@ -799,7 +789,11 @@ fn mirror_house_empty_since_command(
     state: &EngineState,
 ) -> Option<Command> {
     let timestamp_ms = state.house_empty_since_ms?;
-    if valid_copy(&snapshot.house_empty_since_ms).map(|ms| ms.div_euclid(1_000))
+    if snapshot
+        .house_empty_since_ms
+        .valid()
+        .copied()
+        .map(|ms| ms.div_euclid(1_000))
         == Some(timestamp_ms.div_euclid(1_000))
     {
         return None;
@@ -878,7 +872,7 @@ fn status_text(
     if away {
         return "Absence".to_owned();
     }
-    let mode = desired_mode.or_else(|| valid_copy(&snapshot.vicare_mode));
+    let mode = desired_mode.or_else(|| snapshot.vicare_mode.valid().copied());
     match mode {
         Some(VicareMode::ForcedNormal) => "Chauffage actif".to_owned(),
         Some(VicareMode::Dhw) => "Eau chaude seule".to_owned(),

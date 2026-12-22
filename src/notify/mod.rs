@@ -261,6 +261,7 @@ impl Notifier {
             client: reqwest::Client::builder()
                 .timeout(EXTERNAL_HTTP_TIMEOUT)
                 .use_rustls_tls()
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .ok(),
             external_tx: Mutex::new(None),
@@ -804,5 +805,69 @@ mod tests {
             "live alert leaked shadow marker"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn lot_b_worker_does_not_follow_redirects_on_external_webhooks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Redirect target: any connection here means the worker followed the
+        // 302, which the disabled redirect policy must prevent.
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_address = target.local_addr().unwrap();
+        let target = tokio::net::TcpListener::from_std(target).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let (answered_tx, answered_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 4096];
+            let mut raw = Vec::new();
+            loop {
+                let read = stream.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+                if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&raw).into_owned();
+            assert!(request.contains("POST /hook"), "unexpected: {request}");
+            let response = format!(
+                "HTTP/1.1 302 Found\r\n\
+                 Location: http://{target_address}/redirected\r\n\
+                 Content-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = answered_tx.send(());
+        });
+
+        let config = NotifierConfig {
+            notify_services: Vec::new(),
+            shadow_discord: false,
+            discord_webhook_url: Some(format!("http://{address}/hook")),
+            telegram: None,
+        };
+        let notifier = Notifier::new(config);
+        notifier
+            .send(&alert(Severity::Critical), false)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), answered_rx)
+            .await
+            .expect("worker did not deliver the queued notification")
+            .unwrap();
+        server.await.unwrap();
+
+        let followed = tokio::time::timeout(Duration::from_millis(300), target.accept()).await;
+        assert!(followed.is_err(), "worker followed the 302 redirect");
     }
 }

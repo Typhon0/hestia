@@ -81,18 +81,6 @@ pub fn evaluate(
     }
 }
 
-/// Return a copied valid reading, explicitly rejecting every non-numeric HA
-/// failure mode instead of coercing it to a default.
-fn copied_reading<T: Copy>(reading: &SensorReading<T>) -> Option<T> {
-    match reading {
-        SensorReading::Valid(value) => Some(*value),
-        SensorReading::Unavailable
-        | SensorReading::Unknown
-        | SensorReading::NullAttribute
-        | SensorReading::ParseError(_) => None,
-    }
-}
-
 fn finite_value(value: Option<f64>) -> Option<f64> {
     match value {
         Some(value) if value.is_finite() => Some(value),
@@ -103,8 +91,8 @@ fn finite_value(value: Option<f64>) -> Option<f64> {
 /// Both the enable flag and the DHW reading must be present and explicitly
 /// permit a write.  Unknown or unavailable never means "off" or "on".
 fn writes_allowed(snapshot: &WorldSnapshot) -> bool {
-    let enabled = copied_reading(&snapshot.curve_autotuning_enabled);
-    let dhw_charging = copied_reading(&snapshot.dhw_charging);
+    let enabled = snapshot.curve_autotuning_enabled.valid().copied();
+    let dhw_charging = snapshot.dhw_charging.valid().copied();
     match enabled {
         Some(true) => match dhw_charging {
             Some(false) => true,
@@ -125,7 +113,7 @@ fn desired_shift(snapshot: &WorldSnapshot) -> Option<f64> {
 /// Use the latest observed timestamp available to a direct caller as well as
 /// the engine-imported state.  No timestamp is synthesized for a missing value.
 fn latest_timestamp(state: Option<i64>, reading: &SensorReading<i64>) -> Option<i64> {
-    match (state, copied_reading(reading)) {
+    match (state, reading.valid().copied()) {
         (Some(left), Some(right)) => Some(left.max(right)),
         (Some(left), None) => Some(left),
         (None, Some(right)) => Some(right),
@@ -231,7 +219,7 @@ fn slope_proposal(
     let outside = snapshot.outside_temperature.finite()?;
     let salon_temperature = snapshot.salon_temperature.finite()?;
     let target = finite_value(salon_target)?;
-    let home = copied_reading(&snapshot.zone_home)?;
+    let home = snapshot.zone_home.valid().copied()?;
     let active = heating_active?;
 
     if home == 0 || outside > COLD_OUTSIDE_C || !active || target < MIN_SALON_TARGET_C {
@@ -344,7 +332,7 @@ fn regime_sensor(snapshot: &WorldSnapshot) -> SensorValue {
     with_optional_text(
         sensor,
         "ballon_ecs_en_charge",
-        bool_text(copied_reading(&snapshot.dhw_charging)),
+        bool_text(snapshot.dhw_charging.valid().copied()),
     )
 }
 
@@ -353,9 +341,9 @@ fn status_value(
     salon_target: Option<f64>,
     heating_active: Option<bool>,
 ) -> Option<String> {
-    let absence_forced = copied_reading(&snapshot.absence_forced)?;
-    let home = copied_reading(&snapshot.zone_home)?;
-    let dhw_charging = copied_reading(&snapshot.dhw_charging)?;
+    let absence_forced = snapshot.absence_forced.valid().copied()?;
+    let home = snapshot.zone_home.valid().copied()?;
+    let dhw_charging = snapshot.dhw_charging.valid().copied()?;
 
     if absence_forced {
         return Some("Mode Absence Prolongée (Forcée)".to_owned());
@@ -431,7 +419,7 @@ fn status_sensor(
     with_optional_text(
         sensor,
         "auto_tuning_actif",
-        bool_text(copied_reading(&snapshot.curve_autotuning_enabled)),
+        bool_text(snapshot.curve_autotuning_enabled.valid().copied()),
     )
 }
 

@@ -399,7 +399,7 @@ pub fn evaluate_with_metrics(
 
     let dhw_h = telemetry
         .dhw_burner_h_today
-        .or_else(|| copied_reading(&snapshot.dhw_burner_h_today));
+        .or_else(|| snapshot.dhw_burner_h_today.valid().copied());
 
     let facts = DayFacts {
         now_local,
@@ -476,18 +476,6 @@ pub fn evaluate_with_metrics(
         commands,
         alerts,
         sensors,
-    }
-}
-
-/// Copied valid reading, explicitly rejecting every non-numeric HA failure
-/// mode instead of coercing it to a default.
-fn copied_reading<T: Copy>(reading: &SensorReading<T>) -> Option<T> {
-    match reading {
-        SensorReading::Valid(value) => Some(*value),
-        SensorReading::Unavailable
-        | SensorReading::Unknown
-        | SensorReading::NullAttribute
-        | SensorReading::ParseError(_) => None,
     }
 }
 
@@ -584,7 +572,7 @@ pub(crate) fn diurnal_fraction(local: &DateTime<Tz>) -> f64 {
 }
 
 /// Round half away from zero at `decimals` decimal places, without panicking.
-fn round_to(value: f64, decimals: i32) -> f64 {
+pub(crate) fn round_to(value: f64, decimals: i32) -> f64 {
     let factor = 10f64.powi(decimals);
     (value * factor).round() / factor
 }
@@ -615,7 +603,10 @@ fn resilient_dju(
     let reading = mean24h
         .and_then(|mean| computed(mean, DjuSource::Mean24h))
         .or_else(|| {
-            copied_reading(&snapshot.outside_temperature)
+            snapshot
+                .outside_temperature
+                .valid()
+                .copied()
                 .filter(|value| value.is_finite())
                 .and_then(|outside| computed(outside, DjuSource::Instantaneous))
         })
@@ -626,7 +617,10 @@ fn resilient_dju(
             })
         })
         .or_else(|| {
-            copied_reading(&snapshot.gazpar_temperature)
+            snapshot
+                .gazpar_temperature
+                .valid()
+                .copied()
                 .filter(|value| value.is_finite())
                 .and_then(|gazpar| computed(gazpar, DjuSource::Gazpar))
         })?;
@@ -787,8 +781,11 @@ fn converter_sync_command(snapshot: &WorldSnapshot, state: &mut EngineState) -> 
         return None;
     }
     let target = round_to(factor, 2);
-    let observed =
-        copied_reading(&snapshot.gaz_converter_factor).or(state.last_gas_converter_factor);
+    let observed = snapshot
+        .gaz_converter_factor
+        .valid()
+        .copied()
+        .or(state.last_gas_converter_factor);
     let needs_sync = match observed {
         Some(current) => (current - target).abs() > CONVERTER_FACTOR_EPSILON,
         None => true,
@@ -892,7 +889,7 @@ fn setpoint_gaps(
     bedroom_target: Option<f64>,
 ) -> SetpointGaps {
     let chambre = match (
-        copied_reading(&snapshot.bedroom_temperature),
+        snapshot.bedroom_temperature.valid().copied(),
         bedroom_target,
     ) {
         (Some(temperature), Some(target)) if temperature.is_finite() && target.is_finite() => {
@@ -900,7 +897,7 @@ fn setpoint_gaps(
         }
         _ => None,
     };
-    let salon = match (copied_reading(&snapshot.salon_temperature), salon_target) {
+    let salon = match (snapshot.salon_temperature.valid().copied(), salon_target) {
         (Some(temperature), Some(target)) if temperature.is_finite() && target.is_finite() => {
             Some((temperature - target).abs())
         }
@@ -1040,8 +1037,8 @@ fn absence_alert(
     };
     let empty_since = state
         .house_empty_since_ms
-        .or_else(|| copied_reading(&snapshot.house_empty_since_ms));
-    let empty_long_enough = match (copied_reading(&snapshot.zone_home), empty_since) {
+        .or_else(|| snapshot.house_empty_since_ms.valid().copied());
+    let empty_long_enough = match (snapshot.zone_home.valid().copied(), empty_since) {
         (Some(0), Some(since)) => since > 0 && now_ms - since >= ABSENCE_EMPTY_MIN_MS,
         _ => false,
     };
@@ -1083,8 +1080,8 @@ fn absence_alert(
         format_opt(Some(kwh), 1),
         format_opt(Some(ABSENCE_KWH_THRESHOLD), 0),
         starts,
-        format_opt(copied_reading(&snapshot.bedroom_temperature), 1),
-        format_opt(copied_reading(&snapshot.salon_temperature), 1),
+        format_opt(snapshot.bedroom_temperature.valid().copied(), 1),
+        format_opt(snapshot.salon_temperature.valid().copied(), 1),
     );
     Some(Alert::new(
         "gas_absence_overconsumption",
@@ -1439,10 +1436,16 @@ fn compatibility_sensors(
     let before_yesterday = daily_at_offset(state, today, 2);
     let j3 = daily_at_offset(state, today, 3);
     let yesterday_kwh = yesterday.as_ref().map(|day| day.estimated_kwh);
-    let month_for_cost = copied_reading(&snapshot.gaz_kwh_mois)
+    let month_for_cost = snapshot
+        .gaz_kwh_mois
+        .valid()
+        .copied()
         .filter(|value| value.is_finite())
         .or(month_actual);
-    let year_for_cost = copied_reading(&snapshot.gaz_kwh_annee)
+    let year_for_cost = snapshot
+        .gaz_kwh_annee
+        .valid()
+        .copied()
         .filter(|value| value.is_finite())
         .or_else(|| yearly_actual_kwh(state, &facts.today_str));
     let factor = effective_converter_factor(snapshot, state, gazpar);
@@ -1558,7 +1561,10 @@ fn effective_converter_factor(
     state: &EngineState,
     gazpar: &GazparStatus,
 ) -> Option<f64> {
-    copied_reading(&snapshot.gaz_converter_factor)
+    snapshot
+        .gaz_converter_factor
+        .valid()
+        .copied()
         .filter(|value| value.is_finite() && *value > 8.0)
         .or_else(|| {
             gazpar
@@ -1592,16 +1598,19 @@ fn historical_energy_sensor(entity_id: &'static str, day: Option<&DailyEnergy>) 
 /// mode uses the unified 54/60 °C scale; raw shadow mode retains the legacy
 /// 45/50/55 °C scale. Unknown burner/DHW/probe data never becomes zero.
 fn condensing_ratio(snapshot: &WorldSnapshot, corrected_metrics: bool) -> Option<f64> {
-    let burner = copied_reading(&snapshot.burner)?;
+    let burner = snapshot.burner.valid().copied()?;
     if !burner {
         return Some(100.0);
     }
-    let dhw = copied_reading(&snapshot.dhw_charging)?;
+    let dhw = snapshot.dhw_charging.valid().copied()?;
     if dhw {
         return Some(85.0);
     }
-    let supply = copied_reading(&snapshot.supply_temperature)
-        .or_else(|| copied_reading(&snapshot.boiler_temperature))?;
+    let supply = snapshot
+        .supply_temperature
+        .valid()
+        .copied()
+        .or_else(|| snapshot.boiler_temperature.valid().copied())?;
     if !supply.is_finite() {
         return None;
     }
