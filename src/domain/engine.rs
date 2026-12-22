@@ -1,6 +1,9 @@
 use super::model::{DomainConfig, EngineState, WorldSnapshot};
-use super::types::{Alert, Command, DomainEvent, SensorReading, SensorValue, ShadowDiff};
+use super::types::{
+    Alert, Command, DomainEvent, SensorReading, SensorValue, ShadowDiff, TempSample,
+};
 use super::{aeration, curve, ecs, gas, heating, telemetry, trv};
+use std::collections::HashMap;
 
 /// Result of one deterministic evaluation. No network, clock, or database is
 /// accessed while producing this value.
@@ -11,6 +14,8 @@ pub struct EngineOutput {
     pub alerts: Vec<Alert>,
     pub sensors: Vec<SensorValue>,
     pub shadow_diffs: Vec<ShadowDiff>,
+    /// Inserted or updated samples since the input state, keyed exactly once.
+    pub new_temp_samples: Vec<TempSample>,
 }
 
 pub fn evaluate(
@@ -104,21 +109,8 @@ pub fn evaluate(
     sensors.extend(ecs.sensors);
     sensors.extend(gas.sensors);
 
-    // Keep one value per entity while preserving the first-seen order. Domain
-    // modules may contribute attributes to the same canonical sensor.
-    let mut unique_sensors: Vec<SensorValue> = Vec::new();
-    for sensor in sensors {
-        if let Some(existing) = unique_sensors
-            .iter_mut()
-            .find(|item| item.entity_id == sensor.entity_id)
-        {
-            existing.value = sensor.value;
-            existing.attributes.extend(sensor.attributes);
-        } else {
-            unique_sensors.push(sensor);
-        }
-    }
-
+    let unique_sensors = dedup_sensors(sensors);
+    let new_temp_samples = dirty_temp_samples(state, &next);
     next.last_evaluation_ms = Some(now_ms);
 
     EngineOutput {
@@ -127,7 +119,50 @@ pub fn evaluate(
         alerts,
         sensors: unique_sensors,
         shadow_diffs,
+        new_temp_samples,
     }
+}
+
+/// Return inserted and updated samples without comparing every pair of rows.
+/// Duplicate keys collapse to their final value and deletions are not emitted.
+fn dirty_temp_samples(previous: &EngineState, current: &EngineState) -> Vec<TempSample> {
+    let previous: HashMap<(&str, i64), f64> = previous
+        .temp_samples
+        .iter()
+        .map(|sample| ((sample.sensor_key.as_str(), sample.ts_ms), sample.temp_c))
+        .collect();
+    let mut indices = HashMap::new();
+    let mut dirty = Vec::new();
+    for sample in &current.temp_samples {
+        let key = (sample.sensor_key.as_str(), sample.ts_ms);
+        if previous.get(&key) == Some(&sample.temp_c) {
+            continue;
+        }
+        if let Some(&index) = indices.get(&key) {
+            dirty[index] = sample.clone();
+        } else {
+            indices.insert(key, dirty.len());
+            dirty.push(sample.clone());
+        }
+    }
+    dirty
+}
+
+/// Keep first-seen entity order, last value wins, and later attributes merge.
+fn dedup_sensors(sensors: Vec<SensorValue>) -> Vec<SensorValue> {
+    let mut unique: Vec<SensorValue> = Vec::with_capacity(sensors.len());
+    let mut indices: HashMap<String, usize> = HashMap::with_capacity(sensors.len());
+    for sensor in sensors {
+        if let Some(&index) = indices.get(&sensor.entity_id) {
+            let existing = &mut unique[index];
+            existing.value = sensor.value;
+            existing.attributes.extend(sensor.attributes);
+        } else {
+            indices.insert(sensor.entity_id.clone(), unique.len());
+            unique.push(sensor);
+        }
+    }
+    unique
 }
 
 fn build_shadow_diffs(
@@ -186,4 +221,108 @@ fn build_shadow_diffs(
     push("curve_shift", curve.desired_shift, &snapshot.curve_shift);
     push("ecs_target", ecs.target_c, &snapshot.dhw_target);
     diffs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::types::TempSample;
+
+    #[test]
+    fn lot3_dirty_temp_samples_emit_inserts_and_updates_exactly_once() {
+        let now_ms = 1_700_000_000_000;
+        let mut previous = EngineState::default();
+        previous
+            .temp_samples
+            .push(TempSample::new("chambre", now_ms, 20.0));
+        previous
+            .temp_samples
+            .push(TempSample::new("outside", now_ms, 1.0));
+        previous
+            .temp_samples
+            .push(TempSample::new("salon", now_ms - 1_000, 18.0));
+        let snapshot = WorldSnapshot {
+            bedroom_temperature: SensorReading::Valid(20.0),
+            salon_temperature: SensorReading::Valid(19.0),
+            outside_temperature: SensorReading::Valid(5.0),
+            burner: SensorReading::Valid(false),
+            dhw_charging: SensorReading::Valid(false),
+            ..WorldSnapshot::default()
+        };
+
+        let output = evaluate(&snapshot, &previous, now_ms, &DomainConfig::default(), &[]);
+
+        assert_eq!(output.new_temp_samples.len(), 2);
+        assert!(output
+            .new_temp_samples
+            .iter()
+            .all(|sample| sample.sensor_key != "chambre"));
+        assert!(output.new_temp_samples.iter().any(|sample| {
+            sample.sensor_key == "salon" && sample.ts_ms == now_ms && sample.temp_c == 19.0
+        }));
+        let outside: Vec<_> = output
+            .new_temp_samples
+            .iter()
+            .filter(|sample| sample.sensor_key == "outside")
+            .collect();
+        assert_eq!(outside.len(), 1, "aeration and gas both record outside");
+        assert_eq!(outside[0].ts_ms, now_ms);
+        assert_eq!(outside[0].temp_c, 5.0);
+
+        let second = evaluate(
+            &snapshot,
+            &output.state,
+            now_ms + 1_000,
+            &DomainConfig::default(),
+            &[],
+        );
+        assert_eq!(second.new_temp_samples.len(), 3);
+        assert!(second
+            .new_temp_samples
+            .iter()
+            .all(|sample| sample.ts_ms == now_ms + 1_000));
+    }
+
+    #[test]
+    fn lot3_sensor_dedup_preserves_first_order_last_values_and_attribute_merges() {
+        let sensors = vec![
+            SensorValue::new("sensor.a", "first")
+                .with_attribute("shared", "old")
+                .with_attribute("a_only", 1),
+            SensorValue::new("sensor.b", "first-b").with_attribute("b_key", 1),
+            SensorValue::new("sensor.a", "last")
+                .with_attribute("shared", "new")
+                .with_attribute("a_later", 2),
+            SensorValue::new("sensor.c", "only-c"),
+            SensorValue::new("sensor.b", "last-b").with_attribute("b_key", 3),
+        ];
+
+        let unique = dedup_sensors(sensors);
+
+        let ids: Vec<_> = unique
+            .iter()
+            .map(|sensor| sensor.entity_id.as_str())
+            .collect();
+        assert_eq!(ids, ["sensor.a", "sensor.b", "sensor.c"]);
+        assert_eq!(unique[0].value, "last");
+        assert_eq!(unique[1].value, "last-b");
+        assert_eq!(unique[2].value, "only-c");
+        assert_eq!(
+            unique[0]
+                .attributes
+                .get("shared")
+                .and_then(|value| value.as_str()),
+            Some("new")
+        );
+        assert!(unique[0].attributes.contains_key("a_only"));
+        assert!(unique[0].attributes.contains_key("a_later"));
+        assert_eq!(
+            unique[1]
+                .attributes
+                .get("b_key")
+                .and_then(|value| value.as_u64()),
+            Some(3)
+        );
+        assert!(dedup_sensors(Vec::new()).is_empty());
+    }
 }

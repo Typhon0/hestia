@@ -11,7 +11,6 @@ use super::types::{
     SensorReading, SensorValue, Severity, ValveLockState, VicareMode,
 };
 use chrono::Timelike;
-use chrono_tz::Europe::Paris;
 
 const OPEN_TARGET_C: f64 = 25.0;
 const CLOSED_TARGET_OFFSET_C: f64 = 2.0;
@@ -151,7 +150,7 @@ fn evaluate_inner(
     let returned_home =
         is_returning_home(previous_zone_home, current_zone_home, state, snapshot, away);
     let target = finite_option(bedroom_target);
-    let temperature = read_finite(&snapshot.bedroom_temperature);
+    let temperature = snapshot.bedroom_temperature.finite();
     let anomaly = anomaly_input(snapshot, state, target, heating_active);
     let lock_update = update_valve_lock(
         snapshot,
@@ -233,13 +232,6 @@ fn read_value<T: Clone>(reading: &SensorReading<T>) -> Option<T> {
     }
 }
 
-fn read_finite(reading: &SensorReading<f64>) -> Option<f64> {
-    match read_value(reading) {
-        Some(value) if value.is_finite() => Some(value),
-        Some(_) | None => None,
-    }
-}
-
 fn finite_option(value: Option<f64>) -> Option<f64> {
     match value {
         Some(value) if value.is_finite() => Some(value),
@@ -260,7 +252,7 @@ fn demand_at_temperature(temperature: f64, target: f64, currently_open: bool) ->
 }
 
 fn current_target(snapshot: &WorldSnapshot, state: &EngineState) -> Option<f64> {
-    match read_finite(&snapshot.trv_temperature) {
+    match snapshot.trv_temperature.finite() {
         Some(value) => Some(value),
         None => finite_option(state.trv_last_target_c),
     }
@@ -329,8 +321,7 @@ fn is_returning_home(
 }
 
 fn paris_local(now_ms: i64) -> Option<chrono::DateTime<chrono_tz::Tz>> {
-    let utc = chrono::DateTime::from_timestamp_millis(now_ms)?;
-    Some(utc.with_timezone(&Paris))
+    crate::clock::paris_datetime(now_ms).ok()
 }
 
 fn paris_minutes(now_ms: i64) -> Option<u32> {
@@ -375,10 +366,10 @@ fn anomaly_input(
     bedroom_target: Option<f64>,
     heating_active: Option<bool>,
 ) -> AnomalyInput {
-    let bedroom = read_finite(&snapshot.bedroom_temperature);
+    let bedroom = snapshot.bedroom_temperature.finite();
     let trv_set = current_target(snapshot, state);
-    let trv_current = read_finite(&snapshot.trv_current_temperature);
-    let boiler = read_finite(&snapshot.boiler_temperature);
+    let trv_current = snapshot.trv_current_temperature.finite();
+    let boiler = snapshot.boiler_temperature.finite();
     let pump_on = read_value(&snapshot.circulation_pump) == Some(true);
     let dhw_off = read_value(&snapshot.dhw_charging) == Some(false);
     let mode_allows_heat = match read_value(&snapshot.vicare_mode) {
@@ -449,17 +440,19 @@ fn recovery_allowed(last_recovery_ms: Option<i64>, now_ms: i64) -> bool {
 }
 
 fn physical_rearm(snapshot: &WorldSnapshot, previous_battery_pct: Option<f64>) -> bool {
-    let current_ok = match read_finite(&snapshot.trv_current_temperature) {
+    let current_ok = match snapshot.trv_current_temperature.finite() {
         Some(value) => value > REARM_CURRENT_C,
         None => false,
     };
-    let bedroom_ok = match read_finite(&snapshot.bedroom_temperature) {
+    let bedroom_ok = match snapshot.bedroom_temperature.finite() {
         Some(value) => value > REARM_BEDROOM_C,
         None => false,
     };
     let battery_replaced = previous_battery_pct
         .is_some_and(|previous| previous <= REARM_BATTERY_PERCENT)
-        && read_finite(&snapshot.trv_battery)
+        && snapshot
+            .trv_battery
+            .finite()
             .is_some_and(|current| current > REARM_BATTERY_PERCENT);
     current_ok || bedroom_ok || battery_replaced
 }
@@ -491,7 +484,7 @@ fn update_valve_lock(
         away,
         returned_home,
     );
-    if let Some(current) = read_finite(&snapshot.trv_battery) {
+    if let Some(current) = snapshot.trv_battery.finite() {
         state.last_trv_battery_pct = Some(current);
     }
     update
@@ -814,7 +807,7 @@ fn make_target_command(
     // A normal write needs a trustworthy observed target.  Forced safety
     // writes and frost protection are the explicit exceptions: they must still
     // be able to protect the valve and the room when HA data is stale.
-    if !lock_update.force_write && !frost && read_finite(&snapshot.trv_temperature).is_none() {
+    if !lock_update.force_write && !frost && snapshot.trv_temperature.finite().is_none() {
         return None;
     }
     if !lock_update.force_write {
@@ -865,7 +858,7 @@ fn external_temperature_command(
     if !selection.eq_ignore_ascii_case("external") {
         return None;
     }
-    let temperature = read_finite(&snapshot.bedroom_temperature)?;
+    let temperature = snapshot.bedroom_temperature.finite()?;
     let rounded = temperature.round();
     if !rounded.is_finite() {
         return None;
@@ -873,7 +866,7 @@ fn external_temperature_command(
     let value = rounded.clamp(EXTERNAL_MIN_C as f64, EXTERNAL_MAX_C as f64) as i64;
     let last_value = match state.trv_last_external_value {
         Some(value) => Some(value),
-        None => match read_finite(&snapshot.trv_external_input) {
+        None => match snapshot.trv_external_input.finite() {
             Some(value) if value.is_finite() => Some(value.round() as i64),
             Some(_) | None => None,
         },
@@ -937,7 +930,7 @@ fn low_voltage_alert(
     state: &mut EngineState,
     now_ms: i64,
 ) -> Option<Alert> {
-    let voltage = read_finite(&snapshot.trv_voltage)?;
+    let voltage = snapshot.trv_voltage.finite()?;
     if voltage >= LOW_VOLTAGE_MV {
         state.last_low_voltage_alert_ms = None;
         return None;
@@ -1063,7 +1056,7 @@ fn collect_alerts(
     let attention = matches!(&state.valve_lock, ValveLockState::Locked { .. })
         || read_value(&snapshot.trv_calibrated) == Some(false)
         || read_value(&snapshot.trv_valve_alarm) == Some(true)
-        || match read_finite(&snapshot.trv_voltage) {
+        || match snapshot.trv_voltage.finite() {
             Some(value) => value < LOW_VOLTAGE_MV,
             None => false,
         };

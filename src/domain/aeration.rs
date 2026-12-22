@@ -35,8 +35,7 @@
 
 use super::model::{EngineState, WorldSnapshot};
 use super::types::{Alert, Command, RoomId, SensorValue, Severity, TempSample};
-use chrono::{DateTime, Timelike};
-use chrono_tz::Europe::Paris;
+use chrono::Timelike;
 
 /// Trend window length: legacy `sample_duration: 360` (seconds).
 const WINDOW_MS: i64 = 360_000;
@@ -144,7 +143,7 @@ fn record_samples(snapshot: &WorldSnapshot, state: &mut EngineState, now_ms: i64
         (KEY_OUTSIDE, &snapshot.outside_temperature),
     ];
     for (key, reading) in readings {
-        if let Some(temp_c) = reading.valid().copied().filter(|value| value.is_finite()) {
+        if let Some(temp_c) = reading.finite() {
             state.record_temp_sample(TempSample::new(key, now_ms, temp_c));
         }
     }
@@ -215,15 +214,10 @@ fn schedule_guard(snapshot: &WorldSnapshot, room: RoomId) -> bool {
 /// `[08:00, 21:00)` Europe/Paris, hour-granular like the legacy
 /// `now().hour >= 8 and now().hour < 21`. Unconvertible timestamps fail closed.
 fn in_day_window(now_ms: i64) -> bool {
-    match paris_local(now_ms) {
-        Some(dt) => dt.hour() >= DAY_START_HOUR && dt.hour() < DAY_END_HOUR,
-        None => false,
+    match crate::clock::paris_datetime(now_ms) {
+        Ok(dt) => dt.hour() >= DAY_START_HOUR && dt.hour() < DAY_END_HOUR,
+        Err(_) => false,
     }
-}
-
-/// Converts a unix-ms timestamp to Europe/Paris local time.
-fn paris_local(ms: i64) -> Option<DateTime<chrono_tz::Tz>> {
-    DateTime::from_timestamp_millis(ms).map(|dt| dt.with_timezone(&Paris))
 }
 
 /// Builds the anchored 360 s trend window for one sensor key.
@@ -385,6 +379,7 @@ mod tests {
     use super::*;
     use crate::domain::types::SensorReading;
     use chrono::TimeZone;
+    use chrono_tz::Europe::Paris;
 
     const DAY: (i32, u32, u32) = (2026, 1, 15);
 

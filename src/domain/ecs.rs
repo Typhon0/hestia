@@ -9,8 +9,7 @@ use super::types::{
     Alert, Command, CommandAction, Confirmation, ControlDomain, DomainEvent, EcsState, HelperValue,
     SensorValue, Severity,
 };
-use chrono::{DateTime, Datelike, NaiveDate, Timelike, Weekday};
-use chrono_tz::Europe::Paris;
+use chrono::{Datelike, NaiveDate, Timelike, Weekday};
 
 const OFF_C: u8 = 10;
 const NORMAL_C: u8 = 50;
@@ -57,8 +56,7 @@ struct LocalFrame {
 
 impl LocalFrame {
     fn at(now_ms: i64) -> Option<Self> {
-        let utc = DateTime::from_timestamp_millis(now_ms)?;
-        let local = utc.with_timezone(&Paris);
+        let local = crate::clock::paris_datetime(now_ms).ok()?;
         let date = local.date_naive();
         Some(Self {
             now_ms,
@@ -102,8 +100,8 @@ impl EvalInput {
         Self {
             frame,
             date: frame.date_key(),
-            storage_c: finite_value(snapshot.dhw_storage_temperature.valid().copied()),
-            current_target_c: finite_value(snapshot.dhw_target.valid().copied()),
+            storage_c: snapshot.dhw_storage_temperature.finite(),
+            current_target_c: snapshot.dhw_target.finite(),
             charging: snapshot.dhw_charging.valid().copied(),
             home: snapshot.someone_home(),
             forced: snapshot.absence_forced.valid().copied(),

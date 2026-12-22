@@ -421,8 +421,11 @@ impl EngineState {
             return;
         }
         self.temp_samples.push(sample);
-        self.temp_samples
-            .sort_by_key(|item| (item.sensor_key.clone(), item.ts_ms));
+        self.temp_samples.sort_by(|a, b| {
+            a.sensor_key
+                .cmp(&b.sensor_key)
+                .then_with(|| a.ts_ms.cmp(&b.ts_ms))
+        });
     }
 
     pub fn daily_mut(&mut self, paris_date: &str, now_ms: i64) -> &mut DailyEnergy {

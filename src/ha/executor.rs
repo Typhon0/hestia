@@ -522,7 +522,19 @@ impl Executor {
     /// The maximum preserves commands already executed but not yet logged by
     /// the runtime, while a restarted executor inherits the persisted sum.
     pub fn sync_quota_from_ledger(&self, paris_date: &str, persisted_used: u32) {
+        self.sync_quota_inner(paris_date, persisted_used, None);
+    }
+
+    /// Reconcile the ledger and stamp the evaluation time used by `quota()`.
+    pub fn sync_quota_from_ledger_at(&self, paris_date: &str, persisted_used: u32, now_ms: i64) {
+        self.sync_quota_inner(paris_date, persisted_used, Some(now_ms));
+    }
+
+    fn sync_quota_inner(&self, paris_date: &str, persisted_used: u32, now_ms: Option<i64>) {
         let mut state = lock_mutex(&self.state);
+        if let Some(now_ms) = now_ms {
+            state.last_now_ms = now_ms;
+        }
         state.quota.reset_for(paris_date);
         state.quota.used = state.quota.used.max(persisted_used);
         if state.quota.used >= QUOTA_WARNING_THRESHOLD {
@@ -1227,6 +1239,22 @@ mod tests {
         let skipped = shadow.execute_record(target(21.0), &snapshot(), NOW).await;
         assert_eq!(skipped.outcome, Outcome::ShadowNoop);
         assert_eq!(skipped.vicare_cost, 0);
+    }
+
+    #[tokio::test]
+    async fn lot3_timed_quota_sync_prevents_a_stale_date_reset() {
+        let ws = Arc::new(FakeTransport::new());
+        let executor = make_executor(all_domains(), 200, 105, &ws, None);
+        let date = crate::clock::paris_date(NOW);
+        executor.sync_quota_from_ledger_at(&date, 41, NOW);
+        assert_eq!(executor.quota(), 41);
+
+        let next = crate::clock::next_paris_midnight_ms(NOW).unwrap() + 1_000;
+        let next_date = crate::clock::paris_date(next);
+        assert_ne!(date, next_date);
+        executor.sync_quota_from_ledger_at(&next_date, 7, next);
+
+        assert_eq!(executor.quota(), 7);
     }
 
     #[tokio::test]

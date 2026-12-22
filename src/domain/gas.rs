@@ -257,6 +257,7 @@ struct DayFacts {
     ref_kwh: Option<f64>,
     target_kwh: Option<f64>,
     energy_valid: bool,
+    has_telemetry_daily: bool,
     register: Option<DailyEnergy>,
     today_kwh: Option<f64>,
     day_start_ms: Option<i64>,
@@ -361,7 +362,7 @@ pub fn evaluate_with_metrics(
     let gazpar = reconcile_gazpar(state, snapshot, today);
 
     let register = state.daily_energy.get(&today_str).cloned();
-    let official_today = copied_reading(&snapshot.gaz_kwh_jour).filter(|value| value.is_finite());
+    let official_today = snapshot.gaz_kwh_jour.finite();
     let today_history =
         has_today_history(state, register.as_ref(), &today_str, day_start_ms, now_ms);
     // A stale feed never publishes as fresh energy. On a first-ever zero
@@ -410,6 +411,7 @@ pub fn evaluate_with_metrics(
         ref_kwh,
         target_kwh,
         energy_valid,
+        has_telemetry_daily: telemetry.daily.is_some(),
         register,
         today_kwh,
         day_start_ms,
@@ -443,7 +445,7 @@ pub fn evaluate_with_metrics(
     } else {
         legacy_monthly_saving_kwh(facts.ref_kwh, month_actual, facts.now_local.day())
     };
-    let price = copied_reading(&snapshot.gaz_price_kwh).filter(|value| value.is_finite());
+    let price = snapshot.gaz_price_kwh.finite();
     let starts_last_hour = Some(telemetry.starts_last_hour);
 
     let mut sensors = Vec::new();
@@ -548,7 +550,7 @@ fn has_today_history(
 /// Record the current outside temperature when — and only when — the reading
 /// is valid and finite; invalid readings never enter the integration feed.
 fn record_outside_sample(state: &mut EngineState, snapshot: &WorldSnapshot, now_ms: i64) {
-    if let Some(value) = copied_reading(&snapshot.outside_temperature).filter(|v| v.is_finite()) {
+    if let Some(value) = snapshot.outside_temperature.finite() {
         state.record_temp_sample(TempSample::new(OUTSIDE_SAMPLE_KEY, now_ms, value));
     }
 }
@@ -603,7 +605,7 @@ fn resilient_dju(
     state: &mut EngineState,
     mean24h: Option<f64>,
 ) -> Option<DjuReading> {
-    let base = copied_reading(&snapshot.dju_base_temperature).filter(|value| value.is_finite());
+    let base = snapshot.dju_base_temperature.finite();
     let computed = |temperature: f64, source: DjuSource| -> Option<DjuReading> {
         base.map(|base| DjuReading {
             value: round_to((base - temperature).max(0.0), 1),
@@ -773,8 +775,7 @@ fn reconcile_gazpar(
 /// Invariant: `state.last_gas_converter_factor` tracks only OBSERVED HA
 /// values; a proposed command never advances it.
 fn converter_sync_command(snapshot: &WorldSnapshot, state: &mut EngineState) -> Option<Command> {
-    if let Some(observed) = copied_reading(&snapshot.gaz_converter_factor).filter(|v| v.is_finite())
-    {
+    if let Some(observed) = snapshot.gaz_converter_factor.finite() {
         state.last_gas_converter_factor = Some(observed);
     }
     let days = snapshot.gazpar_daily.valid()?;
@@ -1180,34 +1181,51 @@ fn target_sensors(facts: &DayFacts) -> Vec<SensorValue> {
     vec![reference, target, ratio, delta, saving, saving_pct]
 }
 
+/// Publish the former telemetry/gas merge from one owner. Each attribute is
+/// gated by the same contribution that previously supplied it.
+fn today_energy_sensor(facts: &DayFacts) -> SensorValue {
+    let Some(register) = facts.register.as_ref() else {
+        return numeric_sensor(SENSOR_KWH_TODAY, facts.today_kwh, 1);
+    };
+    if !facts.energy_valid && !facts.has_telemetry_daily {
+        return numeric_sensor(SENSOR_KWH_TODAY, facts.today_kwh, 1);
+    }
+
+    let sensor = numeric_sensor(SENSOR_KWH_TODAY, facts.today_kwh, 1);
+    let sensor = with_finite_attribute(
+        sensor,
+        "heures_bruleur_total",
+        Some(register.total_burner_s / 3600.0),
+        2,
+    );
+    let sensor = with_finite_attribute(
+        sensor,
+        "heures_bruleur_chauffage",
+        Some(register.heat_burner_s / 3600.0),
+        2,
+    );
+    let sensor = with_finite_attribute(
+        sensor,
+        "heures_bruleur_ecs",
+        Some(register.dhw_burner_s / 3600.0),
+        2,
+    );
+    let sensor = if facts.energy_valid {
+        sensor.with_attribute("allumages", register.burner_starts)
+    } else {
+        sensor
+    };
+    if facts.has_telemetry_daily {
+        sensor.with_attribute("burner_starts", register.burner_starts)
+    } else {
+        sensor
+    }
+}
+
 fn energy_sensors(facts: &DayFacts) -> Vec<SensorValue> {
     // Gate every energy value on feed validity: stale data stays explicit.
     let gated = |value: Option<f64>| if facts.energy_valid { value } else { None };
-    let today = match (facts.energy_valid, &facts.register) {
-        (true, Some(register)) => {
-            let sensor = numeric_sensor(SENSOR_KWH_TODAY, facts.today_kwh, 1);
-            let sensor = with_finite_attribute(
-                sensor,
-                "heures_bruleur_total",
-                Some(register.total_burner_s / 3600.0),
-                2,
-            );
-            let sensor = with_finite_attribute(
-                sensor,
-                "heures_bruleur_chauffage",
-                Some(register.heat_burner_s / 3600.0),
-                2,
-            );
-            let sensor = with_finite_attribute(
-                sensor,
-                "heures_bruleur_ecs",
-                Some(register.dhw_burner_s / 3600.0),
-                2,
-            );
-            sensor.with_attribute("allumages", register.burner_starts)
-        }
-        _ => numeric_sensor(SENSOR_KWH_TODAY, facts.today_kwh, 1),
-    };
+    let today = today_energy_sensor(facts);
     let heat_kwh = facts
         .register
         .as_ref()
@@ -1479,9 +1497,7 @@ fn compatibility_sensors(
                 "legacy_45_50_55"
             },
         );
-    if let Some(supply) =
-        copied_reading(&snapshot.supply_temperature).filter(|value| value.is_finite())
-    {
+    if let Some(supply) = snapshot.supply_temperature.finite() {
         condensing_sensor = condensing_sensor.with_attribute("temperature_depart", supply);
     }
 
@@ -1675,6 +1691,32 @@ mod tests {
             state,
             paris_ms(date, time),
             &telemetry_with(None),
+            Some(19.0),
+            Some(17.0),
+        )
+    }
+
+    fn run_with_telemetry_daily(
+        snapshot: &WorldSnapshot,
+        state: &mut EngineState,
+        date: &str,
+        time: &str,
+        include_daily: bool,
+    ) -> GasDecision {
+        let daily = if include_daily {
+            state.daily_energy.get(date).cloned()
+        } else {
+            None
+        };
+        let telemetry = TelemetryDecision {
+            daily,
+            ..telemetry_with(None)
+        };
+        evaluate(
+            snapshot,
+            state,
+            paris_ms(date, time),
+            &telemetry,
             Some(19.0),
             Some(17.0),
         )
@@ -2803,6 +2845,128 @@ mod tests {
         }
         let condensing = sensor(&decision, SENSOR_CONDENSING_RATIO);
         assert!(!condensing.attributes.contains_key("temperature_depart"));
+    }
+
+    #[test]
+    fn lot3_gas_condensing_ratio_preserves_primary_probe_fallback_contract() {
+        let mut snapshot = base_snapshot();
+        snapshot.burner = valid(true);
+        snapshot.dhw_charging = valid(false);
+        snapshot.boiler_temperature = valid(45.0);
+        snapshot.supply_temperature = valid(f64::NAN);
+        assert_eq!(condensing_ratio(&snapshot, true), None);
+
+        snapshot.supply_temperature = SensorReading::Unknown;
+        assert_eq!(condensing_ratio(&snapshot, true), Some(98.0));
+    }
+
+    fn lot3_energy_state() -> EngineState {
+        let mut state = EngineState::default();
+        seed_register(&mut state, "2026-01-15", 12.5);
+        let register = state.daily_energy.get_mut("2026-01-15").unwrap();
+        register.burner_starts = 7;
+        register.total_burner_s = 3_600.0;
+        register.heat_burner_s = 2_400.0;
+        register.dhw_burner_s = 1_200.0;
+        state
+    }
+
+    #[test]
+    fn lot3_gas_energy_sensor_preserves_all_start_and_runtime_attributes() {
+        let mut state = lot3_energy_state();
+        let decision =
+            run_with_telemetry_daily(&base_snapshot(), &mut state, "2026-01-15", "12:00:00", true);
+        let energy = sensor(&decision, SENSOR_KWH_TODAY);
+
+        assert_eq!(
+            decision
+                .sensors
+                .iter()
+                .filter(|sensor| sensor.entity_id == SENSOR_KWH_TODAY)
+                .count(),
+            1
+        );
+        assert_eq!(energy.value, "12.5");
+        assert_eq!(
+            energy.attributes.get("allumages").and_then(Value::as_u64),
+            Some(7)
+        );
+        assert_eq!(
+            energy
+                .attributes
+                .get("burner_starts")
+                .and_then(Value::as_u64),
+            Some(7),
+            "legacy merged attribute must remain available from the single owner"
+        );
+        assert_eq!(
+            energy
+                .attributes
+                .get("heures_bruleur_total")
+                .and_then(Value::as_str),
+            Some("1.00")
+        );
+        assert_eq!(
+            energy
+                .attributes
+                .get("heures_bruleur_chauffage")
+                .and_then(Value::as_str),
+            Some("0.67")
+        );
+        assert_eq!(
+            energy
+                .attributes
+                .get("heures_bruleur_ecs")
+                .and_then(Value::as_str),
+            Some("0.33")
+        );
+    }
+
+    #[test]
+    fn lot3_energy_attributes_survive_an_invalid_live_feed_with_telemetry_daily() {
+        let mut state = lot3_energy_state();
+        let mut snapshot = base_snapshot();
+        snapshot.burner = SensorReading::Unknown;
+
+        let decision =
+            run_with_telemetry_daily(&snapshot, &mut state, "2026-01-15", "12:00:00", true);
+        let energy = sensor(&decision, SENSOR_KWH_TODAY);
+
+        assert_eq!(energy.value, UNKNOWN);
+        assert_eq!(
+            energy
+                .attributes
+                .get("burner_starts")
+                .and_then(Value::as_u64),
+            Some(7)
+        );
+        assert_eq!(
+            energy
+                .attributes
+                .get("heures_bruleur_total")
+                .and_then(Value::as_str),
+            Some("1.00")
+        );
+        assert!(!energy.attributes.contains_key("allumages"));
+    }
+
+    #[test]
+    fn lot3_energy_alias_requires_the_telemetry_daily_contribution() {
+        let mut state = lot3_energy_state();
+        let decision = run_with_telemetry_daily(
+            &base_snapshot(),
+            &mut state,
+            "2026-01-15",
+            "12:00:00",
+            false,
+        );
+        let energy = sensor(&decision, SENSOR_KWH_TODAY);
+
+        assert_eq!(
+            energy.attributes.get("allumages").and_then(Value::as_u64),
+            Some(7)
+        );
+        assert!(!energy.attributes.contains_key("burner_starts"));
     }
 
     #[test]

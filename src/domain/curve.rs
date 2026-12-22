@@ -9,7 +9,6 @@ use super::types::{
     Alert, Command, CommandAction, Confirmation, ControlDomain, SensorReading, SensorValue,
 };
 use chrono::{DateTime, Timelike};
-use chrono_tz::Europe::Paris;
 use chrono_tz::Tz;
 
 const FIXED_SHIFT: f64 = 4.0;
@@ -94,13 +93,6 @@ fn copied_reading<T: Copy>(reading: &SensorReading<T>) -> Option<T> {
     }
 }
 
-fn finite_reading(reading: &SensorReading<f64>) -> Option<f64> {
-    match copied_reading(reading) {
-        Some(value) if value.is_finite() => Some(value),
-        Some(_) | None => None,
-    }
-}
-
 fn finite_value(value: Option<f64>) -> Option<f64> {
     match value {
         Some(value) if value.is_finite() => Some(value),
@@ -123,7 +115,7 @@ fn writes_allowed(snapshot: &WorldSnapshot) -> bool {
 }
 
 fn desired_shift(snapshot: &WorldSnapshot) -> Option<f64> {
-    if writes_allowed(snapshot) && finite_reading(&snapshot.curve_shift).is_some() {
+    if writes_allowed(snapshot) && snapshot.curve_shift.finite().is_some() {
         Some(FIXED_SHIFT)
     } else {
         None
@@ -154,7 +146,7 @@ fn shift_command(snapshot: &WorldSnapshot, state: &EngineState, now_ms: i64) -> 
     if !writes_allowed(snapshot) {
         return None;
     }
-    let current = finite_reading(&snapshot.curve_shift)?;
+    let current = snapshot.curve_shift.finite()?;
     if current == FIXED_SHIFT {
         return None;
     }
@@ -176,13 +168,6 @@ fn shift_command(snapshot: &WorldSnapshot, state: &EngineState, now_ms: i64) -> 
     )
 }
 
-fn paris_local(now_ms: i64) -> Option<DateTime<Tz>> {
-    match DateTime::from_timestamp_millis(now_ms) {
-        Some(utc) => Some(utc.with_timezone(&Paris)),
-        None => None,
-    }
-}
-
 /// The C5:48 schedule uses the inclusive local 20:30–20:45 window, never a
 /// UTC time or floating default. The date marker keeps it idempotent.
 fn is_slope_window(local: &DateTime<Tz>) -> bool {
@@ -196,7 +181,7 @@ fn evaluate_slope(
     salon_target: Option<f64>,
     heating_active: Option<bool>,
 ) -> Option<Command> {
-    let local = paris_local(now_ms)?;
+    let local = crate::clock::paris_datetime(now_ms).ok()?;
     if !is_slope_window(&local) {
         return None;
     }
@@ -242,9 +227,9 @@ fn slope_proposal(
     if !writes_allowed(snapshot) {
         return None;
     }
-    let current = finite_reading(&snapshot.curve_slope)?;
-    let outside = finite_reading(&snapshot.outside_temperature)?;
-    let salon_temperature = finite_reading(&snapshot.salon_temperature)?;
+    let current = snapshot.curve_slope.finite()?;
+    let outside = snapshot.outside_temperature.finite()?;
+    let salon_temperature = snapshot.salon_temperature.finite()?;
     let target = finite_value(salon_target)?;
     let home = copied_reading(&snapshot.zone_home)?;
     let active = heating_active?;
@@ -295,9 +280,9 @@ fn round_one(value: f64) -> f64 {
 }
 
 fn recommended_flow(snapshot: &WorldSnapshot) -> Option<f64> {
-    let outside = finite_reading(&snapshot.outside_temperature)?;
-    let slope = finite_reading(&snapshot.curve_slope)?;
-    let shift = finite_reading(&snapshot.curve_shift)?;
+    let outside = snapshot.outside_temperature.finite()?;
+    let slope = snapshot.curve_slope.finite()?;
+    let shift = snapshot.curve_shift.finite()?;
     flow_for(outside, slope, shift)
 }
 
@@ -341,17 +326,20 @@ fn regime_sensor(snapshot: &WorldSnapshot) -> SensorValue {
     let sensor = with_optional_text(
         sensor,
         "shift_actuel",
-        finite_reading(&snapshot.curve_shift).map(|value| value.to_string()),
+        snapshot.curve_shift.finite().map(|value| value.to_string()),
     );
     let sensor = with_optional_text(
         sensor,
         "pente_actuelle",
-        finite_reading(&snapshot.curve_slope).map(|value| value.to_string()),
+        snapshot.curve_slope.finite().map(|value| value.to_string()),
     );
     let sensor = with_optional_text(
         sensor,
         "temperature_depart",
-        finite_reading(&snapshot.supply_temperature).map(|value| value.to_string()),
+        snapshot
+            .supply_temperature
+            .finite()
+            .map(|value| value.to_string()),
     );
     with_optional_text(
         sensor,
@@ -383,7 +371,7 @@ fn status_value(
     if !active {
         return Some("Veille Sanitaire (DHW)".to_owned());
     }
-    let salon_temperature = finite_reading(&snapshot.salon_temperature)?;
+    let salon_temperature = snapshot.salon_temperature.finite()?;
     let target = finite_value(salon_target)?;
     if salon_temperature < target {
         Some("Relance Dynamique (+4)".to_owned())
@@ -404,7 +392,10 @@ fn status_sensor(
     let sensor = with_optional_text(
         sensor,
         "salon_temp",
-        finite_reading(&snapshot.salon_temperature).map(|value| format!("{value}°C")),
+        snapshot
+            .salon_temperature
+            .finite()
+            .map(|value| format!("{value}°C")),
     );
     let sensor = with_optional_text(
         sensor,
@@ -414,22 +405,28 @@ fn status_sensor(
     let sensor = with_optional_text(
         sensor,
         "chambre_temp",
-        finite_reading(&snapshot.bedroom_temperature).map(|value| format!("{value}°C")),
+        snapshot
+            .bedroom_temperature
+            .finite()
+            .map(|value| format!("{value}°C")),
     );
     let sensor = with_optional_text(
         sensor,
         "pente",
-        finite_reading(&snapshot.curve_slope).map(|value| value.to_string()),
+        snapshot.curve_slope.finite().map(|value| value.to_string()),
     );
     let sensor = with_optional_text(
         sensor,
         "shift",
-        finite_reading(&snapshot.curve_shift).map(|value| value.to_string()),
+        snapshot.curve_shift.finite().map(|value| value.to_string()),
     );
     let sensor = with_optional_text(
         sensor,
         "depart_chaudiere",
-        finite_reading(&snapshot.supply_temperature).map(|value| format!("{value}°C")),
+        snapshot
+            .supply_temperature
+            .finite()
+            .map(|value| format!("{value}°C")),
     );
     with_optional_text(
         sensor,
@@ -447,22 +444,28 @@ fn flow_sensor(snapshot: &WorldSnapshot, recommended: Option<f64>) -> SensorValu
     let sensor = with_optional_text(
         sensor,
         "pente",
-        finite_reading(&snapshot.curve_slope).map(|value| value.to_string()),
+        snapshot.curve_slope.finite().map(|value| value.to_string()),
     );
     let sensor = with_optional_text(
         sensor,
         "parallele",
-        finite_reading(&snapshot.curve_shift).map(|value| value.to_string()),
+        snapshot.curve_shift.finite().map(|value| value.to_string()),
     );
     let sensor = with_optional_text(
         sensor,
         "temperature_exterieure",
-        finite_reading(&snapshot.outside_temperature).map(|value| value.to_string()),
+        snapshot
+            .outside_temperature
+            .finite()
+            .map(|value| value.to_string()),
     );
     let sensor = with_optional_text(
         sensor,
         "temperature_depart_reelle",
-        finite_reading(&snapshot.supply_temperature).map(|value| value.to_string()),
+        snapshot
+            .supply_temperature
+            .finite()
+            .map(|value| value.to_string()),
     );
     sensor
         .with_attribute("reference_0_degres", "38.0")
@@ -495,23 +498,23 @@ fn unavailable_advice() -> SensorValue {
 /// Publish C5:48 advice only from complete readings.  The fixed +4 regime never
 /// emits a reactive parallel-shift recommendation.
 fn advice_sensor(snapshot: &WorldSnapshot, heating_active: Option<bool>) -> SensorValue {
-    let outside = match finite_reading(&snapshot.outside_temperature) {
+    let outside = match snapshot.outside_temperature.finite() {
         Some(value) => value,
         None => return unavailable_advice(),
     };
-    let salon = match finite_reading(&snapshot.salon_temperature) {
+    let salon = match snapshot.salon_temperature.finite() {
         Some(value) => value,
         None => return unavailable_advice(),
     };
-    let bedroom = match finite_reading(&snapshot.bedroom_temperature) {
+    let bedroom = match snapshot.bedroom_temperature.finite() {
         Some(value) => value,
         None => return unavailable_advice(),
     };
-    let slope = match finite_reading(&snapshot.curve_slope) {
+    let slope = match snapshot.curve_slope.finite() {
         Some(value) => value,
         None => return unavailable_advice(),
     };
-    let shift = match finite_reading(&snapshot.curve_shift) {
+    let shift = match snapshot.curve_shift.finite() {
         Some(value) => value,
         None => return unavailable_advice(),
     };

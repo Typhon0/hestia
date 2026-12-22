@@ -252,7 +252,7 @@ pub fn evaluate_with_metrics(
     let starts_last_hour = count_starts_last_hour(state, now_ms);
     let cycle_health = cycle_health(burner_on, daily_today.as_ref());
     let dhw_burner_h_today = daily_today.as_ref().map(|day| day.dhw_burner_s / 3_600.0);
-    let modulation = snapshot.burner_modulation.valid().copied();
+    let modulation = burner_modulation_pct(snapshot);
     let burner_power = burner_power_kw(burner_on, modulation);
     let avg_cycle_min = avg_cycle_minutes(daily_today.as_ref());
 
@@ -287,7 +287,6 @@ pub fn evaluate_with_metrics(
         power_sensor(burner_power),
         burner_hours_sensor(daily_today.as_ref()),
         dhw_hours_sensor(daily_today.as_ref()),
-        energy_sensor(daily_today.as_ref()),
         condensation_sensor(band, supply_c, modulation, corrected_metrics),
         health_sensor(health),
     ];
@@ -437,7 +436,7 @@ fn count_starts_last_hour(state: &EngineState, now_ms: i64) -> u64 {
 
 /// Converts a unix-ms timestamp to Europe/Paris local time.
 fn paris_local(ms: i64) -> Option<DateTime<chrono_tz::Tz>> {
-    DateTime::from_timestamp_millis(ms).map(|dt| dt.with_timezone(&Paris))
+    crate::clock::paris_datetime(ms).ok()
 }
 
 /// Exact Europe/Paris calendar date (`YYYY-MM-DD`) containing `ms`.
@@ -464,13 +463,7 @@ fn paris_day_frame(now_ms: i64) -> Option<(String, String, i64)> {
 
 /// Start of the next Paris calendar day after `ms`.
 fn next_paris_midnight_ms(ms: i64) -> Option<i64> {
-    let dt = paris_local(ms)?;
-    let tomorrow = dt.date_naive().checked_add_signed(Duration::days(1))?;
-    let midnight = tomorrow.and_hms_opt(0, 0, 0)?;
-    Paris
-        .from_local_datetime(&midnight)
-        .earliest()
-        .map(|dt| dt.timestamp_millis())
+    crate::clock::next_paris_midnight_ms(ms).ok()
 }
 
 /// Splits `[start_ms, end_ms)` at Europe/Paris local midnights, yielding
@@ -783,6 +776,10 @@ pub fn cycle_status_label_fr(health: CycleHealth) -> &'static str {
 // Burner power (Matrix curve)
 // ---------------------------------------------------------------------------
 
+fn burner_modulation_pct(snapshot: &WorldSnapshot) -> Option<f64> {
+    snapshot.burner_modulation.finite()
+}
+
 /// Matrix burner power curve, kW PCS:
 /// `P(mod) = 4.5 + ((clamp(mod, 18, 100) - 18) / 82) * 19.1` — 4.5 kW at 18 %
 /// modulation, 23.6 kW at 100 %. Non-finite modulation is rejected.
@@ -901,9 +898,8 @@ pub fn condensation_efficiency_floor_pct(band: CondensationBand) -> Option<f64> 
 fn supply_probe_c(snapshot: &WorldSnapshot) -> Option<f64> {
     snapshot
         .supply_temperature
-        .valid()
-        .copied()
-        .or_else(|| snapshot.boiler_temperature.valid().copied())
+        .finite()
+        .or_else(|| snapshot.boiler_temperature.finite())
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,18 +1071,6 @@ fn format_finite(value: Option<f64>, decimals: usize) -> String {
     }
 }
 
-fn with_finite_attribute(
-    mut sensor: SensorValue,
-    key: &str,
-    value: Option<f64>,
-    decimals: usize,
-) -> SensorValue {
-    if let Some(value) = value.filter(|value| value.is_finite()) {
-        sensor = sensor.with_attribute(key, format!("{value:.decimals$}"));
-    }
-    sensor
-}
-
 fn avg_cycle_sensor(day: Option<&DailyEnergy>) -> SensorValue {
     SensorValue::new(
         "sensor.vitrocrossal_duree_moyenne_cycle",
@@ -1124,35 +1108,6 @@ fn dhw_hours_sensor(day: Option<&DailyEnergy>) -> SensorValue {
         "sensor.vitrocrossal_bruleur_temps_ecs_jour",
         format_finite(day.map(|day| day.dhw_burner_s / 3_600.0), 2),
     )
-}
-
-fn energy_sensor(day: Option<&DailyEnergy>) -> SensorValue {
-    let Some(day) = day else {
-        return SensorValue::new("sensor.gaz_kwh_jour_effectif", "unavailable");
-    };
-    let sensor = SensorValue::new(
-        "sensor.gaz_kwh_jour_effectif",
-        format_finite(Some(day.estimated_kwh), 1),
-    );
-    let sensor = with_finite_attribute(
-        sensor,
-        "heures_bruleur_total",
-        Some(day.total_burner_s / 3_600.0),
-        2,
-    );
-    let sensor = with_finite_attribute(
-        sensor,
-        "heures_bruleur_chauffage",
-        Some(day.heat_burner_s / 3_600.0),
-        2,
-    );
-    let sensor = with_finite_attribute(
-        sensor,
-        "heures_bruleur_ecs",
-        Some(day.dhw_burner_s / 3_600.0),
-        2,
-    );
-    sensor.with_attribute("burner_starts", day.burner_starts)
 }
 
 /// Previous-day and display compatibility registers. Dates are selected by
@@ -2105,12 +2060,6 @@ mod tests {
         assert_eq!(dhw_hours_sensor(Some(&day)).value, "unavailable");
         assert_eq!(power_sensor(Some(f64::NAN)).value, "unavailable");
         assert_eq!(day_hours(Some(f64::INFINITY)), "unavailable");
-
-        let energy = energy_sensor(Some(&day));
-        assert_eq!(energy.value, "unavailable");
-        assert!(!energy.attributes.contains_key("heures_bruleur_total"));
-        assert!(!energy.attributes.contains_key("heures_bruleur_chauffage"));
-        assert!(!energy.attributes.contains_key("heures_bruleur_ecs"));
     }
 
     #[test]
@@ -2313,7 +2262,6 @@ mod tests {
             "sensor.vitrocrossal_puissance_bruleur_live",
             "sensor.vitrocrossal_bruleur_temps_total_jour",
             "sensor.vitrocrossal_bruleur_temps_ecs_jour",
-            "sensor.gaz_kwh_jour_effectif",
             "sensor.vitrocrossal_efficacite_condensation",
             "sensor.chauffage_sante_globale",
         ] {
@@ -2328,6 +2276,54 @@ mod tests {
             sensor(&decision, "sensor.vitrocrossal_allumages_derniere_heure").value,
             "1"
         );
+    }
+
+    #[test]
+    fn lot3_non_finite_burner_modulation_is_rejected_at_extraction() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut snap = snapshot(valid(true), valid(false));
+            snap.burner_modulation = valid(value);
+            assert_eq!(burner_modulation_pct(&snap), None, "accepted {value}");
+        }
+
+        let mut snap = snapshot(valid(true), valid(false));
+        snap.burner_modulation = valid(50.0);
+        assert_eq!(burner_modulation_pct(&snap), Some(50.0));
+        snap.burner_modulation = SensorReading::Unknown;
+        assert_eq!(burner_modulation_pct(&snap), None);
+    }
+
+    #[test]
+    fn lot3_non_finite_supply_probe_is_rejected() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut snap = snapshot(valid(true), valid(false));
+            snap.supply_temperature = valid(value);
+            snap.boiler_temperature = SensorReading::Unknown;
+            assert_eq!(supply_probe_c(&snap), None, "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn lot3_non_finite_supply_uses_only_a_finite_boiler_fallback() {
+        let mut snap = snapshot(valid(true), valid(false));
+        snap.supply_temperature = valid(f64::NAN);
+        snap.boiler_temperature = valid(42.0);
+        assert_eq!(supply_probe_c(&snap), Some(42.0));
+
+        snap.boiler_temperature = valid(f64::INFINITY);
+        assert_eq!(supply_probe_c(&snap), None);
+    }
+
+    #[test]
+    fn lot3_telemetry_does_not_emit_the_gas_owned_energy_sensor() {
+        let now = t(10, 0, 0);
+        let mut state = state_with(Some(false), Some(false));
+        let decision = evaluate(&snapshot(valid(false), valid(false)), &mut state, now);
+
+        assert!(decision
+            .sensors
+            .iter()
+            .all(|sensor| sensor.entity_id != "sensor.gaz_kwh_jour_effectif"));
     }
 
     #[test]

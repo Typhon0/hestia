@@ -25,8 +25,7 @@ use crate::domain::engine::{self, EngineOutput};
 use crate::domain::model::{EngineState, WorldSnapshot};
 use crate::domain::telemetry;
 use crate::domain::types::{
-    BinaryInterval, DailyEnergy, DomainEvent, IntervalKind, SensorReading, SensorValue, TempSample,
-    ValveLockState,
+    BinaryInterval, DailyEnergy, DomainEvent, IntervalKind, SensorValue, TempSample, ValveLockState,
 };
 use crate::ha::decoder::{self, HaState};
 use crate::ha::executor::{Executor, Outcome};
@@ -50,6 +49,7 @@ const OUTSIDE_TEMPERATURE_ENTITY: &str = "sensor.vitrocrossal_300_cu3a_outside_t
 const BURNER_ENTITY: &str = "binary_sensor.vitrocrossal_300_cu3a_burner";
 const DHW_CHARGING_ENTITY: &str = "binary_sensor.vitrocrossal_300_cu3a_dhw_charging";
 const TICK_S: u64 = 60;
+const STATE_COALESCE: Duration = Duration::from_millis(150);
 const SCHEDULED_WAKEUP_TIMES: [(u32, u32); 6] =
     [(0, 0), (3, 30), (6, 0), (19, 0), (20, 30), (22, 0)];
 
@@ -239,12 +239,8 @@ fn outside_seed_sample(
     snapshot: &WorldSnapshot,
     now_ms: i64,
 ) -> Option<crate::domain::types::TempSample> {
-    let temperature = finite_reading(&snapshot.outside_temperature)?;
+    let temperature = snapshot.outside_temperature.finite()?;
     Some(TempSample::new("outside", now_ms, temperature))
-}
-
-fn finite_reading(reading: &SensorReading<f64>) -> Option<f64> {
-    reading.valid().copied().filter(|value| value.is_finite())
 }
 
 fn seed_window_start_ms(now_ms: i64) -> Result<i64> {
@@ -594,7 +590,7 @@ async fn apply_history_seed(
     let today = paris_date(now_ms);
     let yesterday = paris_date_offset(now_ms, -1)?;
     if !binary_usable {
-        if let Some(value) = finite_reading(&snapshot.gaz_kwh_hier) {
+        if let Some(value) = snapshot.gaz_kwh_hier.finite() {
             seed_official_daily_energy(state, &yesterday, value, now_ms);
             let day = state
                 .daily_energy
@@ -609,7 +605,7 @@ async fn apply_history_seed(
         (paris_date_offset(now_ms, -2)?, &snapshot.gaz_kwh_avant_hier),
         (paris_date_offset(now_ms, -3)?, &snapshot.gaz_kwh_j_3),
     ] {
-        if let Some(value) = finite_reading(reading) {
+        if let Some(value) = reading.finite() {
             seed_official_daily_energy(state, &date, value, now_ms);
             let day = state
                 .daily_energy
@@ -1166,6 +1162,39 @@ fn should_send_ws_heartbeat(states: &BTreeMap<String, HaState>, missing_logged: 
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventDisposition {
+    Ignore,
+    Coalesce,
+    Immediate,
+}
+
+fn event_disposition(event: &HaEvent) -> EventDisposition {
+    if event.command.is_some() || event.entity_id == HEARTBEAT_ENTITY {
+        EventDisposition::Immediate
+    } else if decoder::is_input_entity(&event.entity_id) {
+        EventDisposition::Coalesce
+    } else {
+        EventDisposition::Ignore
+    }
+}
+
+/// Set the burst deadline once; later events never extend the latency cap.
+fn arm_coalesce_deadline(
+    current: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    match current {
+        Some(deadline) => Some(deadline),
+        None => Some(now + STATE_COALESCE),
+    }
+}
+
+fn quota_sync_due(last_quota_date: Option<&str>, now_ms: i64) -> bool {
+    let date = paris_date(now_ms);
+    last_quota_date != Some(date.as_str())
+}
+
 /// Return true only for the first close notification so it is logged once.
 fn mark_mqtt_commands_closed(mqtt_commands_open: &mut bool) -> bool {
     if !*mqtt_commands_open {
@@ -1191,6 +1220,7 @@ struct Daemon {
     pending_events: Vec<DomainEvent>,
     started_at_ms: i64,
     last_published: HashMap<String, SensorValue>,
+    last_quota_date: Option<String>,
     heartbeat_entity_missing_logged: bool,
 }
 
@@ -1255,6 +1285,7 @@ impl Daemon {
             pending_events: Vec::new(),
             started_at_ms: now,
             last_published: HashMap::new(),
+            last_quota_date: None,
             heartbeat_entity_missing_logged: false,
         })
     }
@@ -1269,10 +1300,12 @@ impl Daemon {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Evaluate the complete initial snapshot before any event-driven write.
         let now = self.clock.now_ms();
+        self.sync_quota(now).await?;
         self.evaluate_once(now).await?;
         self.send_heartbeat(now).await?;
 
         let mut mqtt_commands_open = true;
+        let mut coalesce_deadline: Option<tokio::time::Instant> = None;
         loop {
             let loop_start_ms = self.clock.now_ms();
             let scheduled_wakeup_ms =
@@ -1281,12 +1314,20 @@ impl Daemon {
                 scheduled_wakeup_ms.saturating_sub(loop_start_ms).max(0) as u64;
             let scheduled_wakeup =
                 tokio::time::Instant::now() + Duration::from_millis(scheduled_delay_ms);
+            let coalesce_wakeup = coalesce_deadline.unwrap_or(scheduled_wakeup);
             tokio::select! {
+                _ = tokio::time::sleep_until(coalesce_wakeup), if coalesce_deadline.is_some() => {
+                    coalesce_deadline = None;
+                    let now = self.clock.now_ms();
+                    self.evaluate_once(now).await?;
+                }
                 _ = tokio::time::sleep_until(scheduled_wakeup) => {
+                    coalesce_deadline = None;
                     let now = self.clock.now_ms();
                     self.evaluate_once(now).await?;
                 }
                 _ = ticker.tick() => {
+                    coalesce_deadline = None;
                     let now = self.clock.now_ms();
                     self.evaluate_once(now).await?;
                     self.send_heartbeat(now).await?;
@@ -1294,21 +1335,29 @@ impl Daemon {
                 event = self.ws.next_event() => {
                     match event {
                         Ok(event) => {
-                            let is_command = event.command.is_some();
-                            let is_relevant = is_command
-                                || event.entity_id == HEARTBEAT_ENTITY
-                                || decoder::is_input_entity(&event.entity_id);
-                            if !is_relevant {
-                                continue;
-                            }
+                            let immediate = match event_disposition(&event) {
+                                EventDisposition::Ignore => continue,
+                                EventDisposition::Immediate => true,
+                                EventDisposition::Coalesce => false,
+                            };
                             let now = self.clock.now_ms();
                             self.apply_event(event, now);
-                            self.evaluate_once(now).await?;
+                            if immediate {
+                                coalesce_deadline = None;
+                                self.evaluate_once(now).await?;
+                            } else {
+                                coalesce_deadline = arm_coalesce_deadline(
+                                    coalesce_deadline,
+                                    tokio::time::Instant::now(),
+                                );
+                            }
                         }
                         Err(error) => {
                             tracing::warn!(%error, "HA websocket lost; resync required");
                             match self.reconnect().await {
-                                Ok(ReconnectOutcome::Connected) => {}
+                                Ok(ReconnectOutcome::Connected) => {
+                                    coalesce_deadline = None;
+                                }
                                 Ok(ReconnectOutcome::Shutdown) => break,
                                 Err(reconnect_error) => {
                                     tracing::warn!(%reconnect_error, "HA reconnect failed");
@@ -1322,6 +1371,7 @@ impl Daemon {
                     match command {
                         Some(event) => {
                             self.pending_events.push(event);
+                            coalesce_deadline = None;
                             let now = self.clock.now_ms();
                             self.evaluate_once(now).await?;
                         }
@@ -1388,6 +1438,7 @@ impl Daemon {
                     for state in self.states.values() {
                         self.observe_state(state, now);
                     }
+                    self.sync_quota(now).await?;
                     self.evaluate_once(now).await?;
                     return Ok(ReconnectOutcome::Connected);
                 }
@@ -1411,7 +1462,7 @@ impl Daemon {
     }
 
     async fn evaluate_once(&mut self, now_ms: i64) -> Result<()> {
-        self.sync_quota(now_ms).await?;
+        self.sync_quota_if_due(now_ms).await?;
         let snapshot = self.snapshot();
         let previous = self.state.clone();
         let events = std::mem::take(&mut self.pending_events);
@@ -1425,7 +1476,9 @@ impl Daemon {
         self.state = output.state.clone();
 
         for command in &output.commands {
-            self.sync_quota(now_ms).await?;
+            if command.vicare_cost() > 0 {
+                self.sync_quota(now_ms).await?;
+            }
             let record = self
                 .executor
                 .execute_record(command.clone(), &snapshot, now_ms)
@@ -1443,14 +1496,23 @@ impl Daemon {
         Ok(())
     }
 
-    async fn sync_quota(&self, now_ms: i64) -> Result<()> {
+    async fn sync_quota_if_due(&mut self, now_ms: i64) -> Result<()> {
+        if quota_sync_due(self.last_quota_date.as_deref(), now_ms) {
+            self.sync_quota(now_ms).await?;
+        }
+        Ok(())
+    }
+
+    async fn sync_quota(&mut self, now_ms: i64) -> Result<()> {
         let date = paris_date(now_ms);
         let persisted = self
             .store
             .vicare_writes_for_date(&date)
             .await
             .context("read ViCare daily quota")?;
-        self.executor.sync_quota_from_ledger(&date, persisted);
+        self.executor
+            .sync_quota_from_ledger_at(&date, persisted, now_ms);
+        self.last_quota_date = Some(date);
         Ok(())
     }
 
@@ -1572,12 +1634,7 @@ impl Daemon {
         now_ms: i64,
     ) -> Result<()> {
         persist_state(&self.store, &self.state, now_ms).await?;
-        for sample in self
-            .state
-            .temp_samples
-            .iter()
-            .filter(|sample| !previous.temp_samples.contains(sample))
-        {
+        for sample in &output.new_temp_samples {
             self.store
                 .temp_insert(sample.clone())
                 .await
@@ -1775,6 +1832,9 @@ fn json_scalar_string(value: &serde_json::Value) -> Option<String> {
 fn state_map(states: Vec<HaState>) -> BTreeMap<String, HaState> {
     states
         .into_iter()
+        .filter(|state| {
+            decoder::is_input_entity(&state.entity_id) || state.entity_id == HEARTBEAT_ENTITY
+        })
         .map(|state| (state.entity_id.clone(), state))
         .collect()
 }
@@ -3035,6 +3095,90 @@ mod tests {
         )
         .await;
         assert!(failed_cache.is_empty());
+    }
+
+    fn event(entity_id: &str, command: Option<DomainEvent>) -> HaEvent {
+        HaEvent {
+            entity_id: entity_id.to_owned(),
+            old_state: None,
+            new_state: None,
+            command,
+        }
+    }
+
+    #[test]
+    fn lot3_event_disposition_separates_coalesced_and_immediate_evaluations() {
+        assert_eq!(
+            event_disposition(&event("light.salon", None)),
+            EventDisposition::Ignore
+        );
+        assert_eq!(
+            event_disposition(&event("sensor.thermo_1_temperature", None)),
+            EventDisposition::Coalesce
+        );
+        assert_eq!(
+            event_disposition(&event(HEARTBEAT_ENTITY, None)),
+            EventDisposition::Immediate
+        );
+        assert_eq!(
+            event_disposition(&event("hestia_command", Some(DomainEvent::EcsBoost1h))),
+            EventDisposition::Immediate
+        );
+    }
+
+    #[test]
+    fn lot3_coalesce_deadline_is_set_once_for_a_burst() {
+        let start = tokio::time::Instant::now();
+        let first = arm_coalesce_deadline(None, start);
+        assert_eq!(first, Some(start + Duration::from_millis(150)));
+
+        let later = arm_coalesce_deadline(first, start + Duration::from_millis(75));
+        assert_eq!(later, first, "a burst must not extend the latency cap");
+    }
+
+    #[test]
+    fn lot3_quota_sync_due_tracks_the_paris_date() {
+        let before = paris_ms("2026-03-28", "23:30:00");
+        let after = paris_ms("2026-03-29", "00:30:00");
+        assert!(quota_sync_due(None, before));
+        assert!(!quota_sync_due(Some("2026-03-28"), before));
+        assert!(quota_sync_due(Some("2026-03-28"), after));
+        assert!(!quota_sync_due(Some("2026-03-29"), after));
+    }
+
+    #[test]
+    fn lot3_state_map_keeps_only_inputs_and_the_heartbeat() {
+        let entity_ids = [
+            "sensor.thermo_1_temperature",
+            "binary_sensor.vitrocrossal_300_cu3a_burner",
+            "climate.vitrocrossal_300_cu3a_heating",
+            HEARTBEAT_ENTITY,
+            "light.salon",
+            "sensor.hestia_mode",
+            "timer.hot_water_boost",
+            "binary_sensor.vitrocrossal_300_cu3a_dhw_circulation_pump",
+        ];
+        let states = entity_ids
+            .into_iter()
+            .map(|entity_id| HaState {
+                entity_id: entity_id.to_owned(),
+                state: "0".to_owned(),
+                attributes: Default::default(),
+            })
+            .collect();
+
+        let mapped = state_map(states);
+        let retained: BTreeSet<_> = mapped.keys().map(String::as_str).collect();
+
+        assert_eq!(
+            retained,
+            BTreeSet::from([
+                "sensor.thermo_1_temperature",
+                "binary_sensor.vitrocrossal_300_cu3a_burner",
+                "climate.vitrocrossal_300_cu3a_heating",
+                HEARTBEAT_ENTITY,
+            ])
+        );
     }
 
     #[test]

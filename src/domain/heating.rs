@@ -10,8 +10,7 @@ use crate::domain::types::{
     AbsenceTier, Alert, Command, CommandAction, Confirmation, ControlDomain, HelperValue,
     SensorReading, SensorValue, Severity, VicareMode,
 };
-use chrono::{DateTime, Timelike};
-use chrono_tz::Europe::Paris;
+use chrono::Timelike;
 
 const HYSTERESIS_C: f64 = 0.4;
 const FROST_THRESHOLD_C: f64 = 8.0;
@@ -163,19 +162,6 @@ fn valid_copy<T: Copy>(reading: &SensorReading<T>) -> Option<T> {
     }
 }
 
-/// Return only finite numeric measurements.  All non-Valid variants, including
-/// ParseError, remain unavailable rather than becoming zero.
-fn numeric(reading: &SensorReading<f64>) -> Option<f64> {
-    match reading {
-        SensorReading::Valid(value) if value.is_finite() => Some(*value),
-        SensorReading::Valid(_) => None,
-        SensorReading::Unavailable
-        | SensorReading::Unknown
-        | SensorReading::NullAttribute
-        | SensorReading::ParseError(_) => None,
-    }
-}
-
 fn elapsed_ms(now_ms: i64, since_ms: i64) -> Option<i64> {
     now_ms.checked_sub(since_ms).filter(|elapsed| *elapsed >= 0)
 }
@@ -190,8 +176,7 @@ fn latest_observed_timestamp(cached: Option<i64>, reading: &SensorReading<i64>) 
 }
 
 fn local_hour(now_ms: i64) -> Option<f64> {
-    let utc = DateTime::from_timestamp_millis(now_ms)?;
-    let local = utc.with_timezone(&Paris);
+    let local = crate::clock::paris_datetime(now_ms).ok()?;
     Some(
         f64::from(local.hour())
             + f64::from(local.minute()) / 60.0
@@ -313,17 +298,17 @@ fn normal_targets(snapshot: &WorldSnapshot, now_ms: i64) -> Targets {
     let hour = local_hour(now_ms);
     let salon = match valid_copy(&snapshot.schedule_salon) {
         Some(true) => match hour {
-            Some(value) if value < 8.0 || value >= 21.5 => numeric(&snapshot.heating_salon_night),
-            Some(value) if value >= 18.0 => numeric(&snapshot.heating_salon_evening),
-            Some(_) => numeric(&snapshot.heating_salon_day),
+            Some(value) if value < 8.0 || value >= 21.5 => snapshot.heating_salon_night.finite(),
+            Some(value) if value >= 18.0 => snapshot.heating_salon_evening.finite(),
+            Some(_) => snapshot.heating_salon_day.finite(),
             None => None,
         },
-        Some(false) => numeric(&snapshot.heating_salon_night),
+        Some(false) => snapshot.heating_salon_night.finite(),
         None => None,
     };
     let bedroom = match valid_copy(&snapshot.schedule_bedroom) {
-        Some(true) => numeric(&snapshot.heating_chambre_sleep),
-        Some(false) => numeric(&snapshot.heating_chambre_eco),
+        Some(true) => snapshot.heating_chambre_sleep.finite(),
+        Some(false) => snapshot.heating_chambre_eco.finite(),
         None => None,
     };
     Targets { salon, bedroom }
@@ -336,12 +321,12 @@ fn targets_for_presence(
 ) -> Targets {
     match tier {
         Some(AbsenceTier::MediumAway) => Targets {
-            salon: numeric(&snapshot.heating_salon_away_short),
-            bedroom: numeric(&snapshot.heating_chambre_eco),
+            salon: snapshot.heating_salon_away_short.finite(),
+            bedroom: snapshot.heating_chambre_eco.finite(),
         },
         Some(AbsenceTier::LongAway) | Some(AbsenceTier::ForcedAway) => Targets {
-            salon: numeric(&snapshot.heating_salon_away),
-            bedroom: numeric(&snapshot.heating_chambre_away),
+            salon: snapshot.heating_salon_away.finite(),
+            bedroom: snapshot.heating_chambre_away.finite(),
         },
         Some(AbsenceTier::Present)
         | Some(AbsenceTier::ShortOuting)
@@ -355,8 +340,8 @@ fn update_sensor_loss(
     state: &mut EngineState,
     now_ms: i64,
 ) -> SensorLossContext {
-    let salon_lost = numeric(&snapshot.salon_temperature).is_none();
-    let bedroom_lost = numeric(&snapshot.bedroom_temperature).is_none();
+    let salon_lost = snapshot.salon_temperature.finite().is_none();
+    let bedroom_lost = snapshot.bedroom_temperature.finite().is_none();
     update_loss_timestamp(salon_lost, &mut state.salon_sensor_loss_since_ms, now_ms);
     update_loss_timestamp(
         bedroom_lost,
@@ -451,7 +436,10 @@ fn update_dhw_and_check_post_hot(
     if charging != Some(false) {
         return false;
     }
-    let supply_hot = numeric(&snapshot.supply_temperature).is_some_and(|value| value > 50.0);
+    let supply_hot = snapshot
+        .supply_temperature
+        .finite()
+        .is_some_and(|value| value > 50.0);
     supply_hot
         && state
             .ecs_last_charge_off_ms
@@ -466,8 +454,8 @@ fn calculate_demands(
     aeration_chambre_active: bool,
     aeration_salon_active: bool,
 ) -> RoomDemands {
-    let salon_temperature = numeric(&snapshot.salon_temperature);
-    let bedroom_temperature = numeric(&snapshot.bedroom_temperature);
+    let salon_temperature = snapshot.salon_temperature.finite();
+    let bedroom_temperature = snapshot.bedroom_temperature.finite();
     let (salon, salon_frost) = room_demand(
         salon_temperature,
         targets.salon,
@@ -535,12 +523,12 @@ fn desired_mode(
     // A missing target on a readable room prevents a safe conclusion that the
     // house needs no heat.  A lost room is intentionally excluded: the other
     // room must continue to regulate during single-sensor degradation.
-    let salon_lost = numeric(&snapshot.salon_temperature).is_none();
-    let bedroom_lost = numeric(&snapshot.bedroom_temperature).is_none();
+    let salon_lost = snapshot.salon_temperature.finite().is_none();
+    let bedroom_lost = snapshot.bedroom_temperature.finite().is_none();
     let salon_known =
-        salon_lost || (numeric(&snapshot.salon_temperature).is_some() && targets.salon.is_some());
+        salon_lost || (snapshot.salon_temperature.finite().is_some() && targets.salon.is_some());
     let bedroom_known = bedroom_lost
-        || (numeric(&snapshot.bedroom_temperature).is_some() && targets.bedroom.is_some());
+        || (snapshot.bedroom_temperature.finite().is_some() && targets.bedroom.is_some());
     if salon_known && bedroom_known {
         Some(VicareMode::Dhw)
     } else {
@@ -578,7 +566,7 @@ fn calculate_vicare_target(
             None if demands.frost => VICARE_FLOOR_C,
             None => return None,
         };
-        let salon_temperature = numeric(&snapshot.salon_temperature);
+        let salon_temperature = snapshot.salon_temperature.finite();
         let deficit = match (targets.salon, salon_temperature) {
             (Some(target), Some(measured)) => Some(target - measured),
             (Some(_), None) | (None, Some(_)) | (None, None) => None,
@@ -605,7 +593,7 @@ fn calculate_vicare_target(
             | Some(AbsenceTier::ForcedAway) => targets.salon,
             Some(AbsenceTier::Present)
             | Some(AbsenceTier::ShortOuting)
-            | Some(AbsenceTier::PreheatingReturn) => numeric(&snapshot.heating_salon_night),
+            | Some(AbsenceTier::PreheatingReturn) => snapshot.heating_salon_night.finite(),
             None => targets.salon,
         }
     };
@@ -754,7 +742,7 @@ fn build_commands(
     // Mode and mirror safety writes are independent of target telemetry.
     // Only target synchronization requires a Valid, finite current target.
     if let (Some(desired_target), Some(current_target)) =
-        (vicare_target, numeric(&snapshot.vicare_temperature))
+        (vicare_target, snapshot.vicare_temperature.finite())
     {
         if (desired_target - current_target).abs() > TARGET_EPSILON_C {
             let mut command = Command::new(

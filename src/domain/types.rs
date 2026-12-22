@@ -62,6 +62,20 @@ impl<T: Copy> SensorReading<T> {
     }
 }
 
+impl SensorReading<f64> {
+    /// Return a copied measurement only when it is both valid and finite.
+    pub fn finite(&self) -> Option<f64> {
+        match self {
+            Self::Valid(value) if value.is_finite() => Some(*value),
+            Self::Valid(_)
+            | Self::Unavailable
+            | Self::Unknown
+            | Self::NullAttribute
+            | Self::ParseError(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlDomain {
@@ -566,4 +580,25 @@ pub struct ShadowDiff {
     pub ha_live_value: Option<String>,
     pub diverged: bool,
     pub reason: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SensorReading;
+
+    #[test]
+    fn lot3_finite_reading_rejects_every_non_finite_or_invalid_variant() {
+        assert_eq!(SensorReading::Valid(1.25).finite(), Some(1.25));
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(SensorReading::Valid(value).finite(), None);
+        }
+        for reading in [
+            SensorReading::Unavailable,
+            SensorReading::Unknown,
+            SensorReading::NullAttribute,
+            SensorReading::ParseError("bad number".to_owned()),
+        ] {
+            assert_eq!(reading.finite(), None);
+        }
+    }
 }
