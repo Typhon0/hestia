@@ -1,7 +1,7 @@
 # hestia — démon de régulation chauffage local (`hestiad`)
 
 Démon **Rust** autonome qui remplace ~3 100 lignes d'automations YAML Home
-Assistant pour piloter une chaudière **Viessmann Vitocrossal 200** (codage
+Assistant pour piloter une chaudière **Viessmann Vitocrossal 300 CU3A** (codage
 physique verrouillé **C5:48**), un robinet thermostatique Zigbee de chambre et
 l'eau chaude sanitaire (ECS), en garantissant **un seul écrivain** par entité
 matérielle et une sûreté de fonctionnement prioritaire.

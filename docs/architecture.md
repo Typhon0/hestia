@@ -1,7 +1,7 @@
 # Architecture de `hestiad`
 
 Démon Rust mono-processus déployé sur un **LXC Proxmox dédié** sous **systemd**,
-pilotant une chaudière Viessmann Vitocrossal 200 dont le codage physique est
+pilotant une chaudière Viessmann Vitocrossal 300 CU3A dont le codage physique est
 **verrouillé à C5:48** (voir [domain-rules.md](domain-rules.md) §0).
 Trois canaux, trois responsabilités strictement séparées :
 
