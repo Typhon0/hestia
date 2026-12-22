@@ -12,7 +12,8 @@ use crate::domain::types::{
 use crate::ha::{CommandTransport, ConnectionState, ServiceRequest, TransportError};
 use crate::notify::Notify;
 use async_trait::async_trait;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, LocalResult, NaiveDateTime, SecondsFormat, TimeZone, Utc};
+use chrono_tz::Europe::Paris;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -24,6 +25,8 @@ pub const IN_FLIGHT_TTL_MIN_S: u64 = 90;
 pub const IN_FLIGHT_TTL_MAX_S: u64 = 120;
 pub const QUOTA_WARNING_THRESHOLD: u32 = 100;
 pub const QUOTA_CRITICAL_INTERVAL_MS: i64 = 3_600_000;
+/// Maximum number of in-memory execution records retained for observability.
+pub const MAX_ACTION_LOG_LEN: usize = 256;
 
 pub const VICARE_TARGET_ENTITY: &str = "number.vitrocrossal_300_cu3a_normal_temperature";
 pub const VICARE_CLIMATE_ENTITY: &str = "climate.vitrocrossal_300_cu3a_heating";
@@ -162,15 +165,37 @@ impl ExpectedValue {
                 }
             }
         }
-        if let Some(expected) = self.timestamp_ms {
+        if let Some(expected_ms) = self.timestamp_ms {
+            // Compare at 1-second granularity: `input_datetime.set_datetime`
+            // now sends integer Unix epoch seconds, and HA echoes back either
+            // numeric epoch seconds, RFC3339, or a naive Europe/Paris string.
+            let expected_s = expected_ms.div_euclid(1_000);
             if let Ok(actual) = observed.parse::<i64>() {
-                if actual == expected {
+                if actual == expected_s {
                     return true;
                 }
             }
             if let Ok(actual) = DateTime::parse_from_rfc3339(observed) {
-                if actual.timestamp_millis() == expected {
+                if actual.timestamp() == expected_s {
                     return true;
+                }
+            }
+            for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+                let Ok(naive) = NaiveDateTime::parse_from_str(observed, format) else {
+                    continue;
+                };
+                match Paris.from_local_datetime(&naive) {
+                    LocalResult::Single(dt) => {
+                        if dt.timestamp() == expected_s {
+                            return true;
+                        }
+                    }
+                    LocalResult::Ambiguous(first, second) => {
+                        if first.timestamp() == expected_s || second.timestamp() == expected_s {
+                            return true;
+                        }
+                    }
+                    LocalResult::None => {}
                 }
             }
         }
@@ -231,7 +256,7 @@ pub struct Executor {
     vicare_target_service: String,
     vicare_target_entity: Option<String>,
     state: Mutex<ExecutorState>,
-    action_log: Mutex<Vec<ExecutionRecord>>,
+    action_log: Mutex<VecDeque<ExecutionRecord>>,
 }
 
 impl fmt::Debug for Executor {
@@ -270,7 +295,7 @@ impl Executor {
             vicare_target_service: "number".to_owned(),
             vicare_target_entity: None,
             state: Mutex::new(ExecutorState::default()),
-            action_log: Mutex::new(Vec::new()),
+            action_log: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -542,9 +567,26 @@ impl Executor {
         }
     }
 
+    /// Pure read of the billable ViCare writes recorded for `paris_date`.
+    /// Never mutates `state.quota` and never depends on `last_now_ms`, so it
+    /// is safe to call before the first observation or command.
+    pub fn quota_for_date(&self, paris_date: &str) -> u32 {
+        let state = lock_mutex(&self.state);
+        if state.quota.date == paris_date {
+            state.quota.used
+        } else {
+            0
+        }
+    }
+
     /// Number of billable ViCare writes recorded for the current Paris date.
     pub fn quota(&self) -> u32 {
         let mut state = lock_mutex(&self.state);
+        if state.last_now_ms == 0 {
+            // No clock sample yet; never reset against the epoch date, which
+            // would wipe a quota synced from the durable ledger.
+            return state.quota.used;
+        }
         let now_ms = state.last_now_ms;
         state.quota.reset_for(&paris_date(now_ms));
         state.quota.used
@@ -555,7 +597,7 @@ impl Executor {
     }
 
     pub fn action_log(&self) -> Vec<ExecutionRecord> {
-        lock_mutex(&self.action_log).clone()
+        lock_mutex(&self.action_log).iter().cloned().collect()
     }
 
     pub fn records(&self) -> Vec<ExecutionRecord> {
@@ -567,11 +609,15 @@ impl Executor {
     }
 
     pub fn last_action(&self) -> Option<ExecutionRecord> {
-        lock_mutex(&self.action_log).last().cloned()
+        lock_mutex(&self.action_log).back().cloned()
     }
 
     fn finish(&self, record: ExecutionRecord) -> ExecutionRecord {
-        lock_mutex(&self.action_log).push(record.clone());
+        let mut log = lock_mutex(&self.action_log);
+        if log.len() >= MAX_ACTION_LOG_LEN {
+            log.pop_front();
+        }
+        log.push_back(record.clone());
         record
     }
 
@@ -719,7 +765,7 @@ impl Executor {
                 "input_datetime",
                 "set_datetime",
                 HEARTBEAT_ENTITY,
-                json!({ "datetime": format_timestamp(now_ms)? }),
+                json!({ "timestamp": now_ms.div_euclid(1_000) }),
             )),
         }
     }
@@ -1025,7 +1071,7 @@ fn helper_request(entity_id: &str, value: &HelperValue) -> Result<ServiceRequest
             "input_datetime",
             "set_datetime",
             entity_id,
-            json!({ "datetime": format_timestamp(*value)? }),
+            json!({ "timestamp": value.div_euclid(1_000) }),
         )),
         HelperValue::Text(value) => Ok(ServiceRequest::new(
             "input_text",
@@ -1721,5 +1767,159 @@ mod tests {
         assert_eq!(Outcome::Timeout.as_str(), "timeout");
         assert_eq!(Outcome::SkippedQuota.as_str(), "skipped_quota");
         assert_eq!(Outcome::SuspendedWatchdog.as_str(), "suspended_watchdog");
+    }
+
+    // --- Lot A regression tests ---
+
+    #[tokio::test]
+    async fn lot_a_heartbeat_and_helper_timestamp_use_unix_epoch_seconds() {
+        let ws = Arc::new(FakeTransport::new());
+        let executor = make_executor(all_domains(), 200, 105, &ws, None);
+        let expected_s = NOW.div_euclid(1_000);
+
+        assert_eq!(
+            executor
+                .execute(command(CommandAction::Heartbeat), &snapshot(), NOW)
+                .await,
+            Outcome::Ok
+        );
+        assert_eq!(
+            executor
+                .execute(
+                    command(CommandAction::SetHelper {
+                        entity_id: "input_datetime.vicare_last_mode_change".to_owned(),
+                        value: HelperValue::Timestamp(NOW),
+                    }),
+                    &snapshot(),
+                    NOW + 1,
+                )
+                .await,
+            Outcome::Ok
+        );
+
+        let calls = ws.calls();
+        assert_eq!(calls.len(), 2);
+        for call in &calls {
+            assert_eq!(call.domain, "input_datetime");
+            assert_eq!(call.service, "set_datetime");
+            assert_eq!(
+                call.data,
+                serde_json::json!({ "timestamp": expected_s }),
+                "must send integer Unix epoch seconds, never a `datetime` string"
+            );
+            assert!(call.data.get("datetime").is_none());
+        }
+        assert_eq!(calls[0].entity_id, HEARTBEAT_ENTITY);
+        assert_eq!(calls[1].entity_id, "input_datetime.vicare_last_mode_change");
+    }
+
+    #[test]
+    fn lot_a_expected_value_matches_timestamps_at_one_second_granularity() {
+        // 2026-01-15 12:00:00 Europe/Paris (winter, UTC+1) = 11:00:00 UTC.
+        let winter_ms = Paris
+            .from_local_datetime(
+                &NaiveDateTime::parse_from_str("2026-01-15 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap(),
+            )
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let winter_s = winter_ms.div_euclid(1_000);
+        let expected = ExpectedValue::timestamp(winter_ms);
+
+        // Numeric epoch seconds (HA `timestamp` attribute).
+        assert!(expected.matches(&winter_s.to_string()));
+        // RFC3339 UTC.
+        assert!(expected.matches("2026-01-15T11:00:00+00:00"));
+        assert!(expected.matches("2026-01-15T11:00:00Z"));
+        // Naive Europe/Paris winter (UTC+1), both separators.
+        assert!(expected.matches("2026-01-15 12:00:00"));
+        assert!(expected.matches("2026-01-15T12:00:00"));
+        // Wrong second must not match.
+        assert!(!expected.matches(&(winter_s + 1).to_string()));
+        assert!(!expected.matches("2026-01-15 12:00:01"));
+
+        // 2026-07-15 12:00:00 Europe/Paris (summer, UTC+2) = 10:00:00 UTC.
+        let summer_ms = Paris
+            .from_local_datetime(
+                &NaiveDateTime::parse_from_str("2026-07-15 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap(),
+            )
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let summer_s = summer_ms.div_euclid(1_000);
+        let summer_expected = ExpectedValue::timestamp(summer_ms);
+        assert!(summer_expected.matches(&summer_s.to_string()));
+        assert!(summer_expected.matches("2026-07-15T10:00:00Z"));
+        assert!(summer_expected.matches("2026-07-15 12:00:00"));
+
+        // 2026-10-25 02:30:00 Europe/Paris is ambiguous (autumn DST overlap):
+        // it occurs at both 00:30 UTC (CEST) and 01:30 UTC (CET).
+        let naive_ambiguous =
+            NaiveDateTime::parse_from_str("2026-10-25 02:30:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let (first, second) = match Paris.from_local_datetime(&naive_ambiguous) {
+            LocalResult::Ambiguous(first, second) => (first, second),
+            other => panic!("expected ambiguous local time, got {other:?}"),
+        };
+        // Either occurrence must match when compared at 1-second granularity.
+        let first_expected = ExpectedValue::timestamp(first.timestamp_millis());
+        assert!(first_expected.matches("2026-10-25 02:30:00"));
+        let second_expected = ExpectedValue::timestamp(second.timestamp_millis());
+        assert!(second_expected.matches("2026-10-25 02:30:00"));
+        // Numeric epoch seconds for each occurrence also match.
+        assert!(first_expected.matches(&first.timestamp().to_string()));
+        assert!(second_expected.matches(&second.timestamp().to_string()));
+    }
+
+    #[tokio::test]
+    async fn lot_a_action_log_stays_bounded_and_last_action_is_newest() {
+        let ws = Arc::new(FakeTransport::new());
+        let executor = make_executor(all_domains(), u32::MAX, 105, &ws, None);
+        let total = MAX_ACTION_LOG_LEN + 50;
+        for index in 0..total {
+            let outcome = executor
+                .execute(
+                    target(20.0 + index as f64 * 0.001),
+                    &snapshot(),
+                    NOW + index as i64 * 1_000,
+                )
+                .await;
+            assert_eq!(outcome, Outcome::Ok);
+        }
+        assert_eq!(executor.action_log_len(), MAX_ACTION_LOG_LEN);
+        assert_eq!(executor.action_log().len(), MAX_ACTION_LOG_LEN);
+        let last = executor.last_action().expect("log is non-empty");
+        let newest_ts = NOW + (total - 1) as i64 * 1_000;
+        assert_eq!(
+            last.ts_ms, newest_ts,
+            "last_action must be the newest record"
+        );
+        // The oldest records were evicted.
+        let oldest_retained = executor.action_log().first().unwrap().ts_ms;
+        assert_eq!(oldest_retained, NOW + 50 * 1_000);
+    }
+
+    #[tokio::test]
+    async fn lot_a_quota_for_date_is_pure_and_quota_never_wipes_to_epoch() {
+        let ws = Arc::new(FakeTransport::new());
+        let executor = make_executor(all_domains(), 200, 105, &ws, None);
+        let date = crate::clock::paris_date(NOW);
+
+        // Sync from the durable ledger before any observe() or command, so
+        // last_now_ms is still 0.
+        executor.sync_quota_from_ledger(&date, 41);
+
+        // quota_for_date is a pure read: no mutation, no clock dependency.
+        assert_eq!(executor.quota_for_date(&date), 41);
+        assert_eq!(executor.quota_for_date("1970-01-01"), 0);
+        assert_eq!(executor.quota_for_date("2000-01-01"), 0);
+
+        // quota() must NOT reset against paris_date(0) == "1970-01-01" and
+        // wipe the synced value when last_now_ms == 0.
+        assert_eq!(executor.quota(), 41);
+        assert_eq!(
+            executor.quota_for_date(&date),
+            41,
+            "quota() must not mutate"
+        );
     }
 }

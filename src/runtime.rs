@@ -1195,6 +1195,24 @@ fn quota_sync_due(last_quota_date: Option<&str>, now_ms: i64) -> bool {
     last_quota_date != Some(date.as_str())
 }
 
+/// Return `Some(paris_date)` once the local Europe/Paris wall clock has
+/// reached 03:30 and no purge has been recorded for that calendar date yet.
+/// Pure: no I/O, no mutation; the caller records the date only on success so
+/// a transient store error retries on the next evaluation tick.
+fn should_run_daily_purge(now_ms: i64, last_purge_date: Option<&str>) -> Option<String> {
+    let local = paris_datetime(now_ms).ok()?;
+    let hour = local.hour();
+    let minute = local.minute();
+    if hour < 3 || (hour == 3 && minute < 30) {
+        return None;
+    }
+    let today = local.format("%Y-%m-%d").to_string();
+    if last_purge_date == Some(today.as_str()) {
+        return None;
+    }
+    Some(today)
+}
+
 /// Return true only for the first close notification so it is logged once.
 fn mark_mqtt_commands_closed(mqtt_commands_open: &mut bool) -> bool {
     if !*mqtt_commands_open {
@@ -1221,6 +1239,7 @@ struct Daemon {
     started_at_ms: i64,
     last_published: HashMap<String, SensorValue>,
     last_quota_date: Option<String>,
+    last_purge_date: Option<String>,
     heartbeat_entity_missing_logged: bool,
 }
 
@@ -1286,6 +1305,7 @@ impl Daemon {
             started_at_ms: now,
             last_published: HashMap::new(),
             last_quota_date: None,
+            last_purge_date: None,
             heartbeat_entity_missing_logged: false,
         })
     }
@@ -1463,6 +1483,7 @@ impl Daemon {
 
     async fn evaluate_once(&mut self, now_ms: i64) -> Result<()> {
         self.sync_quota_if_due(now_ms).await?;
+        self.maybe_run_daily_purge(now_ms).await;
         let snapshot = self.snapshot();
         let previous = self.state.clone();
         let events = std::mem::take(&mut self.pending_events);
@@ -1514,6 +1535,31 @@ impl Daemon {
             .sync_quota_from_ledger_at(&date, persisted, now_ms);
         self.last_quota_date = Some(date);
         Ok(())
+    }
+
+    /// Run the daily SQLite retention purge once per Europe/Paris calendar
+    /// date, at or after 03:30 local time. The date is recorded only on
+    /// success so a transient store error retries on the next tick.
+    async fn maybe_run_daily_purge(&mut self, now_ms: i64) {
+        let Some(today) = should_run_daily_purge(now_ms, self.last_purge_date.as_deref()) else {
+            return;
+        };
+        match self.store.purge(now_ms).await {
+            Ok(report) => {
+                tracing::info!(
+                    date = %today,
+                    temp_samples = report.temp_samples,
+                    binary_intervals = report.binary_intervals,
+                    action_log = report.action_log,
+                    shadow_diff_log = report.shadow_diff_log,
+                    "daily SQLite purge completed"
+                );
+                self.last_purge_date = Some(today);
+            }
+            Err(error) => {
+                tracing::warn!(%error, date = %today, "daily SQLite purge failed; will retry");
+            }
+        }
     }
 
     async fn record_action(&self, record: &crate::ha::executor::ExecutionRecord) -> Result<()> {
@@ -1593,7 +1639,9 @@ impl Daemon {
         values.push(
             SensorValue::new(
                 "sensor.hestia_vicare_writes_today",
-                self.executor.quota().to_string(),
+                self.executor
+                    .quota_for_date(&paris_date(now_ms))
+                    .to_string(),
             )
             .with_attribute("paris_date", paris_date(now_ms)),
         );
@@ -1688,7 +1736,7 @@ impl Daemon {
                 "input_datetime",
                 "set_datetime",
                 HEARTBEAT_ENTITY,
-                json!({ "datetime": timestamp.clone() }),
+                json!({ "timestamp": now_ms.div_euclid(1_000) }),
             );
             if let Err(error) = self.ws.call_service(request).await {
                 tracing::warn!(%error, "WS heartbeat failed");
@@ -3144,6 +3192,56 @@ mod tests {
         assert!(!quota_sync_due(Some("2026-03-28"), before));
         assert!(quota_sync_due(Some("2026-03-28"), after));
         assert!(!quota_sync_due(Some("2026-03-29"), after));
+    }
+
+    #[test]
+    fn lot_a_daily_purge_triggers_at_0330_paris_at_most_once_per_date() {
+        // Before 03:30 local: no purge.
+        let before = paris_ms("2026-12-21", "03:29:00");
+        assert_eq!(should_run_daily_purge(before, None), None);
+        let at_0300 = paris_ms("2026-12-21", "03:00:00");
+        assert_eq!(should_run_daily_purge(at_0300, None), None);
+        let midnight = paris_ms("2026-12-21", "00:00:00");
+        assert_eq!(should_run_daily_purge(midnight, None), None);
+
+        // Exactly 03:30 local: triggers.
+        let at_0330 = paris_ms("2026-12-21", "03:30:00");
+        assert_eq!(
+            should_run_daily_purge(at_0330, None),
+            Some("2026-12-21".to_owned())
+        );
+
+        // After 03:30 local: still triggers (e.g. daemon started late).
+        let at_noon = paris_ms("2026-12-21", "12:00:00");
+        assert_eq!(
+            should_run_daily_purge(at_noon, None),
+            Some("2026-12-21".to_owned())
+        );
+        let at_2359 = paris_ms("2026-12-21", "23:59:00");
+        assert_eq!(
+            should_run_daily_purge(at_2359, None),
+            Some("2026-12-21".to_owned())
+        );
+
+        // Already purged today: does not trigger again.
+        assert_eq!(should_run_daily_purge(at_noon, Some("2026-12-21")), None);
+        assert_eq!(should_run_daily_purge(at_2359, Some("2026-12-21")), None);
+
+        // Next calendar date: triggers again.
+        let next_day = paris_ms("2026-12-22", "03:30:00");
+        assert_eq!(
+            should_run_daily_purge(next_day, Some("2026-12-21")),
+            Some("2026-12-22".to_owned())
+        );
+
+        // Summer time (UTC+2): 03:30 CEST = 01:30 UTC.
+        let summer_0330 = paris_ms("2026-07-15", "03:30:00");
+        assert_eq!(
+            should_run_daily_purge(summer_0330, None),
+            Some("2026-07-15".to_owned())
+        );
+        let summer_before = paris_ms("2026-07-15", "03:29:00");
+        assert_eq!(should_run_daily_purge(summer_before, None), None);
     }
 
     #[test]
