@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use chrono_tz::Europe::Paris;
+use futures_util::future::try_join_all;
 use thiserror::Error;
 use url::Url;
 
@@ -196,14 +197,17 @@ impl InfluxClient {
         Ok(parse_influx_csv(&raw))
     }
 
-    /// Fetch every historical series in a stable order so failures identify the
+    /// Fetch every historical series concurrently so failures identify the
     /// exact entity without exposing credentials in logs or error messages.
+    ///
+    /// All seven daily Flux queries run at once via `try_join_all`; the
+    /// per-entity `InfluxError::Series` context is attached inside each
+    /// future, identical to the previous sequential loop.
     pub async fn fetch_backfill_series(
         &self,
         start_paris: NaiveDate,
     ) -> Result<InfluxSeries, InfluxError> {
-        let mut series = InfluxSeries::default();
-        for definition in &SERIES_DEFINITIONS {
+        let fetched = try_join_all(SERIES_DEFINITIONS.iter().map(|definition| async move {
             let values = self
                 .query_series(start_paris, definition)
                 .await
@@ -211,7 +215,12 @@ impl InfluxClient {
                     entity_id: definition.entity_id,
                     source: Box::new(error),
                 })?;
-            match definition.target {
+            Ok((definition.target, values))
+        }))
+        .await?;
+        let mut series = InfluxSeries::default();
+        for (target, values) in fetched {
+            match target {
                 SeriesTarget::EstimatedKwh => series.est_kwh = values,
                 SeriesTarget::GazparKwh => series.gazpar_kwh = values,
                 SeriesTarget::Dju => series.dju = values,
@@ -947,16 +956,28 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut stream).await;
-            assert!(request.contains("Europe/Paris"));
+            // Read every request before answering any of them: all seven
+            // queries are in flight concurrently, and no response is sent
+            // until each request arrived, so try_join_all cannot cancel the
+            // remaining queries early.
+            let mut streams = Vec::new();
+            for _ in 0..SERIES_DEFINITIONS.len() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut stream).await;
+                assert!(request.contains("Europe/Paris"));
+                streams.push(stream);
+            }
             let response = concat!(
                 "HTTP/1.1 302 Found\r\n",
                 "Location: http://127.0.0.1:0/redirected\r\n",
                 "Content-Length: 0\r\n",
                 "Connection: close\r\n\r\n"
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            for mut stream in streams {
+                // The client may already have cancelled this query after the
+                // first 302 surfaced; a failed write is not a test failure.
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
         });
         let client = InfluxClient::new(InfluxConfig {
             url: format!("http://{address}"),
@@ -974,7 +995,14 @@ mod tests {
 
         match &error {
             InfluxError::Series { entity_id, source } => {
-                assert_eq!(*entity_id, "gaz_kwh_jour_effectif");
+                // With concurrent queries any of the seven series can surface
+                // first; every one of them must preserve the HTTP 302.
+                assert!(
+                    SERIES_DEFINITIONS
+                        .iter()
+                        .any(|definition| definition.entity_id == *entity_id),
+                    "unexpected series context: {entity_id}"
+                );
                 assert!(matches!(source.as_ref(), InfluxError::Http(302)));
             }
             other => panic!("unexpected error kind: {other:?}"),
@@ -1032,6 +1060,68 @@ mod tests {
             .unwrap();
         server.await.unwrap();
 
+        let expected = date("2026-12-20");
+        assert_eq!(series.est_kwh.get(&expected), Some(&1.0));
+        assert_eq!(series.gazpar_kwh.get(&expected), Some(&2.0));
+        assert_eq!(series.dju.get(&expected), Some(&3.0));
+        assert_eq!(series.outside_c.get(&expected), Some(&4.0));
+        assert_eq!(series.starts.get(&expected), Some(&5.0));
+        assert_eq!(series.total_hours.get(&expected), Some(&6.0));
+        assert_eq!(series.dhw_hours.get(&expected), Some(&7.0));
+    }
+
+    #[tokio::test]
+    async fn lot_c_backfill_fetches_all_seven_series_concurrently() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = TcpListener::from_std(listener).unwrap();
+        let server = tokio::spawn(async move {
+            // Read ALL seven requests before writing ANY response: a
+            // sequential client would deadlock here (it waits for response 1
+            // before sending request 2), so completing proves try_join_all
+            // ran the queries concurrently.
+            let mut pending = Vec::new();
+            for _ in 0..SERIES_DEFINITIONS.len() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut stream).await;
+                let lowercase = request.to_ascii_lowercase();
+                assert!(lowercase.contains("authorization: token test-token\r\n"));
+                assert!(request.contains("Europe/Paris"));
+                let index = SERIES_DEFINITIONS
+                    .iter()
+                    .position(|definition| {
+                        request
+                            .contains(&format!("r[\"entity_id\"] == \"{}\"", definition.entity_id))
+                    })
+                    .unwrap();
+                pending.push((stream, index));
+            }
+            let mut seen: Vec<usize> = pending.iter().map(|(_, index)| *index).collect();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..SERIES_DEFINITIONS.len()).collect::<Vec<_>>());
+            for (mut stream, index) in pending {
+                write_csv(&mut stream, index + 1).await;
+            }
+        });
+        let client = InfluxClient::new(InfluxConfig {
+            url: format!("http://{address}"),
+            org: "homeassistant".to_owned(),
+            bucket: "heating".to_owned(),
+            token: "test-token".to_owned(),
+        })
+        .unwrap();
+
+        let series = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.fetch_backfill_series(date("2026-12-01")),
+        )
+        .await
+        .expect("backfill deadlocked: the seven Flux queries did not run concurrently")
+        .unwrap();
+        server.await.unwrap();
+
+        // Identical series to the sequential fetch.
         let expected = date("2026-12-20");
         assert_eq!(series.est_kwh.get(&expected), Some(&1.0));
         assert_eq!(series.gazpar_kwh.get(&expected), Some(&2.0));

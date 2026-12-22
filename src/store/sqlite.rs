@@ -133,8 +133,8 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Open (or create) a file database, or an in-memory database when
     /// `path` is exactly `":memory:"`. Applies the connection pragmas
-    /// (`foreign_keys=ON`, `busy_timeout=5000`, `journal_mode=WAL` for files)
-    /// and runs pending migrations.
+    /// (`foreign_keys=ON`, `busy_timeout=5000`, `journal_mode=WAL` and
+    /// `synchronous=NORMAL` for files) and runs pending migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
         if path == Path::new(":memory:") {
@@ -188,6 +188,11 @@ impl SqliteStore {
             if !mode.eq_ignore_ascii_case("wal") {
                 return Err(StoreError::WalUnavailable(mode));
             }
+            // Lot C (Q3): set after journal_mode=WAL, which resets
+            // `synchronous` to FULL. WAL already keeps the database
+            // consistent across a power loss; NORMAL only relaxes how soon
+            // the last committed transactions reach the disk.
+            conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
         }
         let store = Self {
             conn,

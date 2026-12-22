@@ -1449,8 +1449,8 @@ impl Daemon {
     }
 
     fn snapshot(&self) -> WorldSnapshot {
-        let states: Vec<HaState> = self.states.values().cloned().collect();
-        decoder::snapshot_from_states(&states)
+        // Zero-clone `O(log N)` lookups straight from the state cache.
+        decoder::snapshot_from_state_map(&self.states)
     }
 
     async fn event_loop(&mut self) -> Result<()> {

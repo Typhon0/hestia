@@ -556,7 +556,9 @@ fn parse_states_result(value: &Value) -> Result<Vec<HaState>, TransportError> {
     })
 }
 
-fn parse_state_event(value: &Value) -> Result<HaEvent, TransportError> {
+/// Extract the entity id and data object of a `state_changed` event, before
+/// any state decoding happens.
+fn state_event_data(value: &Value) -> Result<(&str, &Map<String, Value>), TransportError> {
     let event = match value.get("event") {
         Some(event) => event,
         None => value,
@@ -582,6 +584,37 @@ fn parse_state_event(value: &Value) -> Result<HaEvent, TransportError> {
             ))
         }
     };
+    Ok((entity_id, data))
+}
+
+/// Parse a `state_changed` event, dropping non-Hestia entities BEFORE
+/// `decode_state` runs.
+///
+/// The whitelist check happens on the raw `entity_id` string, so the >95% of
+/// Home Assistant entities the daemon never consumes cost one string
+/// comparison each: no `HaState` allocation, no attribute JSON clones.
+/// Protocol errors (wrong event type, missing entity id) still surface.
+fn parse_state_event(value: &Value) -> Result<Option<HaEvent>, TransportError> {
+    let (entity_id, data) = state_event_data(value)?;
+    if !crate::ha::decoder::is_input_entity(entity_id)
+        && entity_id != super::executor::HEARTBEAT_ENTITY
+    {
+        return Ok(None);
+    }
+    decode_state_event(entity_id, data).map(Some)
+}
+
+/// Unfiltered variant kept for the decoder-strictness unit tests.
+#[cfg(test)]
+fn parse_state_event_unfiltered(value: &Value) -> Result<HaEvent, TransportError> {
+    let (entity_id, data) = state_event_data(value)?;
+    decode_state_event(entity_id, data)
+}
+
+fn decode_state_event(
+    entity_id: &str,
+    data: &Map<String, Value>,
+) -> Result<HaEvent, TransportError> {
     let old_state = parse_optional_state(data.get("old_state"))?;
     let new_state = parse_optional_state(data.get("new_state"))?;
     Ok(HaEvent {
@@ -626,11 +659,11 @@ fn parse_command_event(value: &Value) -> Result<HaEvent, TransportError> {
     })
 }
 
-fn parse_event(value: &Value) -> Result<HaEvent, TransportError> {
+fn parse_event(value: &Value) -> Result<Option<HaEvent>, TransportError> {
     let event = value.get("event").unwrap_or(value);
     match event.get("event_type").and_then(Value::as_str) {
         Some("state_changed") => parse_state_event(value),
-        Some("hestia_command") => parse_command_event(value),
+        Some("hestia_command") => parse_command_event(value).map(Some),
         _ => Err(TransportError::InvalidResponse(
             "unsupported Home Assistant event type".to_owned(),
         )),
@@ -690,11 +723,13 @@ fn decode_result(value: &Value) -> Result<Value, TransportError> {
 
 /// Whether a decoded event may enter the broadcast channel.
 ///
-/// Non-Hestia `state_changed` events are dropped here, inside the reader, so
-/// a busy HA instance can never fill the 2,048-slot broadcast channel with
-/// entities the daemon does not consume. `hestia_command` events and the WS
-/// heartbeat helper always pass. Filtering of the daemon's own published
-/// entities is mode-specific and happens in the runtime (see
+/// Non-Hestia `state_changed` events are dropped even earlier, inside
+/// [`parse_state_event`] before `decode_state` runs; this check keeps the
+/// whitelist explicit at the broadcast boundary so a busy HA instance can
+/// never fill the 2,048-slot broadcast channel with entities the daemon does
+/// not consume. `hestia_command` events and the WS heartbeat helper always
+/// pass. Filtering of the daemon's own published entities is mode-specific
+/// and happens in the runtime (see
 /// [`crate::ha::decoder::is_input_entity_for_mode`]); the reader keeps the
 /// plain whitelist so live shadow parity still works.
 fn event_is_relevant(event: &HaEvent) -> bool {
@@ -705,11 +740,13 @@ fn event_is_relevant(event: &HaEvent) -> bool {
 
 fn dispatch_event(events: &broadcast::Sender<EventEnvelope>, value: &Value) {
     match parse_event(value) {
-        Ok(event) => {
+        Ok(Some(event)) => {
             if event_is_relevant(&event) {
                 let _ = events.send(Ok(event));
             }
         }
+        // Non-Hestia entities were already dropped before decode_state ran.
+        Ok(None) => {}
         // Parse failures still reach the runtime: a malformed frame from HA
         // indicates a protocol problem, not an irrelevant entity.
         Err(error) => {
@@ -812,9 +849,14 @@ async fn run_connection<W, R>(
     let mut reader = reader;
     let mut pending: HashMap<u64, Pending> = HashMap::new();
     let mut lifecycle = ActorLifecycle::new(state, events);
-    let mut last_read = Instant::now();
     let mut ping_timer = time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     let mut sweep_timer = time::interval(PENDING_SWEEP_INTERVAL);
+    // One pinned sleep for the whole connection instead of recreating a
+    // `time::timeout` around every `reader.next()`: it is reset to
+    // `now + READ_TIMEOUT` whenever a frame arrives, which keeps the exact
+    // same deadline semantics without a fresh timer per loop iteration.
+    let read_timeout = time::sleep(READ_TIMEOUT);
+    tokio::pin!(read_timeout);
     ping_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     sweep_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -863,22 +905,18 @@ async fn run_connection<W, R>(
                     }
                 }
             }
-            incoming = time::timeout(
-                READ_TIMEOUT.saturating_sub(last_read.elapsed()),
-                reader.next(),
-            ) => {
-                let incoming = match incoming {
-                    Ok(incoming) => incoming,
-                    Err(_) => {
-                        lifecycle.terminal = Some(TransportError::Timeout(
-                            "websocket read exceeded 75s".to_owned(),
-                        ));
-                        break 'connection;
-                    }
-                };
+            _ = &mut read_timeout => {
+                lifecycle.terminal = Some(TransportError::Timeout(
+                    "websocket read exceeded 75s".to_owned(),
+                ));
+                break 'connection;
+            }
+            incoming = reader.next() => {
                 match incoming {
                     Some(Ok(message)) => {
-                        last_read = Instant::now();
+                        // Any inbound frame proves the link is alive: push the
+                        // read deadline out by a full READ_TIMEOUT.
+                        read_timeout.as_mut().reset(Instant::now() + READ_TIMEOUT);
                         match message {
                             Message::Text(text) => {
                                 match parse_json_text(&text) {
@@ -939,7 +977,10 @@ async fn run_connection<W, R>(
                     break 'connection;
                 }
             }
-            _ = sweep_timer.tick() => {
+            // Only poll the sweep timer while requests are in flight: an idle
+            // connection must not wake up every 250 ms just to find an empty
+            // pending map.
+            _ = sweep_timer.tick(), if !pending.is_empty() => {
                 expire_pending(&mut pending);
             }
         }
@@ -1131,7 +1172,8 @@ mod tests {
                     "data": {"action": action}
                 }
             }))
-            .unwrap();
+            .unwrap()
+            .expect("hestia_command events always parse to an event");
             assert_eq!(event.command, Some(expected));
             assert!(event.new_state.is_none());
         }
@@ -1184,7 +1226,7 @@ mod tests {
 
     #[test]
     fn event_parser_accepts_null_states_and_rejects_missing_entity() {
-        let event = parse_state_event(&json!({
+        let event = parse_state_event_unfiltered(&json!({
             "id": 7,
             "type": "event",
             "event": {
@@ -1201,7 +1243,7 @@ mod tests {
         assert!(event.old_state.is_none());
         assert!(event.new_state.is_none());
 
-        assert!(parse_state_event(&json!({
+        assert!(parse_state_event_unfiltered(&json!({
             "type": "event",
             "event": {"event_type": "state_changed", "data": {}}
         }))
@@ -1225,7 +1267,7 @@ mod tests {
                 }
             }
         });
-        let event = parse_state_event(&valid).unwrap();
+        let event = parse_state_event_unfiltered(&valid).unwrap();
         assert_eq!(event.new_state.unwrap().state, "12.5");
 
         let malformed = json!({
@@ -1239,7 +1281,7 @@ mod tests {
                 }
             }
         });
-        assert!(parse_state_event(&malformed).is_err());
+        assert!(parse_state_event_unfiltered(&malformed).is_err());
 
         let missing_old_state = json!({
             "type": "event",
@@ -1248,7 +1290,7 @@ mod tests {
                 "data": {"entity_id": "sensor.outside", "new_state": null}
             }
         });
-        assert!(parse_state_event(&missing_old_state).is_err());
+        assert!(parse_state_event_unfiltered(&missing_old_state).is_err());
     }
 
     #[test]
@@ -1346,22 +1388,33 @@ mod tests {
             "sensor.gaz_kwh_hier",
             "sensor.consigne_chauffage_salon",
         ] {
-            let event = parse_event(&state_changed(relevant)).unwrap();
+            let event = parse_event(&state_changed(relevant))
+                .unwrap()
+                .unwrap_or_else(|| panic!("reader must keep {relevant}"));
             assert!(event_is_relevant(&event), "reader must keep {relevant}");
         }
         for irrelevant in ["light.salon", "sensor.unrelated", "media_player.tv"] {
-            let event = parse_event(&state_changed(irrelevant)).unwrap();
+            // Dropped at parse time, before decode_state runs (Lot C).
             assert!(
-                !event_is_relevant(&event),
+                parse_event(&state_changed(irrelevant)).unwrap().is_none(),
                 "reader must drop {irrelevant} before the broadcast channel"
             );
+            // The broadcast-boundary whitelist agrees.
+            let event = HaEvent {
+                entity_id: irrelevant.to_owned(),
+                old_state: None,
+                new_state: None,
+                command: None,
+            };
+            assert!(!event_is_relevant(&event));
         }
         // hestia_command events always pass.
         let command = parse_event(&json!({
             "type": "event",
             "event": {"event_type": "hestia_command", "data": {"action": "ecs_boost_1h"}}
         }))
-        .unwrap();
+        .unwrap()
+        .expect("hestia_command events always parse to an event");
         assert!(event_is_relevant(&command));
     }
 
@@ -1404,6 +1457,92 @@ mod tests {
             Ok(Err(_)) => {}
             other => panic!("expected a parse error envelope, got {other:?}"),
         }
+    }
+
+    // --- Lot C ---
+
+    #[test]
+    fn lot_c_state_changed_is_dropped_before_state_decoding() {
+        // A malformed state payload would fail decode_state; an irrelevant
+        // entity must be dropped before that decode ever runs.
+        let malformed_irrelevant = json!({
+            "type": "event",
+            "event": {
+                "event_type": "state_changed",
+                "data": {
+                    "entity_id": "light.salon",
+                    "old_state": null,
+                    "new_state": {"entity_id": "light.salon", "state": "on"}
+                }
+            }
+        });
+        assert!(
+            matches!(parse_state_event(&malformed_irrelevant), Ok(None)),
+            "irrelevant entity must be dropped before decode_state"
+        );
+
+        // The same malformed payload on a Hestia input still fails loudly.
+        let malformed_relevant = json!({
+            "type": "event",
+            "event": {
+                "event_type": "state_changed",
+                "data": {
+                    "entity_id": "sensor.thermo_1_temperature",
+                    "old_state": null,
+                    "new_state": {"entity_id": "sensor.thermo_1_temperature", "state": "18.5"}
+                }
+            }
+        });
+        assert!(parse_state_event(&malformed_relevant).is_err());
+
+        // Relevant input entities and the WS heartbeat helper still decode.
+        for entity_id in [
+            "sensor.thermo_1_temperature",
+            "input_datetime.hestia_heartbeat",
+        ] {
+            let event = parse_state_event(&json!({
+                "type": "event",
+                "event": {
+                    "event_type": "state_changed",
+                    "data": {
+                        "entity_id": entity_id,
+                        "old_state": null,
+                        "new_state": {
+                            "entity_id": entity_id,
+                            "state": "18.5",
+                            "attributes": {}
+                        }
+                    }
+                }
+            }))
+            .unwrap()
+            .unwrap_or_else(|| panic!("{entity_id} must pass the reader filter"));
+            assert_eq!(event.entity_id, entity_id);
+            assert_eq!(event.new_state.unwrap().state, "18.5");
+        }
+
+        // Blacklisted entities are not inputs either.
+        assert!(matches!(
+            parse_state_event(&json!({
+                "type": "event",
+                "event": {
+                    "event_type": "state_changed",
+                    "data": {
+                        "entity_id": "binary_sensor.vitrocrossal_300_cu3a_dhw_circulation_pump",
+                        "old_state": null,
+                        "new_state": null
+                    }
+                }
+            })),
+            Ok(None)
+        ));
+
+        // Protocol errors survive the early drop.
+        assert!(parse_state_event(&json!({
+            "type": "event",
+            "event": {"event_type": "state_changed", "data": {}}
+        }))
+        .is_err());
     }
 
     #[tokio::test]

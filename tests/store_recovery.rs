@@ -142,7 +142,7 @@ fn newer_schema_version_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// Pragmas: WAL, foreign keys, busy timeout
+// Pragmas: WAL, foreign keys, busy timeout, synchronous
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -166,6 +166,15 @@ fn wal_foreign_keys_and_busy_timeout_on_file_database() {
         .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
         .unwrap();
     assert_eq!(busy_timeout, 5_000);
+    // Lot C (Q3): file-backed WAL databases run at synchronous=NORMAL (1).
+    let synchronous: i64 = store
+        .connection()
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        synchronous, 1,
+        "expected synchronous=NORMAL on a file-backed WAL database"
+    );
 
     // A write in WAL mode creates the -wal sidecar next to the database.
     store.kv_set("k", "v", 1).unwrap();
@@ -222,6 +231,13 @@ fn in_memory_database_is_supported() {
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .unwrap();
     assert_eq!(mode, "memory");
+    // synchronous=NORMAL is a file-backed WAL setting only; in-memory
+    // databases keep the SQLite default (FULL = 2).
+    let synchronous: i64 = store
+        .connection()
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(synchronous, 2);
     store.kv_set("k", "v", 1).unwrap();
     assert_eq!(store.kv_get("k").unwrap(), Some("v".to_owned()));
 

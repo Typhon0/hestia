@@ -4,6 +4,8 @@
 //! particular, no missing, unavailable, null, or malformed value is converted
 //! into a numeric or boolean default.
 
+use std::collections::BTreeMap;
+
 use crate::domain::model::WorldSnapshot;
 use crate::domain::types::{GazparDay, SensorReading, VicareMode};
 use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
@@ -492,21 +494,18 @@ fn read_u32(state: Option<&HaState>) -> SensorReading<u32> {
     }
 }
 
-fn find_state<'a>(states: &'a [HaState], entity_id: &str) -> Option<&'a HaState> {
-    if entity_id == BLACKLISTED_DHW_CIRCULATION_PUMP || entity_id == BOOST_TIMER_NOT_AN_INPUT {
-        return None;
-    }
-    states
-        .iter()
-        .find(|state| state.entity_id.as_str() == entity_id)
+/// Snapshot lookup blacklist: the unconnected DHW circulation relay and
+/// `timer.hot_water_boost` are never snapshot inputs, on any lookup path.
+fn snapshot_lookup_excluded(entity_id: &str) -> bool {
+    entity_id == BLACKLISTED_DHW_CIRCULATION_PUMP || entity_id == BOOST_TIMER_NOT_AN_INPUT
 }
 
-fn read_security_lock(states: &[HaState]) -> SensorReading<bool> {
-    let canonical = find_state(states, SECURITY_LOCK_CANONICAL);
+fn read_security_lock<'a>(lookup: &impl Fn(&str) -> Option<&'a HaState>) -> SensorReading<bool> {
+    let canonical = lookup(SECURITY_LOCK_CANONICAL);
     if canonical.is_some() {
         read_boolean(canonical)
     } else {
-        read_boolean(find_state(states, SECURITY_LOCK_LEGACY))
+        read_boolean(lookup(SECURITY_LOCK_LEGACY))
     }
 }
 
@@ -617,182 +616,125 @@ pub fn is_input_entity_for_mode(entity_id: &str, publish_shadow_prefix: bool) ->
 /// explicitly excluded from lookup. The heating circulation pump remains a
 /// separate, valid input. Every `WorldSnapshot` field is assigned explicitly.
 pub fn snapshot_from_states(states: &[HaState]) -> WorldSnapshot {
+    snapshot_with_lookup(|entity_id| {
+        if snapshot_lookup_excluded(entity_id) {
+            None
+        } else {
+            states
+                .iter()
+                .find(|state| state.entity_id.as_str() == entity_id)
+        }
+    })
+}
+
+/// Build the identical snapshot from the daemon's `BTreeMap` state cache.
+///
+/// Each lookup is `O(log N)` and no `HaState` is cloned, unlike the linear
+/// slice scan in [`snapshot_from_states`]. Both paths delegate to
+/// [`snapshot_with_lookup`], so their output can never drift apart.
+pub fn snapshot_from_state_map(states: &BTreeMap<String, HaState>) -> WorldSnapshot {
+    snapshot_with_lookup(|entity_id| {
+        if snapshot_lookup_excluded(entity_id) {
+            None
+        } else {
+            states.get(entity_id)
+        }
+    })
+}
+
+/// Shared decoding behind [`snapshot_from_states`] and
+/// [`snapshot_from_state_map`]: one lookup closure drives every field, so
+/// the slice and map paths cannot drift apart.
+fn snapshot_with_lookup<'a>(lookup: impl Fn(&str) -> Option<&'a HaState>) -> WorldSnapshot {
     WorldSnapshot {
-        heating_state: read_text(find_state(states, VICARE_CLIMATE)),
-        vicare_mode: read_vicare_mode_attribute(
-            find_state(states, VICARE_CLIMATE),
-            "active_vicare_mode",
-        ),
-        vicare_temperature: read_number_attribute(
-            find_state(states, VICARE_CLIMATE),
-            "temperature",
-        ),
-        dhw_target: read_number(find_state(
-            states,
-            "number.vitrocrossal_300_cu3a_dhw_temperature",
-        )),
-        normal_temperature: read_number(find_state(
-            states,
-            "number.vitrocrossal_300_cu3a_normal_temperature",
-        )),
-        curve_shift: read_number(find_state(
-            states,
-            "number.vitrocrossal_300_cu3a_heating_curve_shift",
-        )),
-        curve_slope: read_number(find_state(
-            states,
-            "number.vitrocrossal_300_cu3a_heating_curve_slope",
-        )),
-        outside_temperature: read_number(find_state(
-            states,
+        heating_state: read_text(lookup(VICARE_CLIMATE)),
+        vicare_mode: read_vicare_mode_attribute(lookup(VICARE_CLIMATE), "active_vicare_mode"),
+        vicare_temperature: read_number_attribute(lookup(VICARE_CLIMATE), "temperature"),
+        dhw_target: read_number(lookup("number.vitrocrossal_300_cu3a_dhw_temperature")),
+        normal_temperature: read_number(lookup("number.vitrocrossal_300_cu3a_normal_temperature")),
+        curve_shift: read_number(lookup("number.vitrocrossal_300_cu3a_heating_curve_shift")),
+        curve_slope: read_number(lookup("number.vitrocrossal_300_cu3a_heating_curve_slope")),
+        outside_temperature: read_number(lookup(
             "sensor.vitrocrossal_300_cu3a_outside_temperature",
         )),
-        supply_temperature: read_number(find_state(
-            states,
-            "sensor.vitrocrossal_300_cu3a_supply_temperature",
-        )),
-        boiler_temperature: read_number(find_state(
-            states,
-            "sensor.vitrocrossal_300_cu3a_boiler_temperature",
-        )),
-        burner_modulation: read_number(find_state(
-            states,
-            "sensor.vitrocrossal_300_cu3a_burner_modulation",
-        )),
-        dhw_storage_temperature: read_number(find_state(
-            states,
+        supply_temperature: read_number(lookup("sensor.vitrocrossal_300_cu3a_supply_temperature")),
+        boiler_temperature: read_number(lookup("sensor.vitrocrossal_300_cu3a_boiler_temperature")),
+        burner_modulation: read_number(lookup("sensor.vitrocrossal_300_cu3a_burner_modulation")),
+        dhw_storage_temperature: read_number(lookup(
             "sensor.vitrocrossal_300_cu3a_dhw_storage_temperature",
         )),
-        burner: read_boolean(find_state(
-            states,
-            "binary_sensor.vitrocrossal_300_cu3a_burner",
-        )),
-        dhw_charging: read_boolean(find_state(
-            states,
-            "binary_sensor.vitrocrossal_300_cu3a_dhw_charging",
-        )),
-        circulation_pump: read_boolean(find_state(
-            states,
+        burner: read_boolean(lookup("binary_sensor.vitrocrossal_300_cu3a_burner")),
+        dhw_charging: read_boolean(lookup("binary_sensor.vitrocrossal_300_cu3a_dhw_charging")),
+        circulation_pump: read_boolean(lookup(
             "binary_sensor.vitrocrossal_300_cu3a_circulation_pump",
         )),
-        frost_protection: read_boolean(find_state(
-            states,
+        frost_protection: read_boolean(lookup(
             "binary_sensor.vitrocrossal_300_cu3a_frost_protection",
         )),
-        bedroom_temperature: read_number(find_state(states, "sensor.thermo_1_temperature")),
-        salon_temperature: read_number(find_state(states, "sensor.thermo_2_temperature")),
-        bedroom_battery: read_number(find_state(states, "sensor.thermo_1_battery")),
-        salon_battery: read_number(find_state(states, "sensor.thermo_2_battery")),
-        trv_temperature: read_number_attribute(find_state(states, TRV_CLIMATE), "temperature"),
-        trv_current_temperature: read_number_attribute(
-            find_state(states, TRV_CLIMATE),
-            "current_temperature",
-        ),
-        trv_hvac_state: read_text(find_state(states, TRV_CLIMATE)),
-        trv_voltage: read_number(find_state(states, "sensor.thermostat1_voltage")),
-        trv_battery: read_number(find_state(states, "sensor.thermostat1_battery")),
-        trv_calibrated: read_boolean(find_state(states, "binary_sensor.thermostat1_calibrated")),
-        trv_valve_alarm: read_boolean(find_state(states, "binary_sensor.thermostat1_valve_alarm")),
-        trv_sensor: read_text(find_state(states, "select.thermostat1_sensor")),
-        trv_external_input: read_number(find_state(
-            states,
-            "number.thermostat1_external_temperature_input",
-        )),
-        window_detection: read_boolean(find_state(states, "switch.thermostat1_window_detection")),
-        zone_home: read_u32(find_state(states, "zone.home")),
-        schedule_salon: read_boolean(find_state(states, "schedule.schedule_chauffage_salon")),
-        schedule_bedroom: read_boolean(find_state(states, "schedule.schedule_chauffage_chambre")),
-        absence_forced: read_boolean(find_state(
-            states,
-            "input_boolean.chauffage_mode_absence_forcee",
-        )),
-        ecs_weekend_absent: read_boolean(find_state(
-            states,
-            "input_boolean.ecs_coupure_weekend_absent",
-        )),
-        curve_autotuning_enabled: read_boolean(find_state(
-            states,
+        bedroom_temperature: read_number(lookup("sensor.thermo_1_temperature")),
+        salon_temperature: read_number(lookup("sensor.thermo_2_temperature")),
+        bedroom_battery: read_number(lookup("sensor.thermo_1_battery")),
+        salon_battery: read_number(lookup("sensor.thermo_2_battery")),
+        trv_temperature: read_number_attribute(lookup(TRV_CLIMATE), "temperature"),
+        trv_current_temperature: read_number_attribute(lookup(TRV_CLIMATE), "current_temperature"),
+        trv_hvac_state: read_text(lookup(TRV_CLIMATE)),
+        trv_voltage: read_number(lookup("sensor.thermostat1_voltage")),
+        trv_battery: read_number(lookup("sensor.thermostat1_battery")),
+        trv_calibrated: read_boolean(lookup("binary_sensor.thermostat1_calibrated")),
+        trv_valve_alarm: read_boolean(lookup("binary_sensor.thermostat1_valve_alarm")),
+        trv_sensor: read_text(lookup("select.thermostat1_sensor")),
+        trv_external_input: read_number(lookup("number.thermostat1_external_temperature_input")),
+        window_detection: read_boolean(lookup("switch.thermostat1_window_detection")),
+        zone_home: read_u32(lookup("zone.home")),
+        schedule_salon: read_boolean(lookup("schedule.schedule_chauffage_salon")),
+        schedule_bedroom: read_boolean(lookup("schedule.schedule_chauffage_chambre")),
+        absence_forced: read_boolean(lookup("input_boolean.chauffage_mode_absence_forcee")),
+        ecs_weekend_absent: read_boolean(lookup("input_boolean.ecs_coupure_weekend_absent")),
+        curve_autotuning_enabled: read_boolean(lookup(
             "input_boolean.heating_curve_autotuning_enabled",
         )),
-        degraded_mode: read_boolean(find_state(states, "input_boolean.hestia_degraded_mode")),
-        watchdog_active: read_boolean(find_state(states, "input_boolean.hestia_watchdog_active")),
-        security_valve_locked: read_security_lock(states),
-        ecs_rattrapage_legionelle: read_boolean(find_state(
-            states,
-            "input_boolean.ecs_rattrapage_legionelle",
-        )),
-        ecs_rattrapage_matinal_requis: read_boolean(find_state(
-            states,
+        degraded_mode: read_boolean(lookup("input_boolean.hestia_degraded_mode")),
+        watchdog_active: read_boolean(lookup("input_boolean.hestia_watchdog_active")),
+        security_valve_locked: read_security_lock(&lookup),
+        ecs_rattrapage_legionelle: read_boolean(lookup("input_boolean.ecs_rattrapage_legionelle")),
+        ecs_rattrapage_matinal_requis: read_boolean(lookup(
             "input_boolean.ecs_rattrapage_matinal_requis",
         )),
-        return_expected_ms: read_input_datetime(find_state(
-            states,
-            "input_datetime.chauffage_retour_prevu",
-        )),
-        house_empty_since_ms: read_input_datetime(find_state(
-            states,
-            "input_datetime.house_empty_since",
-        )),
-        vicare_last_mode_change_ms: read_input_datetime(find_state(
-            states,
+        return_expected_ms: read_input_datetime(lookup("input_datetime.chauffage_retour_prevu")),
+        house_empty_since_ms: read_input_datetime(lookup("input_datetime.house_empty_since")),
+        vicare_last_mode_change_ms: read_input_datetime(lookup(
             "input_datetime.vicare_last_mode_change",
         )),
-        trv_last_set_ms: read_input_datetime(find_state(
-            states,
-            "input_datetime.thermostat1_last_set",
-        )),
-        curve_last_shift_change_ms: read_input_datetime(find_state(
-            states,
+        trv_last_set_ms: read_input_datetime(lookup("input_datetime.thermostat1_last_set")),
+        curve_last_shift_change_ms: read_input_datetime(lookup(
             "input_datetime.heating_curve_last_shift_change",
         )),
-        curve_last_slope_change_ms: read_input_datetime(find_state(
-            states,
+        curve_last_slope_change_ms: read_input_datetime(lookup(
             "input_datetime.heating_curve_last_slope_change",
         )),
-        heating_chambre_sleep: read_number(find_state(
-            states,
-            "input_number.heating_chambre_sleep",
-        )),
-        heating_chambre_eco: read_number(find_state(states, "input_number.heating_chambre_eco")),
-        heating_chambre_away: read_number(find_state(states, "input_number.heating_chambre_away")),
-        heating_salon_day: read_number(find_state(states, "input_number.heating_salon_day")),
-        heating_salon_evening: read_number(find_state(
-            states,
-            "input_number.heating_salon_evening",
-        )),
-        heating_salon_night: read_number(find_state(states, "input_number.heating_salon_night")),
-        heating_salon_away: read_number(find_state(states, "input_number.heating_salon_away")),
-        heating_salon_away_short: read_number(find_state(
-            states,
-            "input_number.heating_salon_away_short",
-        )),
-        gaz_price_kwh: read_number(find_state(states, "input_number.gaz_price_kwh")),
-        dju_base_temperature: read_number(find_state(states, "input_number.dju_base_temperature")),
-        gaz_converter_factor: read_number(find_state(
-            states,
-            "input_number.gaz_converter_factor_kwh_m3",
-        )),
-        gazpar_daily: read_gazpar_daily(find_state(states, GAZPAR_CARD)),
-        gazpar_temperature: read_number(find_state(states, "sensor.gazpar_temperature")),
-        gaz_kwh_jour: read_number(find_state(states, "sensor.gaz_kwh_jour")),
-        gaz_kwh_hier: read_number(find_state(states, "sensor.gaz_kwh_hier")),
-        gaz_kwh_avant_hier: read_number(find_state(states, "sensor.gaz_kwh_avant_hier")),
-        gaz_kwh_j_3: read_number(find_state(states, "sensor.gaz_kwh_j_3")),
-        gaz_kwh_mois: read_number(find_state(states, "sensor.gaz_kwh_mois")),
-        gaz_kwh_annee: read_number(find_state(states, "sensor.gaz_kwh_annee")),
-        dhw_burner_h_today: read_number(find_state(
-            states,
-            "sensor.vitrocrossal_bruleur_temps_ecs_jour",
-        )),
-        ha_trend_sample_count: read_unsigned_attribute(
-            find_state(states, BEDROOM_TREND),
-            "sample_count",
-        ),
-        salon_target_observed: read_number(find_state(states, "sensor.consigne_chauffage_salon")),
-        bedroom_target_observed: read_number(find_state(
-            states,
-            "sensor.consigne_chauffage_chambre",
-        )),
+        heating_chambre_sleep: read_number(lookup("input_number.heating_chambre_sleep")),
+        heating_chambre_eco: read_number(lookup("input_number.heating_chambre_eco")),
+        heating_chambre_away: read_number(lookup("input_number.heating_chambre_away")),
+        heating_salon_day: read_number(lookup("input_number.heating_salon_day")),
+        heating_salon_evening: read_number(lookup("input_number.heating_salon_evening")),
+        heating_salon_night: read_number(lookup("input_number.heating_salon_night")),
+        heating_salon_away: read_number(lookup("input_number.heating_salon_away")),
+        heating_salon_away_short: read_number(lookup("input_number.heating_salon_away_short")),
+        gaz_price_kwh: read_number(lookup("input_number.gaz_price_kwh")),
+        dju_base_temperature: read_number(lookup("input_number.dju_base_temperature")),
+        gaz_converter_factor: read_number(lookup("input_number.gaz_converter_factor_kwh_m3")),
+        gazpar_daily: read_gazpar_daily(lookup(GAZPAR_CARD)),
+        gazpar_temperature: read_number(lookup("sensor.gazpar_temperature")),
+        gaz_kwh_jour: read_number(lookup("sensor.gaz_kwh_jour")),
+        gaz_kwh_hier: read_number(lookup("sensor.gaz_kwh_hier")),
+        gaz_kwh_avant_hier: read_number(lookup("sensor.gaz_kwh_avant_hier")),
+        gaz_kwh_j_3: read_number(lookup("sensor.gaz_kwh_j_3")),
+        gaz_kwh_mois: read_number(lookup("sensor.gaz_kwh_mois")),
+        gaz_kwh_annee: read_number(lookup("sensor.gaz_kwh_annee")),
+        dhw_burner_h_today: read_number(lookup("sensor.vitrocrossal_bruleur_temps_ecs_jour")),
+        ha_trend_sample_count: read_unsigned_attribute(lookup(BEDROOM_TREND), "sample_count"),
+        salon_target_observed: read_number(lookup("sensor.consigne_chauffage_salon")),
+        bedroom_target_observed: read_number(lookup("sensor.consigne_chauffage_chambre")),
     }
 }
 
@@ -1345,9 +1287,9 @@ mod tests {
         assert_eq!(snapshot.watchdog_active, valid(false));
     }
 
-    #[test]
-    fn snapshot_maps_every_world_snapshot_field() {
-        let states = vec![
+    /// Representative full HA state dump shared by the snapshot tests.
+    fn full_ha_state_set() -> Vec<HaState> {
+        vec![
             state_with_attributes(
                 "climate.vitrocrossal_300_cu3a_heating",
                 "heat",
@@ -1455,7 +1397,12 @@ mod tests {
             ),
             state("sensor.consigne_chauffage_salon", "19.25"),
             state("sensor.consigne_chauffage_chambre", "16.75"),
-        ];
+        ]
+    }
+
+    #[test]
+    fn snapshot_maps_every_world_snapshot_field() {
+        let states = full_ha_state_set();
 
         let expected = WorldSnapshot {
             heating_state: valid("heat".to_owned()),
@@ -1535,5 +1482,29 @@ mod tests {
             bedroom_target_observed: valid(16.75),
         };
         assert_eq!(snapshot_from_states(&states), expected);
+    }
+
+    #[test]
+    fn snapshot_from_state_map_matches_snapshot_from_states() {
+        let mut states = full_ha_state_set();
+        // Blacklisted and unrelated entities must be ignored identically on
+        // both lookup paths.
+        states.push(state(
+            "binary_sensor.vitrocrossal_300_cu3a_dhw_circulation_pump",
+            "on",
+        ));
+        states.push(state("timer.hot_water_boost", "active"));
+        states.push(state("light.salon", "on"));
+
+        let map: BTreeMap<String, HaState> = states
+            .iter()
+            .map(|state| (state.entity_id.clone(), state.clone()))
+            .collect();
+
+        assert_eq!(
+            snapshot_from_state_map(&map),
+            snapshot_from_states(&states),
+            "map and slice lookups must decode the same snapshot"
+        );
     }
 }
