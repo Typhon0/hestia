@@ -85,7 +85,8 @@ pub struct ExecutionRecord {
     pub frost_bypass: bool,
     pub outcome: Outcome,
     /// Billable ViCare cost persisted to `action_log`; zero when no dispatch
-    /// was allowed (shadow, dedup, watchdog, or quota rejection).
+    /// was allowed (shadow, dedup, watchdog, or quota rejection) and zero for
+    /// deterministic local errors whose frame never reached the boiler.
     pub vicare_cost: u32,
     pub command: Command,
     pub request: Option<ServiceRequest>,
@@ -421,18 +422,11 @@ impl Executor {
                             Some(quota_critical_alert(state.quota.used, self.max_quota));
                     }
                 } else {
-                    if cost > 0 {
-                        let previous = state.quota.used;
-                        state.quota.used = state.quota.used.saturating_add(cost);
-                        if previous < QUOTA_WARNING_THRESHOLD
-                            && state.quota.used >= QUOTA_WARNING_THRESHOLD
-                            && !state.quota.warning_sent
-                        {
-                            state.quota.warning_sent = true;
-                            alert_to_send = Some(quota_warning_alert(state.quota.used));
-                        }
-                    }
-
+                    // The ViCare quota is deliberately NOT charged here: it is
+                    // charged after dispatch, and only when the write may
+                    // actually have reached the boiler (Ok or ambiguous
+                    // Timeout). A deterministic local error must never burn
+                    // the daily circuit breaker.
                     let generation = state.next_generation.wrapping_add(1);
                     state.next_generation = generation;
                     state.in_flight.insert(
@@ -469,21 +463,38 @@ impl Executor {
         };
         let dispatch = self.dispatch(request.clone()).await;
         match dispatch {
-            DispatchResult::Success { transport } => self.finish(ExecutionRecord::new(
-                &command,
-                Outcome::Ok,
-                now_ms,
-                Some(request),
-                Some(transport),
-                None,
-            )),
+            DispatchResult::Success { transport } => {
+                let warning = self.charge_quota(cost);
+                if let Some(alert) = warning {
+                    self.send_alert(&alert, self.domains.is_empty()).await;
+                }
+                self.finish(ExecutionRecord::new(
+                    &command,
+                    Outcome::Ok,
+                    now_ms,
+                    Some(request),
+                    Some(transport),
+                    None,
+                ))
+            }
             DispatchResult::Failure {
                 outcome,
                 transport,
                 error,
                 retain,
             } => {
-                if !retain {
+                if retain {
+                    // Ambiguous timeout: the frame may have reached ViCare,
+                    // so the quota is charged.
+                    let warning = self.charge_quota(cost);
+                    if let Some(alert) = warning {
+                        self.send_alert(&alert, self.domains.is_empty()).await;
+                    }
+                } else {
+                    // Deterministic local failure (HTTP 500, disconnected
+                    // without REST fallback, QueueFull): the write never
+                    // reached the boiler. Release the in-flight slot
+                    // immediately and charge nothing.
                     let mut state = lock_mutex(&self.state);
                     if let Some(generation) = generation {
                         if state
@@ -504,6 +515,29 @@ impl Executor {
                     Some(error),
                 ))
             }
+        }
+    }
+
+    /// Charge the in-memory ViCare quota for a dispatch that may have
+    /// reached the boiler (`Outcome::Ok` or ambiguous `Outcome::Timeout`).
+    /// Returns the threshold-crossing warning alert, if any. Deterministic
+    /// local errors never call this, so a transient HA outage cannot trip
+    /// the 200/day ViCare circuit breaker.
+    fn charge_quota(&self, cost: u32) -> Option<Alert> {
+        if cost == 0 {
+            return None;
+        }
+        let mut state = lock_mutex(&self.state);
+        let previous = state.quota.used;
+        state.quota.used = state.quota.used.saturating_add(cost);
+        if previous < QUOTA_WARNING_THRESHOLD
+            && state.quota.used >= QUOTA_WARNING_THRESHOLD
+            && !state.quota.warning_sent
+        {
+            state.quota.warning_sent = true;
+            Some(quota_warning_alert(state.quota.used))
+        } else {
+            None
         }
     }
 
@@ -643,6 +677,18 @@ impl Executor {
                         transport: Some("ws".to_owned()),
                         error: error.to_string(),
                         retain: true,
+                    };
+                }
+                if matches!(&error, TransportError::QueueFull(_)) {
+                    // The frame never left the process: no REST fallback (the
+                    // socket itself may be healthy), no ViCare quota charge,
+                    // and no 105 s in-flight hold for a write that never
+                    // happened.
+                    return DispatchResult::Failure {
+                        outcome: Outcome::Error,
+                        transport: Some("ws".to_owned()),
+                        error: error.to_string(),
+                        retain: false,
                     };
                 }
 
@@ -835,9 +881,12 @@ impl ExecutionRecord {
         transport: Option<String>,
         error: Option<String>,
     ) -> Self {
-        let vicare_cost = if request.is_some()
-            && matches!(outcome, Outcome::Ok | Outcome::Error | Outcome::Timeout)
+        let vicare_cost = if request.is_some() && matches!(outcome, Outcome::Ok | Outcome::Timeout)
         {
+            // Only a confirmed write or an ambiguous timeout may have
+            // consumed ViCare quota. Deterministic local errors (HTTP 500,
+            // disconnected without REST, QueueFull) record zero so transient
+            // HA outages cannot trip the daily circuit breaker.
             command.vicare_cost()
         } else {
             0
@@ -1921,5 +1970,130 @@ mod tests {
             41,
             "quota() must not mutate"
         );
+    }
+
+    // --- Lot B regression tests ---
+
+    #[tokio::test]
+    async fn lot_b_queue_full_is_local_error_without_quota_or_in_flight_hold() {
+        let ws = Arc::new(FakeTransport::new());
+        ws.push_error(TransportError::QueueFull("scripted full queue".to_owned()));
+        let rest = Arc::new(FakeTransport::new());
+        let executor = make_executor(all_domains(), 200, 105, &ws, Some(&rest));
+
+        let record = executor
+            .execute_record(target(21.0), &snapshot(), NOW)
+            .await;
+        assert_eq!(record.outcome, Outcome::Error);
+        assert_eq!(
+            record.vicare_cost, 0,
+            "a frame that never left the process must not burn ViCare quota"
+        );
+        assert_eq!(executor.quota(), 0);
+        assert_eq!(
+            executor.in_flight_len(),
+            0,
+            "QueueFull must not hold the in-flight slot for 105 s"
+        );
+        assert_eq!(
+            rest.call_count(),
+            0,
+            "a full queue is not a disconnect: no REST fallback"
+        );
+
+        // The identical command can be retried immediately.
+        let retry = executor
+            .execute_record(target(21.0), &snapshot(), NOW + 1000)
+            .await;
+        assert_eq!(retry.outcome, Outcome::Ok);
+        assert_eq!(retry.vicare_cost, 1);
+        assert_eq!(executor.quota(), 1);
+    }
+
+    #[tokio::test]
+    async fn lot_b_local_error_charges_zero_but_ambiguous_timeout_still_charges() {
+        // Deterministic local error: WS disconnected, no REST configured.
+        let ws = Arc::new(FakeTransport::with_state(ConnectionState::Disconnected));
+        ws.push_error(TransportError::Network("scripted".to_owned()));
+        let executor = make_executor(all_domains(), 200, 105, &ws, None);
+        let record = executor
+            .execute_record(target(21.0), &snapshot(), NOW)
+            .await;
+        assert_eq!(record.outcome, Outcome::Error);
+        assert_eq!(record.vicare_cost, 0);
+        assert_eq!(
+            executor.quota(),
+            0,
+            "local errors must not burn daily quota"
+        );
+        assert_eq!(executor.in_flight_len(), 0);
+
+        // Local HTTP 500 via REST fallback failure is also a local error.
+        let ws500 = Arc::new(FakeTransport::with_state(ConnectionState::Disconnected));
+        ws500.push_error(TransportError::Network("ws down".to_owned()));
+        let rest500 = Arc::new(FakeTransport::new());
+        rest500.push_error(TransportError::InvalidResponse("HTTP 500".to_owned()));
+        let executor500 = make_executor(all_domains(), 200, 105, &ws500, Some(&rest500));
+        let record500 = executor500
+            .execute_record(target(21.0), &snapshot(), NOW)
+            .await;
+        assert_eq!(record500.outcome, Outcome::Error);
+        assert_eq!(record500.vicare_cost, 0);
+        assert_eq!(executor500.quota(), 0);
+
+        // Ambiguous timeout: the frame may have reached ViCare, so it charges.
+        let ws_timeout = Arc::new(FakeTransport::with_state(ConnectionState::Disconnected));
+        ws_timeout.push_error(TransportError::Timeout("scripted timeout".to_owned()));
+        let executor_timeout = make_executor(all_domains(), 200, 105, &ws_timeout, None);
+        let record_timeout = executor_timeout
+            .execute_record(target(21.0), &snapshot(), NOW)
+            .await;
+        assert_eq!(record_timeout.outcome, Outcome::Timeout);
+        assert_eq!(record_timeout.vicare_cost, 1);
+        assert_eq!(executor_timeout.quota(), 1);
+        assert_eq!(
+            executor_timeout.in_flight_len(),
+            1,
+            "an ambiguous timeout retains the in-flight slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn lot_b_repeated_local_errors_never_trip_the_daily_breaker() {
+        // 250 local errors must leave the quota untouched, while 200 real
+        // writes still trip the 200/day circuit breaker exactly at the cap.
+        let ws = Arc::new(FakeTransport::with_state(ConnectionState::Disconnected));
+        let executor = make_executor(all_domains(), 200, 105, &ws, None);
+        for index in 0..250 {
+            ws.push_error(TransportError::Network("HA down".to_owned()));
+            let record = executor
+                .execute_record(
+                    target(20.0 + index as f64 * 0.001),
+                    &snapshot(),
+                    NOW + index,
+                )
+                .await;
+            assert_eq!(record.outcome, Outcome::Error);
+            assert_eq!(record.vicare_cost, 0);
+        }
+        assert_eq!(executor.quota(), 0, "250 local errors burned quota");
+
+        let ws_ok = Arc::new(FakeTransport::new());
+        let executor_ok = make_executor(all_domains(), 200, 105, &ws_ok, None);
+        for index in 0..200 {
+            let outcome = executor_ok
+                .execute(
+                    target(20.0 + index as f64 * 0.001),
+                    &snapshot(),
+                    NOW + index,
+                )
+                .await;
+            assert_eq!(outcome, Outcome::Ok);
+        }
+        assert_eq!(executor_ok.quota(), 200);
+        let blocked = executor_ok
+            .execute(target(99.0), &snapshot(), NOW + 1000)
+            .await;
+        assert_eq!(blocked, Outcome::SkippedQuota);
     }
 }

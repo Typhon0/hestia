@@ -123,8 +123,10 @@ ne contient pas `DynamicUser=yes`.
   l'artefact et ne crée aucun `-wal`/`-shm`. Le mode `immutable` suppose un
   fichier autonome : il est réservé à la copie `VACUUM INTO`, jamais à la base
   active accompagnée de ses sidecars.
-- Rétention conseillée : **14 quotidiens + 8 hebdomadaires**, compression
-  `zstd`/`gzip`, export vers Proxmox Backup Server / NAS.
+- Rétention conseillée : **30 quotidiens + 8 hebdomadaires**, compression
+  `zstd`/`gzip`, export vers Proxmox Backup Server / NAS. Le démon élague
+  automatiquement les `hestia-AAAA-MM-JJ.db` de plus de 30 jours dans le
+  répertoire de destination après chaque sauvegarde réussie.
 - **Test de restauration documenté** (à exécuter après chaque changement de
   schéma) :
 

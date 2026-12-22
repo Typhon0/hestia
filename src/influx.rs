@@ -160,6 +160,7 @@ impl InfluxClient {
             &self.config.bucket,
             definition.entity_id,
             start_paris,
+            Utc::now(),
             definition.function,
         );
         if query.is_empty() {
@@ -323,6 +324,12 @@ fn estimate_energy(
     }
 }
 
+/// Round to 1 decimal place, matching `gas.rs`'s `round_to(value, 1)` so
+/// InfluxDB-backfilled rows and live-computed rows agree exactly.
+fn round_to_1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
 fn build_influx_day(
     series: &InfluxSeries,
     date: NaiveDate,
@@ -365,8 +372,8 @@ fn build_influx_day(
         estimated_heat_kwh: estimated.heat,
         estimated_dhw_kwh: estimated.dhw,
         avg_dju,
-        ref_kwh: avg_dju.map(|dju| REF_BASE_KWH + REF_SLOPE * dju),
-        target_kwh: avg_dju.map(|dju| TARGET_BASE_KWH + TARGET_SLOPE * dju),
+        ref_kwh: avg_dju.map(|dju| round_to_1(REF_BASE_KWH + REF_SLOPE * dju)),
+        target_kwh: avg_dju.map(|dju| round_to_1(TARGET_BASE_KWH + TARGET_SLOPE * dju)),
         gazpar_kwh,
         gazpar_m3: None,
         converter_factor: None,
@@ -566,10 +573,16 @@ fn escape_flux_string(raw: &str) -> String {
 
 /// Build one daily aggregate query. An unrepresentable date returns an empty
 /// string with a warning; the network client turns that into a range error.
+///
+/// The range carries an explicit `stop` (usually `Utc::now()`) and a
+/// `|> group()` merges all tables before `aggregateWindow`, so tag changes
+/// over time can never split one entity into multiple tables whose daily
+/// buckets would overwrite each other.
 pub fn build_daily_flux_query(
     bucket: &str,
     entity_id: &str,
     start_paris: NaiveDate,
+    stop_utc: DateTime<Utc>,
     fn_name: &str,
 ) -> String {
     let Some(start_ms) = paris_start_ms(start_paris) else {
@@ -581,18 +594,21 @@ pub fn build_daily_flux_query(
         return String::new();
     };
     let start = start.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let stop = stop_utc.to_rfc3339_opts(SecondsFormat::Secs, true);
     format!(
         concat!(
             "import \"timezone\"\n",
             "option location = timezone.location(name: \"Europe/Paris\")\n",
             "from(bucket: \"{}\")\n",
-            "  |> range(start: {})\n",
+            "  |> range(start: {}, stop: {})\n",
             "  |> filter(fn: (r) => r[\"entity_id\"] == \"{}\" and r[\"_field\"] == \"value\")\n",
+            "  |> group()\n",
             "  |> aggregateWindow(every: 1d, fn: {}, timeSrc: \"_start\", createEmpty: false)\n",
             "  |> keep(columns: [\"_time\", \"_value\"])"
         ),
         escape_flux_string(bucket),
         start,
+        stop,
         escape_flux_string(entity_id),
         fn_name
     )
@@ -813,13 +829,17 @@ mod tests {
 
     #[test]
     fn flux_query_has_the_exact_paris_daily_shape() {
-        let query = build_daily_flux_query("heating", "sensor.outside", date("2026-12-20"), "max");
+        // 2026-12-28T00:00:00Z
+        let stop = DateTime::<Utc>::from_timestamp_millis(1_798_416_000_000).unwrap();
+        let query =
+            build_daily_flux_query("heating", "sensor.outside", date("2026-12-20"), stop, "max");
         let expected = concat!(
             "import \"timezone\"\n",
             "option location = timezone.location(name: \"Europe/Paris\")\n",
             "from(bucket: \"heating\")\n",
-            "  |> range(start: 2026-12-19T23:00:00Z)\n",
+            "  |> range(start: 2026-12-19T23:00:00Z, stop: 2026-12-28T00:00:00Z)\n",
             "  |> filter(fn: (r) => r[\"entity_id\"] == \"sensor.outside\" and r[\"_field\"] == \"value\")\n",
+            "  |> group()\n",
             "  |> aggregateWindow(every: 1d, fn: max, timeSrc: \"_start\", createEmpty: false)\n",
             "  |> keep(columns: [\"_time\", \"_value\"])"
         );
@@ -828,14 +848,42 @@ mod tests {
     }
 
     #[test]
+    fn lot_b_flux_query_has_explicit_stop_and_group_before_aggregate() {
+        // 2026-12-28T00:00:00Z
+        let stop = DateTime::<Utc>::from_timestamp_millis(1_798_416_000_000).unwrap();
+        let query = build_daily_flux_query(
+            "heating",
+            "sensor.outside",
+            date("2026-12-20"),
+            stop,
+            "mean",
+        );
+        assert!(
+            query.contains("|> range(start: 2026-12-19T23:00:00Z, stop: 2026-12-28T00:00:00Z)"),
+            "missing explicit stop: {query}"
+        );
+        let group_at = query.find("|> group()").expect("missing |> group()");
+        let aggregate_at = query
+            .find("|> aggregateWindow")
+            .expect("missing aggregateWindow");
+        assert!(
+            group_at < aggregate_at,
+            "|> group() must precede |> aggregateWindow: {query}"
+        );
+    }
+
+    #[test]
     fn flux_query_uses_exact_dst_aware_paris_midnights() {
+        // 2026-12-28T00:00:00Z
+        let stop = DateTime::<Utc>::from_timestamp_millis(1_798_416_000_000).unwrap();
         for (day, expected_start) in [
             ("2026-03-29", "2026-03-28T23:00:00Z"),
             ("2026-10-25", "2026-10-24T22:00:00Z"),
         ] {
-            let query = build_daily_flux_query("heating", "sensor.outside", date(day), "mean");
+            let query =
+                build_daily_flux_query("heating", "sensor.outside", date(day), stop, "mean");
             assert!(
-                query.contains(&format!("|> range(start: {expected_start})")),
+                query.contains(&format!("|> range(start: {expected_start}, stop:")),
                 "wrong start for {day}: {query}"
             );
             assert!(query.contains("timeSrc: \"_start\""));
@@ -845,10 +893,13 @@ mod tests {
 
     #[test]
     fn flux_query_escapes_bucket_and_entity_strings() {
+        // 2026-12-28T00:00:00Z
+        let stop = DateTime::<Utc>::from_timestamp_millis(1_798_416_000_000).unwrap();
         let query = build_daily_flux_query(
             "he\"ating\\west",
             "sensor.out\"side\\temp",
             date("2026-12-20"),
+            stop,
             "max",
         );
 
@@ -1179,7 +1230,8 @@ mod tests {
             .find(|row| row.paris_date == "2026-12-19")
             .unwrap();
         assert_eq!(mild.avg_dju, Some(5.5));
-        assert_eq!(mild.ref_kwh, Some(54.875));
+        // ref/target are rounded to 1 decimal like gas.rs: 54.875 -> 54.9.
+        assert_eq!(mild.ref_kwh, Some(54.9));
         assert_eq!(mild.target_kwh, Some(46.1));
         let warm = plan
             .rows_to_upsert
@@ -1195,7 +1247,30 @@ mod tests {
             .find(|row| row.paris_date == "2026-12-17")
             .unwrap();
         assert_eq!(direct.avg_dju, Some(7.0));
-        assert_eq!(direct.ref_kwh, Some(65.75));
+        // 65.75 -> 65.8 after 1-decimal rounding (half away from zero).
+        assert_eq!(direct.ref_kwh, Some(65.8));
         assert_eq!(direct.target_kwh, Some(55.4));
+    }
+
+    #[test]
+    fn lot_b_build_influx_day_rounds_ref_and_target_to_one_decimal() {
+        let day = date("2026-12-19");
+        let series = InfluxSeries::default();
+
+        // 15.0 + 7.25 * 3.333 = 39.16425 -> 39.2
+        // 12.0 + 6.20 * 3.333 = 32.6646  -> 32.7
+        let row = build_influx_day(&series, day, Some(3.333), 1_000);
+        assert_eq!(row.ref_kwh, Some(39.2));
+        assert_eq!(row.target_kwh, Some(32.7));
+
+        // Values already exact at 1 decimal are unchanged.
+        let row = build_influx_day(&series, day, Some(10.0), 1_000);
+        assert_eq!(row.ref_kwh, Some(87.5));
+        assert_eq!(row.target_kwh, Some(74.0));
+
+        // No DJU -> no reference values at all.
+        let row = build_influx_day(&series, day, None, 1_000);
+        assert_eq!(row.ref_kwh, None);
+        assert_eq!(row.target_kwh, None);
     }
 }

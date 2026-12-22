@@ -25,7 +25,8 @@ use crate::domain::engine::{self, EngineOutput};
 use crate::domain::model::{EngineState, WorldSnapshot};
 use crate::domain::telemetry;
 use crate::domain::types::{
-    BinaryInterval, DailyEnergy, DomainEvent, IntervalKind, SensorValue, TempSample, ValveLockState,
+    Alert, BinaryInterval, ControlDomain, DailyEnergy, DomainEvent, IntervalKind, SensorValue,
+    TempSample, ValveLockState,
 };
 use crate::ha::decoder::{self, HaState};
 use crate::ha::executor::{Executor, Outcome};
@@ -1072,6 +1073,12 @@ pub async fn backfill_month(config: Config, options: BackfillOptions) -> Result<
 }
 
 /// Create a consistent online SQLite backup and verify its integrity and schema.
+///
+/// The backup is written to a unique temporary file next to the destination,
+/// verified there, then atomically renamed over the destination. A same-day
+/// retry therefore succeeds idempotently and readers never observe a partial
+/// file. Daily `hestia-YYYY-MM-DD.db` files older than 30 days are pruned
+/// afterwards; unrelated files are never touched.
 pub async fn backup(config: Config, out: PathBuf) -> Result<()> {
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1081,17 +1088,116 @@ pub async fn backup(config: Config, out: PathBuf) -> Result<()> {
     }
     let store = StoreActor::open(&config.sqlite_path).context("open backup store")?;
     let result = async {
-        store
-            .backup(out.clone())
-            .await
-            .with_context(|| format!("VACUUM INTO {}", out.display()))?;
-        verify_backup_destination(&out).await
+        let tmp = backup_tmp_path(&out);
+        let written = async {
+            store
+                .backup(tmp.clone())
+                .await
+                .with_context(|| format!("VACUUM INTO {}", tmp.display()))?;
+            verify_backup_destination(&tmp).await
+        }
+        .await;
+        match written {
+            Ok(()) => {
+                std::fs::rename(&tmp, &out).with_context(|| {
+                    format!("atomically rename {} to {}", tmp.display(), out.display())
+                })?;
+                Ok(())
+            }
+            Err(error) => {
+                // Never leave a temp file behind on failure.
+                if let Err(cleanup) = std::fs::remove_file(&tmp) {
+                    if cleanup.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(
+                            path = %tmp.display(),
+                            %cleanup,
+                            "failed to remove incomplete backup temp file"
+                        );
+                    }
+                }
+                Err(error)
+            }
+        }
     }
     .await;
     let shutdown = store.shutdown().await;
     result?;
     shutdown.context("backup store shutdown")?;
+    let now_ms = SystemClock.now_ms();
+    if let Err(error) = prune_old_backups(&out, now_ms) {
+        tracing::warn!(%error, "backup retention prune failed; continuing");
+    }
     println!("backup written and verified: {}", out.display());
+    Ok(())
+}
+
+/// Unique temp path next to the destination: same directory (so the final
+/// `rename` is atomic on one filesystem), hidden dot-file name carrying the
+/// pid and current time so concurrent or repeated runs never collide.
+fn backup_tmp_path(out: &Path) -> PathBuf {
+    let file_name = out
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "hestia-backup.db".to_owned());
+    let now_ms = SystemClock.now_ms();
+    let tmp_name = format!(".{file_name}.tmp.{}.{now_ms}", std::process::id());
+    match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// Number of daily backup generations retained (Q1: 30 quotidiens).
+pub const BACKUP_RETENTION_DAYS: i64 = 30;
+
+/// Prune `hestia-YYYY-MM-DD.db` files strictly older than
+/// [`BACKUP_RETENTION_DAYS`] days in the destination's directory. Only the
+/// exact dated pattern is matched, so unrelated files are never touched.
+/// Best-effort per file: a removal failure is logged and skipped.
+fn prune_old_backups(out: &Path, now_ms: i64) -> Result<()> {
+    let Some(parent) = out.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let today = paris_datetime(now_ms)
+        .context("prune backup reference date")?
+        .date_naive();
+    let cutoff = today - ChronoDuration::days(BACKUP_RETENTION_DAYS);
+    let entries = std::fs::read_dir(parent)
+        .with_context(|| format!("read backup directory {}", parent.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read backup directory {}", parent.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(date_str) = name
+            .strip_prefix("hestia-")
+            .and_then(|rest| rest.strip_suffix(".db"))
+        else {
+            continue;
+        };
+        if date_str.len() != 10 {
+            continue;
+        }
+        let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+            continue;
+        };
+        if date >= cutoff {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "pruned expired daily backup");
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "failed to prune expired backup");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1169,10 +1275,10 @@ enum EventDisposition {
     Immediate,
 }
 
-fn event_disposition(event: &HaEvent) -> EventDisposition {
+fn event_disposition(event: &HaEvent, publish_shadow_prefix: bool) -> EventDisposition {
     if event.command.is_some() || event.entity_id == HEARTBEAT_ENTITY {
         EventDisposition::Immediate
-    } else if decoder::is_input_entity(&event.entity_id) {
+    } else if decoder::is_input_entity_for_mode(&event.entity_id, publish_shadow_prefix) {
         EventDisposition::Coalesce
     } else {
         EventDisposition::Ignore
@@ -1220,6 +1326,38 @@ fn mark_mqtt_commands_closed(mqtt_commands_open: &mut bool) -> bool {
     }
     *mqtt_commands_open = false;
     true
+}
+
+/// Map an engine alert key to the control domain that owns it, so a partial
+/// cutover keeps the not-yet-migrated domains in shadow. Pure: no I/O, no
+/// mutation. Keys are matched by their stable prefixes; `burner_short_cycles`
+/// belongs to `gas_factor` (legacy `vitrocrossal_alerte_court_cycle`). Any
+/// unmapped key returns `None`, which stays shadow — the safe default for a
+/// future alert whose domain has not been classified yet.
+fn alert_domain(alert: &Alert) -> Option<ControlDomain> {
+    let key = alert.key.as_str();
+    if key.starts_with("aeration_") {
+        Some(ControlDomain::Aeration)
+    } else if key.starts_with("ecs_") {
+        Some(ControlDomain::Ecs)
+    } else if key.starts_with("gas_") || key == "burner_short_cycles" {
+        Some(ControlDomain::GasFactor)
+    } else if key.starts_with("heating_") {
+        Some(ControlDomain::Heating)
+    } else if key.starts_with("trv_") {
+        Some(ControlDomain::Trv)
+    } else if key.starts_with("curve_") {
+        Some(ControlDomain::Curve)
+    } else {
+        None
+    }
+}
+
+/// Per-alert shadow gating during partial cutover: an alert is live only when
+/// its own domain is enabled. Enabling `gas_factor` alone must not un-shadow
+/// `heating`, `trv`, `ecs`, `aeration`, or `curve` alerts.
+fn alert_is_shadow(alert: &Alert, control_domains: &BTreeSet<ControlDomain>) -> bool {
+    alert_domain(alert).is_none_or(|domain| !control_domains.contains(&domain))
 }
 
 struct Daemon {
@@ -1355,7 +1493,7 @@ impl Daemon {
                 event = self.ws.next_event() => {
                     match event {
                         Ok(event) => {
-                            let immediate = match event_disposition(&event) {
+                            let immediate = match event_disposition(&event, self.config.publish_shadow_prefix) {
                                 EventDisposition::Ignore => continue,
                                 EventDisposition::Immediate => true,
                                 EventDisposition::Coalesce => false,
@@ -1666,8 +1804,8 @@ impl Daemon {
     }
 
     async fn notify_alerts(&self, output: &EngineOutput) {
-        let shadow = self.config.control_domains.is_empty();
         for alert in &output.alerts {
+            let shadow = alert_is_shadow(alert, &self.config.control_domains);
             if let Err(error) = self.notifier.send(alert, shadow).await {
                 tracing::warn!(%error, key = %alert.key, "notification failed");
             }
@@ -1905,6 +2043,25 @@ async fn load_state(store: &StoreActor, now_ms: i64) -> Result<EngineState> {
     state
         .validate_finite()
         .map_err(|error| anyhow!("invalid persisted engine_state: {error}"))?;
+    // The dedicated safety_locks row is authoritative for an active valve
+    // lock: if kv_state was reset (or written by an older build) while the
+    // lock row still reports Locked, restore it instead of silently losing
+    // the safety lock.
+    if let Some(persisted_lock) = store
+        .safety_get(TRV_LOCK_KEY)
+        .await
+        .context("load TRV safety lock")?
+    {
+        if matches!(persisted_lock, ValveLockState::Locked { .. }) && !state.valve_lock.is_locked()
+        {
+            tracing::warn!(
+                persisted = ?persisted_lock,
+                in_memory = ?state.valve_lock,
+                "safety_locks reports a locked TRV while engine_state does not; restoring the lock"
+            );
+            state.valve_lock = persisted_lock;
+        }
+    }
     // An open DB interval is authoritative after a crash. Add it to the
     // in-memory geometry without inventing a second open interval.
     for kind in [IntervalKind::Burner, IntervalKind::DhwCharging] {
@@ -3157,21 +3314,40 @@ mod tests {
     #[test]
     fn lot3_event_disposition_separates_coalesced_and_immediate_evaluations() {
         assert_eq!(
-            event_disposition(&event("light.salon", None)),
+            event_disposition(&event("light.salon", None), false),
             EventDisposition::Ignore
         );
         assert_eq!(
-            event_disposition(&event("sensor.thermo_1_temperature", None)),
+            event_disposition(&event("sensor.thermo_1_temperature", None), false),
             EventDisposition::Coalesce
         );
         assert_eq!(
-            event_disposition(&event(HEARTBEAT_ENTITY, None)),
+            event_disposition(&event(HEARTBEAT_ENTITY, None), false),
             EventDisposition::Immediate
         );
         assert_eq!(
-            event_disposition(&event("hestia_command", Some(DomainEvent::EcsBoost1h))),
+            event_disposition(
+                &event("hestia_command", Some(DomainEvent::EcsBoost1h)),
+                false
+            ),
             EventDisposition::Immediate
         );
+    }
+
+    #[test]
+    fn lot_b_event_disposition_drops_self_published_echoes_unless_shadow_parity() {
+        for entity_id in decoder::SELF_PUBLISHED_ENTITIES {
+            assert_eq!(
+                event_disposition(&event(entity_id, None), false),
+                EventDisposition::Ignore,
+                "echo loop still open for {entity_id}"
+            );
+            assert_eq!(
+                event_disposition(&event(entity_id, None), true),
+                EventDisposition::Coalesce,
+                "live shadow parity lost for {entity_id}"
+            );
+        }
     }
 
     #[test]
@@ -3712,5 +3888,225 @@ mod tests {
         connection.close().unwrap();
 
         assert_backup_rejected_without_mutation(&path, "integrity_check failed").await;
+    }
+
+    // --- Lot B regression tests ---
+
+    #[tokio::test]
+    async fn lot_b_load_state_restores_locked_valve_from_safety_locks() {
+        let store = StoreActor::open(":memory:").unwrap();
+        let locked = ValveLockState::Locked {
+            locked_at_ms: 1_000,
+            reason: "scripted lock".to_owned(),
+        };
+        // kv_state says Normal (or is missing entirely) while the dedicated
+        // safety row still reports Locked: the lock must be restored.
+        store
+            .safety_set(TRV_LOCK_KEY, locked.clone(), 1_000)
+            .await
+            .unwrap();
+        let state = load_state(&store, 2_000).await.unwrap();
+        assert_eq!(
+            state.valve_lock, locked,
+            "safety_locks Locked must win over a reset kv_state"
+        );
+
+        // A kv_state that already agrees is left untouched.
+        let mut agreeing = EngineState::default();
+        agreeing.valve_lock = locked.clone();
+        let json = serde_json::to_string(&agreeing).unwrap();
+        store.kv_set(ENGINE_STATE_KEY, &json, 2_000).await.unwrap();
+        let state = load_state(&store, 3_000).await.unwrap();
+        assert_eq!(state.valve_lock, locked);
+
+        // A non-locked safety row never overrides the kv_state.
+        let store2 = StoreActor::open(":memory:").unwrap();
+        store2
+            .safety_set(TRV_LOCK_KEY, ValveLockState::Normal, 1_000)
+            .await
+            .unwrap();
+        let mut suspecting = EngineState::default();
+        suspecting.valve_lock = ValveLockState::Suspecting {
+            anomaly_since_ms: 5,
+            accumulated_hot_ms: 6,
+            last_hot_boiler_ms: None,
+            last_recovery_ms: None,
+        };
+        let json = serde_json::to_string(&suspecting).unwrap();
+        store2.kv_set(ENGINE_STATE_KEY, &json, 2_000).await.unwrap();
+        let state = load_state(&store2, 3_000).await.unwrap();
+        assert_eq!(state.valve_lock, suspecting.valve_lock);
+
+        store.shutdown().await.unwrap();
+        store2.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn lot_b_alert_domain_maps_every_engine_alert_key() {
+        let cases: &[(&str, Option<ControlDomain>)] = &[
+            ("aeration_chambre_detected", Some(ControlDomain::Aeration)),
+            ("aeration_salon_detected", Some(ControlDomain::Aeration)),
+            ("ecs_invalid_timestamp", Some(ControlDomain::Ecs)),
+            ("ecs_legionella_hard_stop", Some(ControlDomain::Ecs)),
+            ("ecs_heating_fault", Some(ControlDomain::Ecs)),
+            (
+                "gas_evening_overconsumption",
+                Some(ControlDomain::GasFactor),
+            ),
+            (
+                "gas_absence_overconsumption",
+                Some(ControlDomain::GasFactor),
+            ),
+            ("burner_short_cycles", Some(ControlDomain::GasFactor)),
+            ("heating_room_sensors_lost", Some(ControlDomain::Heating)),
+            ("heating_room_sensor_lost", Some(ControlDomain::Heating)),
+            ("trv_low_voltage", Some(ControlDomain::Trv)),
+            ("trv_calibration", Some(ControlDomain::Trv)),
+            ("trv_valve_alarm", Some(ControlDomain::Trv)),
+            ("trv_valve_locked", Some(ControlDomain::Trv)),
+            ("trv_return_lock_reminder", Some(ControlDomain::Trv)),
+            ("trv_morning_reminder", Some(ControlDomain::Trv)),
+            ("curve_shift_drift", Some(ControlDomain::Curve)),
+            ("vicare_daily_quota_warning", None),
+            ("some_future_unmapped_alert", None),
+        ];
+        for (key, expected) in cases {
+            let alert = Alert::new(*key, crate::domain::types::Severity::Warning, "t", "m");
+            assert_eq!(
+                alert_domain(&alert),
+                *expected,
+                "wrong domain for alert key {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn lot_b_partial_cutover_keeps_other_domains_in_shadow() {
+        let gas_only = BTreeSet::from([ControlDomain::GasFactor]);
+        let gas_alert = Alert::new(
+            "gas_evening_overconsumption",
+            crate::domain::types::Severity::Warning,
+            "t",
+            "m",
+        );
+        let heating_alert = Alert::new(
+            "heating_room_sensor_lost",
+            crate::domain::types::Severity::Warning,
+            "t",
+            "m",
+        );
+        let trv_alert = Alert::new(
+            "trv_valve_locked",
+            crate::domain::types::Severity::Critical,
+            "t",
+            "m",
+        );
+        let unmapped = Alert::new(
+            "vicare_daily_quota_warning",
+            crate::domain::types::Severity::Warning,
+            "t",
+            "m",
+        );
+
+        // Enabling gas_factor alone must not un-shadow heating/trv alerts.
+        assert!(!alert_is_shadow(&gas_alert, &gas_only));
+        assert!(alert_is_shadow(&heating_alert, &gas_only));
+        assert!(alert_is_shadow(&trv_alert, &gas_only));
+        assert!(alert_is_shadow(&unmapped, &gas_only));
+
+        // Full shadow: everything is shadow.
+        let none = BTreeSet::new();
+        assert!(alert_is_shadow(&gas_alert, &none));
+        assert!(alert_is_shadow(&heating_alert, &none));
+
+        // Full cutover: every mapped domain is live; unmapped stays shadow.
+        let all = BTreeSet::from(ControlDomain::ALL);
+        assert!(!alert_is_shadow(&gas_alert, &all));
+        assert!(!alert_is_shadow(&heating_alert, &all));
+        assert!(!alert_is_shadow(&trv_alert, &all));
+        assert!(alert_is_shadow(&unmapped, &all));
+    }
+
+    #[tokio::test]
+    async fn lot_b_backup_is_atomic_idempotent_and_prunes_after_thirty_days() {
+        let root = std::env::temp_dir().join(format!(
+            "hestia-lotb-backup-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let source = root.join("hestia.db");
+        std::fs::create_dir_all(&root).unwrap();
+        // Date the destination with the real current Paris date so the
+        // backup's own retention prune (which uses the real clock) always
+        // keeps it, whenever this test runs.
+        let now_ms = SystemClock.now_ms();
+        let today = paris_datetime(now_ms).unwrap().date_naive();
+        let out = root
+            .join("backups")
+            .join(format!("hestia-{}.db", today.format("%Y-%m-%d")));
+        let config = Config::from_lookup(|key| match key {
+            "HA_URL" => Some("http://127.0.0.1:8123".to_owned()),
+            "HA_TOKEN" => Some("dummy".to_owned()),
+            "MQTT_HOST" => Some("127.0.0.1".to_owned()),
+            "HESTIA_SQLITE_PATH" => Some(source.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let store = StoreActor::open(&source).unwrap();
+        store.kv_set("key", "value", 1).await.unwrap();
+        store.shutdown().await.unwrap();
+
+        // Same-day retry to the SAME path succeeds idempotently (atomic
+        // temp-file + rename), where a plain VACUUM INTO would fail because
+        // the destination already exists.
+        backup(config.clone(), out.clone()).await.unwrap();
+        backup(config.clone(), out.clone()).await.unwrap();
+        let verify = StoreActor::open(&out).unwrap();
+        assert_eq!(verify.integrity_check().await.unwrap(), "ok");
+        assert_eq!(
+            verify.kv_get("key").await.unwrap(),
+            Some("value".to_owned())
+        );
+        verify.shutdown().await.unwrap();
+        // No temp file was left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(out.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+
+        // Retention: files strictly older than 30 days are pruned; newer
+        // files and unrelated names are never touched.
+        let dir = out.parent().unwrap();
+        let dated = |days_ago: i64| {
+            dir.join(format!(
+                "hestia-{}.db",
+                (today - ChronoDuration::days(days_ago)).format("%Y-%m-%d")
+            ))
+        };
+        let old = dated(31);
+        let edge = dated(30);
+        let new = dated(1);
+        let unrelated = dir.join("hestia-2020-01-10.db.bak");
+        let bad_name = dir.join("hestia-not-a-date.db");
+        let other = dir.join("random.txt");
+        for path in [&old, &edge, &new, &unrelated, &bad_name, &other] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        prune_old_backups(&out, now_ms).unwrap();
+        assert!(!old.exists(), "31-day-old backup must be pruned");
+        assert!(edge.exists(), "exactly 30-day-old backup must be kept");
+        assert!(new.exists(), "recent backup must be kept");
+        assert!(unrelated.exists(), "unrelated suffix must never be touched");
+        assert!(bad_name.exists(), "non-date name must never be touched");
+        assert!(other.exists(), "unrelated file must never be touched");
+        assert!(out.exists(), "the just-written backup must be kept");
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

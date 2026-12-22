@@ -7,10 +7,12 @@
 
 use crate::ha::{CommandTransport, ServiceRequest};
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 pub use crate::config::TelegramConfig;
 use crate::domain::types::Alert;
@@ -21,6 +23,14 @@ pub const DEFAULT_NOTIFY_SERVICE: &str = "notify.mobile_app_iphone_de_loic";
 /// Alias kept explicit for callers that refer to the channel rather than the
 /// Home Assistant service name.
 pub const DEFAULT_HA_MOBILE_SERVICE: &str = DEFAULT_NOTIFY_SERVICE;
+
+/// Timeout applied to every external HTTP notification request (Discord,
+/// Telegram, HA REST fallback) so a hung webhook can never block forever.
+pub const EXTERNAL_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded queue capacity for external HTTP notification dispatch. When the
+/// queue is full the notification is dropped with a warning rather than
+/// blocking the caller.
+pub const EXTERNAL_QUEUE_CAPACITY: usize = 64;
 
 /// Delivery configuration for [`Notifier`].
 ///
@@ -202,16 +212,29 @@ struct HaHttpConfig {
     token: String,
 }
 
+/// One external HTTP notification handed to the bounded worker. The URL may
+/// embed a secret (Telegram bot token) and is therefore never logged; only
+/// the static `channel` label appears in diagnostics.
+struct ExternalRequest {
+    channel: &'static str,
+    url: String,
+    bearer_token: Option<String>,
+    body: Value,
+}
+
 /// Real multi-channel notifier.
 ///
 /// HA delivery can use the same [`CommandTransport`] as the executor, or an
-/// explicitly configured HTTP base URL/token. Discord and Telegram use
-/// `reqwest`; constructing this type never performs a request.
+/// explicitly configured HTTP base URL/token. Discord, Telegram, and the HA
+/// REST fallback are dispatched through a bounded async worker so a hung
+/// external webhook never blocks the daemon's event loop or WS heartbeats;
+/// constructing this type never performs a request.
 pub struct Notifier {
     config: NotifierConfig,
     ha_transport: Option<Arc<dyn CommandTransport>>,
     ha_http: Option<HaHttpConfig>,
     client: Option<reqwest::Client>,
+    external_tx: Mutex<Option<mpsc::Sender<ExternalRequest>>>,
 }
 
 impl fmt::Debug for Notifier {
@@ -235,7 +258,12 @@ impl Notifier {
             config,
             ha_transport: None,
             ha_http: None,
-            client: reqwest::Client::builder().build().ok(),
+            client: reqwest::Client::builder()
+                .timeout(EXTERNAL_HTTP_TIMEOUT)
+                .use_rustls_tls()
+                .build()
+                .ok(),
+            external_tx: Mutex::new(None),
         }
     }
 
@@ -327,14 +355,14 @@ impl Notifier {
             }
         }
         if routing.discord {
-            if let Err(error) = self.send_discord(alert, shadow).await {
+            if let Err(error) = self.send_discord(alert, shadow) {
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
             }
         }
         if routing.telegram {
-            if let Err(error) = self.send_telegram(alert).await {
+            if let Err(error) = self.send_telegram(alert) {
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -345,6 +373,34 @@ impl Notifier {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// Return the worker sender, spawning the bounded external-HTTP worker on
+    /// first use. Returns `None` when no HTTP client or no Tokio runtime is
+    /// available; the caller turns that into a clean error.
+    fn external_sender(&self) -> Option<mpsc::Sender<ExternalRequest>> {
+        let client = self.client.clone()?;
+        let mut guard = lock_mutex(&self.external_tx);
+        if let Some(sender) = guard.as_ref() {
+            return Some(sender.clone());
+        }
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let (sender, receiver) = mpsc::channel(EXTERNAL_QUEUE_CAPACITY);
+        handle.spawn(run_external_worker(receiver, client));
+        *guard = Some(sender.clone());
+        Some(sender)
+    }
+
+    /// Enqueue one external HTTP notification without ever blocking. A full
+    /// queue drops the notification with a warning and returns cleanly; a
+    /// hung webhook therefore cannot stall the daemon's event loop.
+    fn enqueue_external(&self, job: ExternalRequest) -> Result<(), NotifyError> {
+        let Some(sender) = self.external_sender() else {
+            return Err(NotifyError::new(
+                "external notification HTTP worker is unavailable",
+            ));
+        };
+        try_enqueue(&sender, job)
     }
 
     async fn send_ha(&self, service_id: &str, alert: &Alert) -> Result<(), NotifyError> {
@@ -373,59 +429,35 @@ impl Notifier {
                 "HA notification transport is not configured",
             ));
         };
-        let Some(client) = &self.client else {
-            return Err(NotifyError::new("HA HTTP client is unavailable"));
-        };
+        // HA REST fallback: external HTTP, dispatched through the bounded
+        // worker like Discord and Telegram.
         let url = format!(
             "{}/api/services/{domain}/{service}",
             http.base_url.trim_end_matches('/')
         );
-        let response = client
-            .post(url)
-            .bearer_auth(&http.token)
-            .json(&data)
-            .send()
-            .await
-            .map_err(|error| http_error("HA", error))?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(NotifyError::new(format!(
-                "HA notification returned HTTP {}",
-                response.status()
-            )))
-        }
+        self.enqueue_external(ExternalRequest {
+            channel: "HA",
+            url,
+            bearer_token: Some(http.token.clone()),
+            body: data,
+        })
     }
 
-    async fn send_discord(&self, alert: &Alert, shadow: bool) -> Result<(), NotifyError> {
+    fn send_discord(&self, alert: &Alert, shadow: bool) -> Result<(), NotifyError> {
         let Some(url) = &self.config.discord_webhook_url else {
             return Ok(());
         };
-        let Some(client) = &self.client else {
-            return Err(NotifyError::new("Discord HTTP client is unavailable"));
-        };
-        let response = client
-            .post(url)
-            .json(&json!({ "content": self.discord_text(alert, shadow) }))
-            .send()
-            .await
-            .map_err(|error| http_error("Discord", error))?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(NotifyError::new(format!(
-                "Discord notification returned HTTP {}",
-                response.status()
-            )))
-        }
+        self.enqueue_external(ExternalRequest {
+            channel: "Discord",
+            url: url.clone(),
+            bearer_token: None,
+            body: json!({ "content": self.discord_text(alert, shadow) }),
+        })
     }
 
-    async fn send_telegram(&self, alert: &Alert) -> Result<(), NotifyError> {
+    fn send_telegram(&self, alert: &Alert) -> Result<(), NotifyError> {
         let Some(telegram) = &self.config.telegram else {
             return Ok(());
-        };
-        let Some(client) = &self.client else {
-            return Err(NotifyError::new("Telegram HTTP client is unavailable"));
         };
         // The token is necessarily part of Telegram's API URL. Never include
         // the URL or reqwest's URL-bearing error text in logs or errors.
@@ -433,22 +465,64 @@ impl Notifier {
             "https://api.telegram.org/bot{}/sendMessage",
             telegram.bot_token
         );
-        let response = client
-            .post(url)
-            .json(&json!({
+        self.enqueue_external(ExternalRequest {
+            channel: "Telegram",
+            url,
+            bearer_token: None,
+            body: json!({
                 "chat_id": telegram.chat_id,
                 "text": self.telegram_text(alert),
-            }))
-            .send()
-            .await
-            .map_err(|error| http_error("Telegram", error))?;
-        if response.status().is_success() {
+            }),
+        })
+    }
+}
+
+/// Non-blocking enqueue used by [`Notifier::enqueue_external`]. On a full
+/// queue the notification is dropped with a `tracing::warn!` and `Ok(())` is
+/// returned so the caller never hangs; a closed worker is a real error.
+fn try_enqueue(
+    sender: &mpsc::Sender<ExternalRequest>,
+    job: ExternalRequest,
+) -> Result<(), NotifyError> {
+    match sender.try_send(job) {
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Full(job)) => {
+            tracing::warn!(
+                channel = job.channel,
+                "external notification queue full; dropping notification"
+            );
             Ok(())
-        } else {
-            Err(NotifyError::new(format!(
-                "Telegram notification returned HTTP {}",
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(NotifyError::new("external notification worker is closed"))
+        }
+    }
+}
+
+/// Bounded external-HTTP worker: sequentially delivers queued Discord,
+/// Telegram, and HA REST notifications with the client's 10 s timeout, so one
+/// hung webhook delays only later notifications, never the caller. Delivery
+/// errors are logged here; URLs and tokens are never included.
+async fn run_external_worker(
+    mut receiver: mpsc::Receiver<ExternalRequest>,
+    client: reqwest::Client,
+) {
+    while let Some(job) = receiver.recv().await {
+        let mut request = client.post(&job.url).json(&job.body);
+        if let Some(token) = &job.bearer_token {
+            request = request.bearer_auth(token);
+        }
+        let result = match request.send().await {
+            Ok(response) if response.status().is_success() => Ok(()),
+            Ok(response) => Err(NotifyError::new(format!(
+                "{} notification returned HTTP {}",
+                job.channel,
                 response.status()
-            )))
+            ))),
+            Err(error) => Err(http_error(job.channel, error)),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, channel = job.channel, "external notification delivery failed");
         }
     }
 }
@@ -604,5 +678,131 @@ mod tests {
         assert!(!sent[0].1);
         assert_eq!(sent[1].0.severity, Severity::Info);
         assert!(sent[1].1);
+    }
+
+    // --- Lot B: bounded external HTTP worker ---
+
+    fn external_job(channel: &'static str) -> ExternalRequest {
+        ExternalRequest {
+            channel,
+            url: "https://example.invalid/hook".to_owned(),
+            bearer_token: None,
+            body: json!({"content": "test"}),
+        }
+    }
+
+    #[test]
+    fn lot_b_client_uses_ten_second_timeout_and_bounded_queue() {
+        assert_eq!(EXTERNAL_HTTP_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(EXTERNAL_QUEUE_CAPACITY, 64);
+        let notifier = Notifier::new(configured());
+        assert!(
+            notifier.client.is_some(),
+            "reqwest client with rustls + timeout must build"
+        );
+    }
+
+    #[tokio::test]
+    async fn lot_b_enqueue_does_not_block_when_queue_is_full() {
+        // Capacity 1, receiver held but never drained: the second enqueue
+        // hits TrySendError::Full and must return cleanly and immediately.
+        let (sender, receiver) = mpsc::channel::<ExternalRequest>(1);
+        try_enqueue(&sender, external_job("Discord")).unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(50), async {
+            try_enqueue(&sender, external_job("Discord"))
+        })
+        .await
+        .expect("enqueue blocked on a full queue");
+        assert!(result.is_ok(), "full queue must drop cleanly, not error");
+
+        // A closed worker is a real error, still without blocking.
+        drop(receiver);
+        let closed = try_enqueue(&sender, external_job("Telegram"));
+        assert!(closed.is_err());
+    }
+
+    #[tokio::test]
+    async fn lot_b_hung_external_webhook_never_blocks_send() {
+        // A listener that completes the TCP handshake but never answers HTTP.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = NotifierConfig {
+            notify_services: Vec::new(),
+            shadow_discord: false,
+            discord_webhook_url: Some(format!("http://{address}/hook")),
+            telegram: None,
+        };
+        let notifier = Notifier::new(config);
+
+        // send() only enqueues; the worker hangs on the silent server until
+        // its own 10 s timeout. The caller must return immediately.
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            notifier.send(&alert(Severity::Critical), false),
+        )
+        .await
+        .expect("send blocked on a hung external webhook");
+        assert!(result.is_ok(), "enqueue must succeed: {result:?}");
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn lot_b_worker_delivers_queued_notification_to_local_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buffer = vec![0u8; 4096];
+            let mut raw = Vec::new();
+            loop {
+                let read = stream.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+                if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&raw).into_owned();
+            let body = r#"{"ok":true}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = received_tx.send(request);
+        });
+
+        let config = NotifierConfig {
+            notify_services: Vec::new(),
+            shadow_discord: false,
+            discord_webhook_url: Some(format!("http://{address}/hook")),
+            telegram: None,
+        };
+        let notifier = Notifier::new(config);
+        notifier
+            .send(&alert(Severity::Critical), false)
+            .await
+            .unwrap();
+
+        let request = tokio::time::timeout(Duration::from_secs(5), received_rx)
+            .await
+            .expect("worker did not deliver the queued notification")
+            .unwrap();
+        assert!(
+            request.contains("POST /hook"),
+            "unexpected request: {request}"
+        );
+        assert!(
+            !request.contains("[SHADOW]"),
+            "live alert leaked shadow marker"
+        );
+        server.abort();
     }
 }

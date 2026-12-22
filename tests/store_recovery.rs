@@ -179,6 +179,39 @@ fn wal_foreign_keys_and_busy_timeout_on_file_database() {
 }
 
 #[test]
+fn lot_b_backup_raises_busy_timeout_to_thirty_seconds() {
+    let dir = temp_dir("lotb-busy-timeout");
+    let db = dir.join("hestia.db");
+    let store = SqliteStore::open(&db).unwrap();
+    let busy_timeout: i64 = store
+        .connection()
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy_timeout, 5_000, "default pragma must stay 5 s");
+
+    // The backup operation raises the timeout so a concurrent live writer
+    // cannot fail VACUUM INTO with SQLITE_BUSY.
+    let destination = dir.join("backup.db");
+    store.backup(&destination).unwrap();
+    let busy_timeout: i64 = store
+        .connection()
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy_timeout, 30_000);
+    assert!(destination.exists());
+
+    // The helper is directly callable and exact.
+    store.set_busy_timeout(7_500).unwrap();
+    let busy_timeout: i64 = store
+        .connection()
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy_timeout, 7_500);
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn in_memory_database_is_supported() {
     // Both the explicit constructor and the ":memory:" path work; WAL is not
     // applicable to in-memory databases but every other feature is.

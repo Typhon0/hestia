@@ -389,21 +389,40 @@ def record_check(results, passed, label):
 
 
 def shadow_span_ms(database):
+    """Soak span across every populated history table.
+
+    A clean 72 h shadow soak with ZERO divergences writes no shadow_diff_log
+    row, so the span must come from real activity: temp_samples primarily,
+    combined with action_log and shadow_diff_log via MIN/MAX across whichever
+    tables are populated. Read-only SQLite URI (?mode=ro) throughout.
+    """
     if not database.is_file():
         raise CutoverError("shadow DB is missing")
     try:
         connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
         try:
-            row = connection.execute(
-                "SELECT MIN(ts_ms), MAX(ts_ms) FROM shadow_diff_log"
-            ).fetchone()
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            bounds = []
+            for table in ("temp_samples", "action_log", "shadow_diff_log"):
+                if table not in tables:
+                    continue
+                row = connection.execute(
+                    f"SELECT MIN(ts_ms), MAX(ts_ms) FROM {table}"
+                ).fetchone()
+                if row is not None and row[0] is not None and row[1] is not None:
+                    bounds.append((row[0], row[1]))
         finally:
             connection.close()
     except sqlite3.Error:
-        raise CutoverError("shadow DB or shadow_diff_log is unreadable") from None
-    if row is None or row[0] is None or row[1] is None:
+        raise CutoverError("shadow DB or history tables are unreadable") from None
+    if not bounds:
         raise CutoverError("shadow DB has no history")
-    return row[1] - row[0]
+    return max(high for _, high in bounds) - min(low for low, _ in bounds)
 
 
 def persistent_episode_count(binary, environment):

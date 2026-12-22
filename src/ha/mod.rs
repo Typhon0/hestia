@@ -53,6 +53,11 @@ impl ConnectionState {
 pub enum TransportError {
     #[error("application-level service timeout: {0}")]
     Timeout(String),
+    /// The frame never left the process: the websocket command queue was
+    /// full. Distinct from [`TransportError::Timeout`] because no ViCare
+    /// quota was consumed and no in-flight hold is justified.
+    #[error("websocket command queue full: {0}")]
+    QueueFull(String),
     #[error("websocket disconnected: {0}")]
     Disconnected(String),
     #[error("websocket closed: {0}")]

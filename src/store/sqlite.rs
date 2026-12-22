@@ -836,6 +836,10 @@ impl SqliteStore {
 
     /// Consistent online backup via `VACUUM INTO`. The destination must not
     /// exist yet.
+    ///
+    /// The busy timeout is raised to 30 s for this operation so a concurrent
+    /// live-daemon writer holds the lock long enough to fail a backup with
+    /// `SQLITE_BUSY` only in genuinely pathological cases.
     pub fn backup(&self, destination: impl AsRef<Path>) -> Result<(), StoreError> {
         let destination = destination.as_ref();
         let destination_str = destination.to_str().ok_or_else(|| {
@@ -844,7 +848,19 @@ impl SqliteStore {
                 destination.display()
             ))
         })?;
+        self.set_busy_timeout(30_000)?;
         self.conn.execute("VACUUM INTO ?1", [destination_str])?;
+        Ok(())
+    }
+
+    /// Set the SQLite busy timeout (milliseconds) on this connection.
+    ///
+    /// Used to give lock-sensitive operations such as `VACUUM INTO` more
+    /// headroom against a concurrent writer than the default 5 s.
+    pub fn set_busy_timeout(&self, millis: u32) -> Result<(), StoreError> {
+        // `millis` is a `u32`, so the interpolated pragma cannot inject SQL.
+        self.conn
+            .execute_batch(&format!("PRAGMA busy_timeout = {millis};"))?;
         Ok(())
     }
 

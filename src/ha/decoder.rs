@@ -22,6 +22,19 @@ const BOOST_TIMER_NOT_AN_INPUT: &str = "timer.hot_water_boost";
 const SECURITY_LOCK_CANONICAL: &str = "input_boolean.securite_vanne_chambre_bloquee";
 const SECURITY_LOCK_LEGACY: &str = "input_boolean.security_valve_locked";
 
+/// Entities this daemon publishes itself over MQTT/HA. Reacting to their own
+/// `state_changed` echoes would re-trigger an evaluation for every publication
+/// (feedback storm), so the event path drops them unless live shadow parity
+/// with the legacy YAML automations explicitly requires them.
+pub const SELF_PUBLISHED_ENTITIES: [&str; 6] = [
+    "sensor.vitrocrossal_bruleur_temps_ecs_jour",
+    "sensor.consigne_chauffage_salon",
+    "sensor.consigne_chauffage_chambre",
+    "sensor.gaz_kwh_hier",
+    "sensor.gaz_kwh_avant_hier",
+    "sensor.gaz_kwh_j_3",
+];
+
 /// One typed Home Assistant state object.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HaState {
@@ -344,10 +357,28 @@ fn parse_input_datetime(raw: &str) -> Result<i64, ReadingError> {
 
 /// Read an HA `input_datetime` as absolute Unix epoch milliseconds.
 ///
-// Naive HA values are interpreted in Europe/Paris. Ambiguous and nonexistent
-/// local times are rejected rather than assigned an arbitrary instant.
+/// HA exposes an unambiguous numeric `timestamp` attribute (Unix epoch
+/// seconds) on `input_datetime` entities; it is preferred over the local
+/// wall-clock string so autumn DST overlap hours resolve deterministically.
+/// Naive string values are interpreted in Europe/Paris and ambiguous or
+/// nonexistent local times are rejected rather than assigned an arbitrary
+/// instant; the string is only parsed when the attribute is absent.
 pub fn read_input_datetime(state: Option<&HaState>) -> SensorReading<i64> {
-    into_reading(valid_state(state).and_then(|state| parse_input_datetime(&state.state)))
+    into_reading(
+        valid_state(state).and_then(|state| match state.attributes.get("timestamp") {
+            None | Some(Value::Null) => parse_input_datetime(&state.state),
+            Some(value) => parse_number_value(value).and_then(|seconds| {
+                let millis = seconds * 1000.0;
+                if millis.is_finite() {
+                    Ok(millis as i64)
+                } else {
+                    Err(parse_error(
+                        "input_datetime timestamp is outside the supported range",
+                    ))
+                }
+            }),
+        }),
+    )
 }
 
 fn format_gazpar_date(date: NaiveDate) -> Result<String, ReadingError> {
@@ -562,6 +593,22 @@ pub fn is_input_entity(entity_id: &str) -> bool {
             | "sensor.consigne_chauffage_salon"
             | "sensor.consigne_chauffage_chambre"
     )
+}
+
+/// Mode-aware variant of [`is_input_entity`] for the WS event path.
+///
+/// When `publish_shadow_prefix` is `true` the daemon deliberately mirrors its
+/// own publications for live shadow parity with the legacy YAML automations,
+/// so this behaves exactly like [`is_input_entity`]. When it is `false` the
+/// six [`SELF_PUBLISHED_ENTITIES`] are excluded: their `state_changed` events
+/// are only the daemon's own MQTT echo, and reacting to them would close an
+/// evaluation feedback loop. Snapshot decoding is unaffected either way —
+/// [`snapshot_from_states`] still reads these entities from full state dumps.
+pub fn is_input_entity_for_mode(entity_id: &str, publish_shadow_prefix: bool) -> bool {
+    if !publish_shadow_prefix && SELF_PUBLISHED_ENTITIES.contains(&entity_id) {
+        return false;
+    }
+    is_input_entity(entity_id)
 }
 
 /// Build a complete typed snapshot from HA states.
@@ -1125,6 +1172,105 @@ mod tests {
         ] {
             assert!(!is_input_entity(entity_id), "unexpected input {entity_id}");
         }
+    }
+
+    #[test]
+    fn lot_b_input_entity_for_mode_drops_self_published_echoes_unless_shadow_parity() {
+        // Without shadow parity the six self-published entities are dropped
+        // from the event path, eliminating the HA state_changed echo loop.
+        for entity_id in SELF_PUBLISHED_ENTITIES {
+            assert!(
+                is_input_entity(entity_id),
+                "snapshot whitelist must keep {entity_id}"
+            );
+            assert!(
+                !is_input_entity_for_mode(entity_id, false),
+                "echo loop still open for {entity_id}"
+            );
+            assert!(
+                is_input_entity_for_mode(entity_id, true),
+                "live shadow parity lost for {entity_id}"
+            );
+        }
+        // Every other input is unaffected by the mode flag.
+        for entity_id in [
+            "sensor.thermo_1_temperature",
+            "climate.vitrocrossal_300_cu3a_heating",
+            "input_boolean.securite_vanne_chambre_bloquee",
+            "sensor.gaz_kwh_jour",
+        ] {
+            assert!(is_input_entity_for_mode(entity_id, false));
+            assert!(is_input_entity_for_mode(entity_id, true));
+        }
+        for entity_id in ["sensor.hestia_mode", "light.salon", "timer.hot_water_boost"] {
+            assert!(!is_input_entity_for_mode(entity_id, false));
+            assert!(!is_input_entity_for_mode(entity_id, true));
+        }
+    }
+
+    #[test]
+    fn lot_b_input_datetime_prefers_numeric_timestamp_on_ambiguous_dst_hour() {
+        // 2026-10-25 02:30:00 Europe/Paris is ambiguous (autumn DST overlap):
+        // the naive string is rejected, but HA's numeric `timestamp` attribute
+        // (Unix epoch seconds) resolves it unambiguously.
+        let naive_ambiguous =
+            NaiveDateTime::parse_from_str("2026-10-25 02:30:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let (first, second) = match Paris.from_local_datetime(&naive_ambiguous) {
+            LocalResult::Ambiguous(first, second) => (first, second),
+            other => panic!("expected ambiguous local time, got {other:?}"),
+        };
+        for occurrence in [first, second] {
+            let epoch_s = occurrence.timestamp();
+            let with_timestamp = state_with_attributes(
+                "input_datetime.test",
+                "2026-10-25 02:30:00",
+                json!({"timestamp": epoch_s}),
+            );
+            assert_eq!(
+                read_input_datetime(Some(&with_timestamp)),
+                valid(epoch_s * 1000),
+                "numeric timestamp attribute must win over the ambiguous string"
+            );
+            // Float JSON numbers are accepted too.
+            let with_float = state_with_attributes(
+                "input_datetime.test",
+                "2026-10-25 02:30:00",
+                json!({"timestamp": epoch_s as f64}),
+            );
+            assert_eq!(
+                read_input_datetime(Some(&with_float)),
+                valid(epoch_s * 1000)
+            );
+        }
+
+        // Without the attribute the ambiguous string is still rejected.
+        assert_parse_error(read_input_datetime(Some(&state(
+            "input_datetime.test",
+            "2026-10-25 02:30:00",
+        ))));
+        // A null attribute falls back to the string as well.
+        let null_timestamp = state_with_attributes(
+            "input_datetime.test",
+            "2026-01-15 12:34:56",
+            json!({"timestamp": null}),
+        );
+        assert_eq!(
+            read_input_datetime(Some(&null_timestamp)),
+            valid(1_768_476_896_000)
+        );
+        // A present but malformed attribute is a strict parse error, never a
+        // silent fallback to the wall-clock string.
+        let malformed = state_with_attributes(
+            "input_datetime.test",
+            "2026-01-15 12:34:56",
+            json!({"timestamp": "not-a-number"}),
+        );
+        assert_parse_error(read_input_datetime(Some(&malformed)));
+        // Unambiguous strings keep working when the attribute is absent.
+        assert_eq!(
+            read_input_datetime(Some(&state("input_datetime.test", "2026-01-15 12:34:56"))),
+            valid(1_768_476_896_000)
+        );
     }
 
     #[test]

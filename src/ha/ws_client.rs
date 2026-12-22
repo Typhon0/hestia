@@ -183,8 +183,10 @@ impl WsClient {
         self.set_state(ConnectionState::Disconnected);
         self.drain_events_now();
 
-        let subscribe_id = self.allocate_id()?;
+        // Allocation order mirrors the send order: the quiet `hestia_command`
+        // subscription is established first.
         let command_subscribe_id = self.allocate_id()?;
+        let subscribe_id = self.allocate_id()?;
         let handshake = async {
             let connected =
                 time::timeout(CONNECT_TIMEOUT, connect_async(self.ha_ws_url.as_ref())).await;
@@ -221,55 +223,28 @@ impl WsClient {
                 }
             }
 
-            send_json_message(&mut socket, subscribe_message(subscribe_id)).await?;
+            // Subscribe to the low-volume `hestia_command` event FIRST, then
+            // to `state_changed`: on a busy instance the state_changed
+            // subscription result can sit behind a long event burst, and
+            // ordering the quiet subscription first reduces the chance of
+            // hitting MAX_HANDSHAKE_EVENTS before either result arrives.
             let mut queued_events = Vec::new();
-            loop {
-                let message = read_json_message(&mut socket).await?;
-                if result_id(&message) == Some(subscribe_id) {
-                    let _ = decode_result(&message)?;
-                    break;
-                }
-                if message_type(&message) == Some("event") {
-                    if queued_events.len() >= MAX_HANDSHAKE_EVENTS {
-                        return Err(TransportError::InvalidResponse(
-                            "too many events arrived before the subscription result".to_owned(),
-                        ));
-                    }
-                    queued_events.push(message);
-                    continue;
-                }
-                if message_type(&message) == Some("pong") {
-                    continue;
-                }
-                return Err(TransportError::InvalidResponse(
-                    "unexpected message while subscribing to state_changed".to_owned(),
-                ));
-            }
-
             send_json_message(&mut socket, command_subscribe_message(command_subscribe_id)).await?;
-            loop {
-                let message = read_json_message(&mut socket).await?;
-                if result_id(&message) == Some(command_subscribe_id) {
-                    let _ = decode_result(&message)?;
-                    break;
-                }
-                if message_type(&message) == Some("event") {
-                    if queued_events.len() >= MAX_HANDSHAKE_EVENTS {
-                        return Err(TransportError::InvalidResponse(
-                            "too many events arrived before the command subscription result"
-                                .to_owned(),
-                        ));
-                    }
-                    queued_events.push(message);
-                    continue;
-                }
-                if message_type(&message) == Some("pong") {
-                    continue;
-                }
-                return Err(TransportError::InvalidResponse(
-                    "unexpected message while subscribing to hestia_command".to_owned(),
-                ));
-            }
+            await_subscription_result(
+                &mut socket,
+                command_subscribe_id,
+                &mut queued_events,
+                "hestia_command",
+            )
+            .await?;
+            send_json_message(&mut socket, subscribe_message(subscribe_id)).await?;
+            await_subscription_result(
+                &mut socket,
+                subscribe_id,
+                &mut queued_events,
+                "state_changed",
+            )
+            .await?;
             Ok((socket, queued_events))
         }
         .await;
@@ -430,9 +405,10 @@ impl WsClient {
         };
         if let Err(error) = sender.try_send(command) {
             return Err(match error {
-                mpsc::error::TrySendError::Full(_) => TransportError::Timeout(format!(
-                    "{operation} exceeded the websocket command queue capacity"
-                )),
+                // The frame never left the process: report QueueFull, not
+                // Timeout, so the executor neither charges ViCare quota nor
+                // holds the in-flight slot for a write that never happened.
+                mpsc::error::TrySendError::Full(_) => command_queue_full_error(operation),
                 mpsc::error::TrySendError::Closed(_) => {
                     self.set_state(ConnectionState::Disconnected);
                     TransportError::Disconnected("websocket actor is not running".to_owned())
@@ -514,6 +490,15 @@ impl HaClient for WsClient {
 
 fn auth_message(token: &str) -> Value {
     json!({"type": "auth", "access_token": token})
+}
+
+/// Error returned when the websocket command queue is full. Deliberately
+/// `QueueFull`, never `Timeout`: the frame never left the process, so no
+/// ViCare quota was consumed and no in-flight hold is justified.
+fn command_queue_full_error(operation: &'static str) -> TransportError {
+    TransportError::QueueFull(format!(
+        "{operation} exceeded the websocket command queue capacity"
+    ))
 }
 
 fn subscribe_message(id: u64) -> Value {
@@ -703,8 +688,34 @@ fn decode_result(value: &Value) -> Result<Value, TransportError> {
     }
 }
 
+/// Whether a decoded event may enter the broadcast channel.
+///
+/// Non-Hestia `state_changed` events are dropped here, inside the reader, so
+/// a busy HA instance can never fill the 2,048-slot broadcast channel with
+/// entities the daemon does not consume. `hestia_command` events and the WS
+/// heartbeat helper always pass. Filtering of the daemon's own published
+/// entities is mode-specific and happens in the runtime (see
+/// [`crate::ha::decoder::is_input_entity_for_mode`]); the reader keeps the
+/// plain whitelist so live shadow parity still works.
+fn event_is_relevant(event: &HaEvent) -> bool {
+    event.command.is_some()
+        || event.entity_id == super::executor::HEARTBEAT_ENTITY
+        || crate::ha::decoder::is_input_entity(&event.entity_id)
+}
+
 fn dispatch_event(events: &broadcast::Sender<EventEnvelope>, value: &Value) {
-    let _ = events.send(parse_event(value));
+    match parse_event(value) {
+        Ok(event) => {
+            if event_is_relevant(&event) {
+                let _ = events.send(Ok(event));
+            }
+        }
+        // Parse failures still reach the runtime: a malformed frame from HA
+        // indicates a protocol problem, not an irrelevant entity.
+        Err(error) => {
+            let _ = events.send(Err(error));
+        }
+    }
 }
 
 fn process_value(
@@ -939,6 +950,42 @@ async fn run_connection<W, R>(
         None => TransportError::Closed("websocket actor stopped".to_owned()),
     };
     fail_pending(&mut pending, terminal);
+}
+
+/// Read messages until the result of one `subscribe_events` request arrives,
+/// queueing any events that race ahead of it (bounded by
+/// MAX_HANDSHAKE_EVENTS) and ignoring pongs.
+async fn await_subscription_result<S>(
+    socket: &mut WebSocketStream<S>,
+    subscribe_id: u64,
+    queued_events: &mut Vec<Value>,
+    subscription_name: &'static str,
+) -> Result<(), TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        let message = read_json_message(socket).await?;
+        if result_id(&message) == Some(subscribe_id) {
+            let _ = decode_result(&message)?;
+            return Ok(());
+        }
+        if message_type(&message) == Some("event") {
+            if queued_events.len() >= MAX_HANDSHAKE_EVENTS {
+                return Err(TransportError::InvalidResponse(format!(
+                    "too many events arrived before the {subscription_name} subscription result"
+                )));
+            }
+            queued_events.push(message);
+            continue;
+        }
+        if message_type(&message) == Some("pong") {
+            continue;
+        }
+        return Err(TransportError::InvalidResponse(format!(
+            "unexpected message while subscribing to {subscription_name}"
+        )));
+    }
 }
 
 async fn read_json_message<S>(socket: &mut WebSocketStream<S>) -> Result<Value, TransportError>
@@ -1257,5 +1304,176 @@ mod tests {
         let debug = format!("{client:?}");
         assert!(!debug.contains("dummy-token"));
         assert!(debug.contains("<redacted>"));
+    }
+
+    // --- Lot B ---
+
+    #[test]
+    fn lot_b_full_command_queue_is_queue_full_not_timeout() {
+        let error = command_queue_full_error("call_service");
+        assert!(
+            matches!(error, TransportError::QueueFull(_)),
+            "full queue must be QueueFull, got {error:?}"
+        );
+        assert!(
+            !matches!(error, TransportError::Timeout(_)),
+            "full queue must never masquerade as a ViCare timeout"
+        );
+        assert!(error.to_string().contains("call_service"));
+    }
+
+    #[test]
+    fn lot_b_reader_filter_drops_non_hestia_events_but_keeps_inputs() {
+        let state_changed = |entity_id: &str| {
+            json!({
+                "type": "event",
+                "event": {
+                    "event_type": "state_changed",
+                    "data": {
+                        "entity_id": entity_id,
+                        "old_state": null,
+                        "new_state": null
+                    }
+                }
+            })
+        };
+        for relevant in [
+            "sensor.thermo_1_temperature",
+            "climate.vitrocrossal_300_cu3a_heating",
+            "input_datetime.hestia_heartbeat",
+            // Self-published entities stay allowed at the reader; the
+            // mode-specific drop happens in the runtime.
+            "sensor.gaz_kwh_hier",
+            "sensor.consigne_chauffage_salon",
+        ] {
+            let event = parse_event(&state_changed(relevant)).unwrap();
+            assert!(event_is_relevant(&event), "reader must keep {relevant}");
+        }
+        for irrelevant in ["light.salon", "sensor.unrelated", "media_player.tv"] {
+            let event = parse_event(&state_changed(irrelevant)).unwrap();
+            assert!(
+                !event_is_relevant(&event),
+                "reader must drop {irrelevant} before the broadcast channel"
+            );
+        }
+        // hestia_command events always pass.
+        let command = parse_event(&json!({
+            "type": "event",
+            "event": {"event_type": "hestia_command", "data": {"action": "ecs_boost_1h"}}
+        }))
+        .unwrap();
+        assert!(event_is_relevant(&command));
+    }
+
+    #[test]
+    fn lot_b_dispatch_event_filters_irrelevant_entities_from_the_channel() {
+        let (sender, mut receiver) = broadcast::channel(8);
+        let irrelevant = json!({
+            "type": "event",
+            "event": {
+                "event_type": "state_changed",
+                "data": {"entity_id": "light.salon", "old_state": null, "new_state": null}
+            }
+        });
+        dispatch_event(&sender, &irrelevant);
+        assert!(
+            receiver.try_recv().is_err(),
+            "irrelevant entity reached the broadcast channel"
+        );
+
+        let relevant = json!({
+            "type": "event",
+            "event": {
+                "event_type": "state_changed",
+                "data": {
+                    "entity_id": "sensor.thermo_1_temperature",
+                    "old_state": null,
+                    "new_state": null
+                }
+            }
+        });
+        dispatch_event(&sender, &relevant);
+        assert!(receiver.try_recv().is_ok());
+
+        // Parse failures still reach the runtime as errors.
+        dispatch_event(
+            &sender,
+            &json!({"type": "event", "event": {"event_type": "state_changed", "data": {}}}),
+        );
+        match receiver.try_recv() {
+            Ok(Err(_)) => {}
+            other => panic!("expected a parse error envelope, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn lot_b_handshake_subscribes_hestia_command_before_state_changed() {
+        // In-process HA websocket stub: verifies the real subscription order
+        // on the wire, not just the message constructors.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket
+                .send(Message::Text(r#"{"type":"auth_required"}"#.into()))
+                .await
+                .unwrap();
+            let auth = socket.next().await.unwrap().unwrap();
+            let auth: Value =
+                serde_json::from_str(&auth.into_text().unwrap()).expect("auth frame is JSON");
+            assert_eq!(auth["type"], "auth");
+            socket
+                .send(Message::Text(r#"{"type":"auth_ok"}"#.into()))
+                .await
+                .unwrap();
+
+            let first = socket.next().await.unwrap().unwrap();
+            let first: Value =
+                serde_json::from_str(&first.into_text().unwrap()).expect("subscribe frame is JSON");
+            assert_eq!(first["type"], "subscribe_events");
+            assert_eq!(
+                first["event_type"], "hestia_command",
+                "the quiet hestia_command subscription must be sent FIRST"
+            );
+            let first_id = first["id"].as_u64().unwrap();
+            socket
+                .send(Message::Text(
+                    json!({"id": first_id, "type": "result", "success": true, "result": null})
+                        .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            let second = socket.next().await.unwrap().unwrap();
+            let second: Value = serde_json::from_str(&second.into_text().unwrap())
+                .expect("subscribe frame is JSON");
+            assert_eq!(
+                second["event_type"], "state_changed",
+                "state_changed must be subscribed SECOND"
+            );
+            let second_id = second["id"].as_u64().unwrap();
+            socket
+                .send(Message::Text(
+                    json!({"id": second_id, "type": "result", "success": true, "result": null})
+                        .to_string(),
+                ))
+                .await
+                .unwrap();
+            // Hold the socket open briefly so connect() completes cleanly.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let client = WsClient::new(
+            format!("ws://{address}/api/websocket"),
+            "dummy-token".to_owned(),
+        );
+        client.connect().await.expect("handshake must succeed");
+        assert_eq!(client.connection_state(), ConnectionState::Connected);
+        server.await.unwrap();
+        client.disconnect().await.ok();
     }
 }
