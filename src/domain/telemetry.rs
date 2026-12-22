@@ -276,7 +276,7 @@ pub fn evaluate_with_metrics(
         state,
         starts_last_hour,
         cycle_health,
-        gas_ratio_pct(daily_today.as_ref()),
+        gas_ratio_pct(daily_today.as_ref(), now_ms),
     );
 
     let mut sensors = vec![
@@ -624,9 +624,10 @@ fn accumulate_portion(
 /// `converter_factor` belong to the gas domain and are never touched here.
 /// Dates older than yesterday are final and never rewritten (their intervals
 /// may already be pruned, so recomputing them could corrupt persisted totals).
-/// `finalized` marks a Paris date as fully elapsed; a finalized yesterday entry
-/// may still be refined while its intervals are retained (idempotent once
-/// complete).
+/// `finalized` marks a Paris date as fully elapsed. Rollover writes an
+/// unfinalized yesterday from its aggregate; without an aggregate it only
+/// finalizes the entry, preserving persisted totals. Finalized entries are
+/// preserved because retained intervals may be partial.
 fn update_daily_energy(
     state: &mut EngineState,
     aggregates: &BTreeMap<String, DayAggregate>,
@@ -645,6 +646,13 @@ fn update_daily_energy(
     if !aggregates.contains_key(today) {
         let entry = state.daily_mut(today, now_ms);
         write_day_aggregate(entry, &DayAggregate::default(), true, now_ms);
+    }
+    if !aggregates.contains_key(yesterday) {
+        let entry = state.daily_mut(yesterday, now_ms);
+        if !entry.finalized {
+            entry.finalized = true;
+            entry.updated_at_ms = now_ms;
+        }
     }
 }
 
@@ -677,6 +685,9 @@ fn write_day_aggregate(
     is_today: bool,
     now_ms: i64,
 ) {
+    if entry.finalized && !is_today {
+        return;
+    }
     entry.burner_starts = aggregate.burner_starts;
     entry.total_burner_s = aggregate.total_burner_s;
     entry.dhw_burner_s = aggregate.dhw_burner_s;
@@ -979,13 +990,13 @@ fn dhw_off_long_enough(state: &EngineState, dhw_on: Option<bool>, now_ms: i64) -
 // Global health
 // ---------------------------------------------------------------------------
 
-/// Estimated-vs-target gas ratio (%) for the day. `target_kwh` is owned by the
-/// gas domain (DJU-based and day-prorated there); telemetry only reads the
-/// persisted value, so the ratio trails the gas domain by at most one
-/// evaluation. `None` when no usable target has been published yet.
-pub fn gas_ratio_pct(day: Option<&DailyEnergy>) -> Option<f64> {
+/// Estimated-vs-target gas ratio (%) using the same Paris diurnal fraction as
+/// the gas domain. `target_kwh` remains the persisted full-day value; only the
+/// comparison is prorated, so intraday health cannot wait for late evening.
+pub fn gas_ratio_pct(day: Option<&DailyEnergy>, now_ms: i64) -> Option<f64> {
     let day = day?;
-    let target = day.target_kwh?;
+    let local = paris_local(now_ms)?;
+    let target = day.target_kwh? * super::gas::diurnal_fraction(&local);
     if target <= 0.0 || !target.is_finite() {
         return None;
     }
@@ -1548,6 +1559,68 @@ mod tests {
         assert!(yesterday_entry.finalized);
         // The decision carries today's entry.
         assert!(matches!(decision.daily, Some(ref d) if d.paris_date == today));
+    }
+
+    #[test]
+    fn lot2_zero_interval_yesterday_is_created_and_finalized() {
+        let now = paris_ms(NEXT_DAY.0, NEXT_DAY.1, NEXT_DAY.2, 0, 5, 0);
+        let mut state = state_with(Some(false), Some(false));
+
+        let _ = evaluate(&snapshot(valid(false), valid(false)), &mut state, now);
+
+        let yesterday = day_entry(&state, "2026-01-15");
+        assert!(yesterday.finalized);
+        assert_close(yesterday.total_burner_s, 0.0);
+        assert_eq!(yesterday.burner_starts, 0);
+
+        let mut existing = state_with(Some(false), Some(false));
+        {
+            let entry = existing.daily_mut("2026-01-15", 50);
+            entry.total_burner_s = 120.0;
+            entry.estimated_kwh = 12.0;
+        }
+        let _ = evaluate(&snapshot(valid(false), valid(false)), &mut existing, now);
+        let yesterday = day_entry(&existing, "2026-01-15");
+        assert!(yesterday.finalized);
+        assert_close(yesterday.total_burner_s, 120.0);
+        assert_close(yesterday.estimated_kwh, 12.0);
+    }
+
+    #[test]
+    fn lot2_finalized_backfill_survives_partial_midnight_interval() {
+        let now = paris_ms(NEXT_DAY.0, NEXT_DAY.1, NEXT_DAY.2, 0, 5, 0);
+        let mut state = state_with(Some(false), Some(false));
+        let mut backfill = DailyEnergy::empty("2026-01-15", 123);
+        backfill.burner_starts = 7;
+        backfill.total_burner_s = 5_000.0;
+        backfill.dhw_burner_s = 1_000.0;
+        backfill.heat_burner_s = 4_000.0;
+        backfill.estimated_kwh = 40.0;
+        backfill.estimated_heat_kwh = 35.0;
+        backfill.estimated_dhw_kwh = 5.0;
+        backfill.ref_kwh = Some(99.0);
+        backfill.finalized = true;
+        state
+            .daily_energy
+            .insert(backfill.paris_date.clone(), backfill);
+        let mut partial = BinaryInterval::new(
+            IntervalKind::Burner,
+            paris_ms(DAY.0, DAY.1, DAY.2, 23, 55, 0),
+        );
+        partial.end(now);
+        state.binary_intervals.push(partial);
+
+        let _ = evaluate(&snapshot(valid(false), valid(false)), &mut state, now);
+
+        let yesterday = day_entry(&state, "2026-01-15");
+        assert!(yesterday.finalized);
+        assert_eq!(yesterday.burner_starts, 7);
+        assert_close(yesterday.total_burner_s, 5_000.0);
+        assert_close(yesterday.dhw_burner_s, 1_000.0);
+        assert_close(yesterday.heat_burner_s, 4_000.0);
+        assert_close(yesterday.estimated_kwh, 40.0);
+        assert_eq!(yesterday.ref_kwh, Some(99.0));
+        assert_eq!(yesterday.updated_at_ms, 123);
     }
 
     #[test]
@@ -2255,5 +2328,25 @@ mod tests {
             sensor(&decision, "sensor.vitrocrossal_allumages_derniere_heure").value,
             "1"
         );
+    }
+
+    #[test]
+    fn lot2_gas_ratio_uses_the_intraday_prorated_target() {
+        let mut day = DailyEnergy::empty("2026-01-15", 0);
+        day.target_kwh = Some(100.0);
+        day.estimated_kwh = 60.0;
+        let now = paris_ms(2026, 1, 15, 12, 0, 0);
+
+        let ratio = gas_ratio_pct(Some(&day), now);
+
+        assert_close(ratio.unwrap_or(0.0), 150.0);
+        let health = global_health(
+            &snapshot(valid(false), valid(false)),
+            &EngineState::default(),
+            0,
+            None,
+            ratio,
+        );
+        assert_eq!(health, HealthState::GasOverconsumption);
     }
 }

@@ -439,7 +439,7 @@ pub fn evaluate_with_metrics(
     let month_prefix = facts.today_str.get(..7).unwrap_or(facts.today_str.as_str());
     let month_actual = monthly_actual_kwh(state, month_prefix);
     let month_saving = if corrected_metrics {
-        monthly_saving_kwh(state, month_prefix)
+        monthly_saving_kwh(state, month_prefix, now_ms)
     } else {
         legacy_monthly_saving_kwh(facts.ref_kwh, month_actual, facts.now_local.day())
     };
@@ -569,7 +569,7 @@ fn outside_samples(state: &EngineState) -> Vec<(i64, f64)> {
 ///
 /// Invariant: the fraction is a pure function of the local wall clock; it
 /// never depends on consumption data, so midnight cannot spike it.
-fn diurnal_fraction(local: &DateTime<Tz>) -> f64 {
+pub(crate) fn diurnal_fraction(local: &DateTime<Tz>) -> f64 {
     let hour = local.hour() as usize;
     let position = f64::from(local.minute()) / 60.0 + f64::from(local.second()) / 3600.0;
     let lower = DIURNAL_POINTS.get(hour).copied().unwrap_or(FRACTION_MIN);
@@ -767,7 +767,7 @@ fn reconcile_gazpar(
     status
 }
 
-/// Build the Gazpar converter-factor sync command when the newest `daily[0]`
+/// Build the Gazpar converter-factor sync command when the newest `paris_date`
 /// factor is strictly above 9.0 kWh/m³ and differs from the observed helper.
 ///
 /// Invariant: `state.last_gas_converter_factor` tracks only OBSERVED HA
@@ -778,7 +778,10 @@ fn converter_sync_command(snapshot: &WorldSnapshot, state: &mut EngineState) -> 
         state.last_gas_converter_factor = Some(observed);
     }
     let days = snapshot.gazpar_daily.valid()?;
-    let factor = days.first()?.converter_factor?;
+    let latest = days
+        .iter()
+        .max_by(|left, right| left.paris_date.cmp(&right.paris_date))?;
+    let factor = latest.converter_factor?;
     if !factor.is_finite() || factor <= CONVERTER_FACTOR_MIN {
         return None;
     }
@@ -799,7 +802,7 @@ fn converter_sync_command(snapshot: &WorldSnapshot, state: &mut EngineState) -> 
             value: HelperValue::Number(target),
         },
         format!(
-            "Gazpar daily[0] converter factor {target:.2} kWh/m3 above 9.0; syncing {CONVERTER_ENTITY_ID}"
+            "Gazpar newest converter factor {target:.2} kWh/m3 above 9.0; syncing {CONVERTER_ENTITY_ID}"
         ),
     ))
 }
@@ -809,12 +812,16 @@ fn converter_sync_command(snapshot: &WorldSnapshot, state: &mut EngineState) -> 
 /// else the calibrated estimate).
 ///
 /// Invariant: this is a sum of daily references, NEVER `ref_today * day` —
-/// the legacy formula that ignored weather variation within the month. Days
-/// without a reference contribute nothing; `None` when no day has one.
+/// the legacy formula that ignored weather variation within the month. Past
+/// days keep their full reference; today uses the current diurnal fraction.
+/// Days without a reference contribute nothing; `None` when no day has one.
 ///
 /// The engine selects this corrected formula when `HESTIA_CORRECTED_METRICS`
 /// is true (the default). Raw shadow parity uses the legacy formula below.
-fn monthly_saving_kwh(state: &EngineState, month_prefix: &str) -> Option<f64> {
+fn monthly_saving_kwh(state: &EngineState, month_prefix: &str, now_ms: i64) -> Option<f64> {
+    let now_local = paris_datetime(now_ms).ok()?;
+    let today = now_local.date_naive().format("%Y-%m-%d").to_string();
+    let fraction = diurnal_fraction(&now_local);
     let mut saving = 0.0;
     let mut contributing = 0usize;
     for (date, register) in &state.daily_energy {
@@ -822,8 +829,13 @@ fn monthly_saving_kwh(state: &EngineState, month_prefix: &str) -> Option<f64> {
             continue;
         }
         if let Some(ref_kwh) = register.ref_kwh {
+            let reference = if date == &today {
+                ref_kwh * fraction
+            } else {
+                ref_kwh
+            };
             let actual = register.gazpar_kwh.unwrap_or(register.estimated_kwh);
-            saving += ref_kwh - actual;
+            saving += reference - actual;
             contributing += 1;
         }
     }
@@ -1473,6 +1485,12 @@ fn compatibility_sensors(
         condensing_sensor = condensing_sensor.with_attribute("temperature_depart", supply);
     }
 
+    let alignment_sensor = SensorValue::new(SENSOR_GAZPAR_ALIGNMENT, alignment);
+    let alignment_sensor = match &gazpar.latest_date {
+        Some(date) => alignment_sensor.with_attribute("date_officielle", date.clone()),
+        None => alignment_sensor,
+    };
+
     vec![
         numeric_sensor(SENSOR_M3_TODAY, m3_today, 2),
         numeric_sensor(SENSOR_COST_TODAY, product(facts.today_kwh, price), 2),
@@ -1482,8 +1500,7 @@ fn compatibility_sensors(
         numeric_sensor(SENSOR_COST_YESTERDAY, product(yesterday_kwh, price), 2),
         numeric_sensor(SENSOR_GAZPAR_M3, gazpar.latest_m3, 2),
         numeric_sensor(SENSOR_GAZPAR_COST, product(gazpar.latest_kwh, price), 2),
-        SensorValue::new(SENSOR_GAZPAR_ALIGNMENT, alignment)
-            .with_attribute("date_officielle", gazpar.latest_date.clone()),
+        alignment_sensor,
         numeric_sensor(SENSOR_COST_MONTH, product(month_for_cost, price), 2),
         numeric_sensor(SENSOR_COST_YEAR, product(year_for_cost, price), 2),
         numeric_sensor(SENSOR_PROJECTION_MONTH, projection, 1),
@@ -2063,6 +2080,41 @@ mod tests {
     }
 
     #[test]
+    fn lot2_converter_sync_uses_newest_paris_date_regardless_of_order() {
+        let older = GazparDay {
+            paris_date: "2026-01-13".to_owned(),
+            energy_kwh: 40.0,
+            volume_m3: 4.0,
+            converter_factor: Some(10.10),
+        };
+        let newer = GazparDay {
+            paris_date: "2026-01-14".to_owned(),
+            energy_kwh: 50.0,
+            volume_m3: 4.5,
+            converter_factor: Some(10.95),
+        };
+        for days in [
+            vec![older.clone(), newer.clone()],
+            vec![newer.clone(), older.clone()],
+        ] {
+            let mut snapshot = base_snapshot();
+            snapshot.gaz_converter_factor = valid(10.55);
+            snapshot.gazpar_daily = valid(days);
+            let mut state = EngineState::default();
+
+            let command = converter_sync_command(&snapshot, &mut state)
+                .expect("newest factor should require synchronization");
+            match &command.action {
+                CommandAction::SetHelper {
+                    value: HelperValue::Number(value),
+                    ..
+                } => assert_approx(*value, 10.95, 1e-9, "newest Paris date"),
+                _ => panic!("expected numeric converter helper"),
+            }
+        }
+    }
+
+    #[test]
     fn converter_sync_ignores_factors_at_or_below_nine() {
         for factor in [Some(9.0), Some(8.5), None] {
             let mut snapshot = base_snapshot();
@@ -2296,6 +2348,54 @@ mod tests {
     }
 
     #[test]
+    fn lot2_official_date_attribute_is_omitted_only_when_missing() {
+        let snapshot = base_snapshot();
+        let mut state = EngineState::default();
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        assert!(!sensor(&decision, SENSOR_GAZPAR_ALIGNMENT)
+            .attributes
+            .contains_key("date_officielle"));
+
+        let mut snapshot = base_snapshot();
+        snapshot.gazpar_daily = valid(vec![GazparDay {
+            paris_date: "2026-01-14".to_owned(),
+            energy_kwh: 50.0,
+            volume_m3: 4.5,
+            converter_factor: Some(10.55),
+        }]);
+        let mut state = EngineState::default();
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        assert_eq!(
+            sensor(&decision, SENSOR_GAZPAR_ALIGNMENT)
+                .attributes
+                .get("date_officielle")
+                .and_then(|value| value.as_str()),
+            Some("2026-01-14")
+        );
+    }
+
+    #[test]
+    fn lot2_monthly_saving_prorates_today_without_a_midnight_ref_jump() {
+        let mut state = EngineState::default();
+        let mut day = DailyEnergy::empty("2026-12-02", 0);
+        day.ref_kwh = Some(60.0);
+        day.estimated_kwh = 50.0;
+        day.finalized = true;
+        state.daily_energy.insert(day.paris_date.clone(), day);
+
+        let before = monthly_saving_kwh(&state, "2026-12", paris_ms("2026-12-02", "23:59:00"));
+        assert_eq!(before, Some(10.0));
+
+        state.daily_mut("2026-12-03", 0).ref_kwh = Some(60.0);
+        let after = monthly_saving_kwh(&state, "2026-12", paris_ms("2026-12-03", "00:00:00"));
+        assert_eq!(
+            after,
+            Some(13.0),
+            "only the new day's 5% reference fraction is added, not another full 60 kWh"
+        );
+    }
+
+    #[test]
     fn monthly_saving_sums_daily_references_not_reference_times_day() {
         let mut state = EngineState::default();
         let mut day1 = DailyEnergy::empty("2026-12-01", 0);
@@ -2315,9 +2415,10 @@ mod tests {
             .insert(other_month.paris_date.clone(), other_month);
 
         // (100 - 80) + (60 - 55) = 25; NOT ref_today * day_of_month.
-        assert_eq!(monthly_saving_kwh(&state, "2026-12"), Some(25.0));
+        let now = paris_ms("2026-12-03", "00:00:00");
+        assert_eq!(monthly_saving_kwh(&state, "2026-12", now), Some(25.0));
         assert_eq!(monthly_actual_kwh(&state, "2026-12"), Some(135.0));
-        assert_eq!(monthly_saving_kwh(&state, "2026-10"), None);
+        assert_eq!(monthly_saving_kwh(&state, "2026-10", now), None);
         assert_eq!(
             legacy_monthly_saving_kwh(Some(60.0), Some(135.0), 2),
             Some(-15.0)

@@ -646,18 +646,22 @@ fn morning_schedule(
     state: &mut EngineState,
     decision: &mut EcsDecision,
 ) -> Option<Schedule> {
-    if input.frame.minute_of_day != MORNING_START_MIN
+    if !(MORNING_START_MIN..=MORNING_END_MIN).contains(&input.frame.minute_of_day)
         || !state.ecs_rattrapage_matinal_requis
         || input.home != Some(true)
         || input.forced != Some(false)
     {
         return None;
     }
-    let storage_low = match input.storage_c {
-        Some(storage) => storage < 42.0,
-        None => false,
-    };
-    if !storage_low {
+    let storage_c = input.storage_c?;
+    if storage_c >= 42.0 {
+        set_flag(
+            &mut state.ecs_rattrapage_matinal_requis,
+            MORNING_FLAG_ENTITY,
+            false,
+            "morning ECS catch-up satisfied; storage is at least 42C",
+            decision,
+        );
         return None;
     }
 
@@ -671,7 +675,7 @@ fn morning_schedule(
         "morning ECS catch-up started",
         decision,
     );
-    Some(Schedule::new(NORMAL_C, "06:00 morning catch-up"))
+    Some(Schedule::new(NORMAL_C, "06:00-06:30 morning catch-up"))
 }
 
 fn normal_schedule(input: &EvalInput, state: &mut EngineState) -> Schedule {
@@ -1102,8 +1106,8 @@ mod tests {
     }
 
     #[test]
-    fn morning_catchup_rejects_high_storage_and_forced_absence() {
-        for (storage, forced) in [(42.0, false), (41.0, true)] {
+    fn morning_catchup_clears_satisfied_flag_but_preserves_forced_absence() {
+        for (storage, forced, expected_flag) in [(42.0, false, false), (41.0, true, true)] {
             let mut snapshot = base_snapshot();
             snapshot.dhw_storage_temperature = valid(storage);
             snapshot.absence_forced = valid(forced);
@@ -1112,7 +1116,7 @@ mod tests {
             state.ecs_rattrapage_matinal_requis = true;
             let decision = run_at(&snapshot, &mut state, "2026-01-06", "06:00:00", &[]);
             assert_eq!(target(&decision), 10.0);
-            assert!(state.ecs_rattrapage_matinal_requis);
+            assert_eq!(state.ecs_rattrapage_matinal_requis, expected_flag);
             assert!(matches!(state.ecs_state, EcsState::Off));
         }
     }
@@ -1269,5 +1273,51 @@ mod tests {
                 restore_c: 50
             }
         ));
+    }
+
+    #[test]
+    fn lot2_morning_catchup_window_and_high_storage_flag_clear() {
+        for time in ["06:00:00", "06:15:00", "06:30:00"] {
+            let mut snapshot = base_snapshot();
+            snapshot.dhw_storage_temperature = valid(41.0);
+            let mut state = EngineState::default();
+            state.ecs_rattrapage_matinal_requis = true;
+
+            let decision = run_at(&snapshot, &mut state, "2026-01-06", time, &[]);
+
+            assert_eq!(target(&decision), 50.0, "{time}");
+            let start_ms = paris_ms("2026-01-06", time);
+            assert!(matches!(
+                state.ecs_state,
+                EcsState::MorningCatchup { ends_at_utc }
+                    if ends_at_utc == start_ms + 45 * 60 * 1_000
+            ));
+            assert!(!state.ecs_rattrapage_matinal_requis, "{time}");
+        }
+
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_storage_temperature = valid(42.0);
+        snapshot.dhw_target = valid(50.0);
+        let mut state = EngineState::default();
+        state.ecs_rattrapage_matinal_requis = true;
+        let decision = run_at(&snapshot, &mut state, "2026-01-06", "06:15:00", &[]);
+        assert_eq!(target(&decision), 10.0);
+        assert!(matches!(state.ecs_state, EcsState::Off));
+        assert!(!state.ecs_rattrapage_matinal_requis);
+        assert!(decision.commands.iter().any(|command| matches!(
+            &command.action,
+            CommandAction::SetHelper {
+                entity_id,
+                value: crate::domain::types::HelperValue::Bool(false),
+            } if entity_id == "input_boolean.ecs_rattrapage_matinal_requis"
+        )));
+
+        snapshot.dhw_storage_temperature = valid(41.0);
+        let mut state = EngineState::default();
+        state.ecs_rattrapage_matinal_requis = true;
+        let decision = run_at(&snapshot, &mut state, "2026-01-06", "06:31:00", &[]);
+        assert_eq!(target(&decision), 10.0);
+        assert!(state.ecs_rattrapage_matinal_requis);
+        assert!(!matches!(state.ecs_state, EcsState::MorningCatchup { .. }));
     }
 }

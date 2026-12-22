@@ -182,7 +182,7 @@ fn evaluate_inner(
         puits_normal_enabled,
         &lock_update,
     );
-    state.bedroom_demand = control.demand;
+    state.trv_open_demand = control.demand;
 
     let mut decision = TrvDecision::empty();
     decision.desired_target = control.desired_target;
@@ -382,8 +382,9 @@ fn anomaly_input(
     let pump_on = read_value(&snapshot.circulation_pump) == Some(true);
     let dhw_off = read_value(&snapshot.dhw_charging) == Some(false);
     let mode_allows_heat = match read_value(&snapshot.vicare_mode) {
-        Some(VicareMode::Dhw) | Some(VicareMode::DhwAndHeating) => false,
-        Some(VicareMode::ForcedNormal)
+        Some(VicareMode::Dhw) => false,
+        Some(VicareMode::DhwAndHeating)
+        | Some(VicareMode::ForcedNormal)
         | Some(VicareMode::ForcedReduced)
         | Some(VicareMode::Standby)
         | None => true,
@@ -684,7 +685,7 @@ fn build_control(
     // Invariant: the persistent demand bit is the previous open/closed
     // actuator state used by the two hysteresis thresholds.  The observed
     // setpoint is used for write comparison, not as a second demand state.
-    let currently_open = state.bedroom_demand;
+    let currently_open = state.trv_open_demand;
     let (mut desired_target, mut demand) =
         normal_control(target, temperature, currently_open, aeration_active, frost);
     let emergency = starts_last_hour >= PUITS_EMERGENCY_STARTS
@@ -1255,15 +1256,15 @@ mod tests {
         let mut closed_state = EngineState::default();
         let closed = run(&closed_snapshot, &mut closed_state, NOW);
         assert_eq!(closed.desired_target, Some(16.0));
-        assert!(!closed_state.bedroom_demand);
+        assert!(!closed_state.trv_open_demand);
 
         let mut open_snapshot = closed_snapshot.clone();
         open_snapshot.trv_temperature = valid(25.0);
         let mut open_state = EngineState::default();
-        open_state.bedroom_demand = true;
+        open_state.trv_open_demand = true;
         let open = run(&open_snapshot, &mut open_state, NOW);
         assert_eq!(open.desired_target, Some(25.0));
-        assert!(open_state.bedroom_demand);
+        assert!(open_state.trv_open_demand);
     }
 
     #[test]
@@ -1272,7 +1273,7 @@ mod tests {
         snapshot.bedroom_temperature = valid(17.8);
         snapshot.trv_temperature = valid(16.0);
         let mut state = EngineState::default();
-        state.bedroom_demand = true;
+        state.trv_open_demand = true;
         let decision = run(&snapshot, &mut state, NOW);
         assert_eq!(decision.desired_target, Some(25.0));
     }
@@ -1503,7 +1504,7 @@ mod tests {
         state.trv_last_eval_ms = Some(NOW - MINUTE_MS);
         let locked = evaluate_anomaly(&snapshot, &mut state, NOW, &[]);
         assert!(matches!(&state.valve_lock, ValveLockState::Locked { .. }));
-        assert!(!state.bedroom_demand);
+        assert!(!state.trv_open_demand);
         assert_eq!(locked.desired_target, Some(5.0));
         assert!(locked
             .alerts
@@ -1728,5 +1729,20 @@ mod tests {
             .alerts
             .iter()
             .any(|alert| alert.key.contains("voltage")));
+    }
+
+    #[test]
+    fn lot2_dhw_and_heating_allows_anomaly_detection() {
+        let mut snapshot = anomaly_snapshot();
+        snapshot.vicare_mode = valid(VicareMode::DhwAndHeating);
+        let mut state = EngineState::default();
+
+        let decision = evaluate_anomaly(&snapshot, &mut state, NOW, &[]);
+
+        assert!(decision.anomaly_active);
+        assert!(matches!(
+            state.valve_lock,
+            ValveLockState::Suspecting { .. }
+        ));
     }
 }

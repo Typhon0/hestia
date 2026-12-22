@@ -131,7 +131,7 @@ pub fn evaluate(
 
     // Demand is observed thermal state, not confirmation of a ViCare write.
     state.salon_demand = demands.salon;
-    state.bedroom_demand = demands.bedroom;
+    state.heating_bedroom_demand = demands.bedroom;
 
     HeatingDecision {
         salon_target: targets.salon,
@@ -477,7 +477,7 @@ fn calculate_demands(
     let (bedroom, bedroom_frost) = room_demand(
         bedroom_temperature,
         targets.bedroom,
-        state.bedroom_demand,
+        state.heating_bedroom_demand,
         aeration_chambre_active,
     );
     let bedroom_locked =
@@ -873,14 +873,14 @@ fn status_text(
     presence: PresenceContext,
     desired_mode: Option<VicareMode>,
 ) -> String {
-    let away = presence.someone_home == Some(false)
-        || match presence.tier {
-            Some(AbsenceTier::ShortOuting)
-            | Some(AbsenceTier::MediumAway)
-            | Some(AbsenceTier::LongAway)
-            | Some(AbsenceTier::ForcedAway) => true,
-            Some(AbsenceTier::Present) | Some(AbsenceTier::PreheatingReturn) | None => false,
-        };
+    let away = match presence.tier {
+        Some(AbsenceTier::PreheatingReturn) => false,
+        Some(AbsenceTier::ShortOuting)
+        | Some(AbsenceTier::MediumAway)
+        | Some(AbsenceTier::LongAway)
+        | Some(AbsenceTier::ForcedAway) => true,
+        Some(AbsenceTier::Present) | None => presence.someone_home == Some(false),
+    };
     if away {
         return "Absence".to_owned();
     }
@@ -1120,6 +1120,9 @@ mod tests {
         assert_eq!(decision.absence_tier, Some(AbsenceTier::PreheatingReturn));
         assert_eq!(decision.salon_target, Some(19.0));
         assert_eq!(decision.bedroom_target, Some(17.0));
+        assert!(decision.sensors.iter().any(|sensor| {
+            sensor.entity_id == "sensor.chauffage_statut" && sensor.value != "Absence"
+        }));
     }
 
     #[test]

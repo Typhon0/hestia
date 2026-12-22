@@ -15,7 +15,7 @@ use hestia::store::sqlite::SqliteStore;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
-use support::{base_snapshot, evaluate_at, paris_ms, sensor, valid};
+use support::{base_snapshot, evaluate_at, paris_ms, sensor, utc_ms, valid};
 
 #[test]
 fn t01_vicare_null_temperature_suppresses_target_but_not_safety_mode() {
@@ -1233,7 +1233,7 @@ fn lot1_locked_bedroom_demand_is_cut_except_for_frost() {
                     reason: "lot1 test lock".to_owned(),
                 }
             },
-            bedroom_demand: true,
+            heating_bedroom_demand: true,
             ..EngineState::default()
         };
 
@@ -1591,4 +1591,118 @@ fn lot1_engine_state_json_without_battery_field_remains_compatible() {
     let restored: EngineState = serde_json::from_value(json).unwrap();
 
     assert_eq!(restored.last_trv_battery_pct, None);
+}
+
+#[test]
+fn lot2_heating_and_trv_demand_hysteresis_are_independent() {
+    let now = paris_ms("2026-12-21", "12:00:00");
+    let mut snapshot = base_snapshot();
+    snapshot.salon_temperature = valid(19.0);
+    snapshot.bedroom_temperature = valid(16.98);
+    snapshot.boiler_temperature = valid(20.0);
+    snapshot.circulation_pump = valid(false);
+    snapshot.trv_temperature = valid(15.0);
+    let mut state = EngineState {
+        heating_bedroom_demand: true,
+        trv_open_demand: true,
+        ..EngineState::default()
+    };
+
+    let heating = heating::evaluate(&snapshot, &mut state, now, false, false);
+    assert!(heating.bedroom_demand);
+    assert!(state.heating_bedroom_demand);
+
+    let _ = trv::evaluate(
+        &snapshot,
+        &mut state,
+        now,
+        Some(17.0),
+        Some(true),
+        false,
+        0,
+        &[],
+    );
+    assert!(!state.trv_open_demand);
+    assert!(state.heating_bedroom_demand);
+
+    let reheating = heating::evaluate(&snapshot, &mut state, now + 1_000, false, false);
+    assert!(
+        reheating.bedroom_demand,
+        "TRV closing between target-0.05 and target must not cut boiler demand"
+    );
+}
+
+#[test]
+fn lot2_legacy_bedroom_demand_json_loads_into_heating_state() {
+    let mut json = serde_json::to_value(EngineState::default()).unwrap();
+    let object = json.as_object_mut().unwrap();
+    object.insert("bedroom_demand".to_owned(), serde_json::Value::Bool(true));
+    object.remove("heating_bedroom_demand");
+    object.remove("trv_open_demand");
+
+    let restored: EngineState = serde_json::from_value(json).unwrap();
+
+    assert!(restored.heating_bedroom_demand);
+    assert!(!restored.trv_open_demand);
+}
+
+#[test]
+fn lot2_scheduled_wakeup_uses_paris_times_and_dst_calendar() {
+    for (hour, minute) in [(0, 0), (3, 30), (6, 0), (19, 0), (20, 30), (22, 0)] {
+        let expected = paris_ms("2026-01-15", &format!("{hour:02}:{minute:02}:00"));
+        assert_eq!(
+            hestia::runtime::next_scheduled_wakeup_ms(expected - 1, &ValveLockState::Normal),
+            expected,
+            "{hour:02}:{minute:02}"
+        );
+    }
+
+    let at_nineteen = paris_ms("2026-01-15", "19:00:00");
+    assert_eq!(
+        hestia::runtime::next_scheduled_wakeup_ms(at_nineteen, &ValveLockState::Normal),
+        paris_ms("2026-01-15", "20:30:00")
+    );
+    let at_twentytwo = paris_ms("2026-01-15", "22:00:00");
+    assert_eq!(
+        hestia::runtime::next_scheduled_wakeup_ms(at_twentytwo, &ValveLockState::Normal),
+        paris_ms("2026-01-16", "00:00:00")
+    );
+
+    let spring = utc_ms("2026-03-29T00:30:00Z");
+    assert_eq!(
+        hestia::runtime::next_scheduled_wakeup_ms(spring, &ValveLockState::Normal),
+        utc_ms("2026-03-29T01:30:00Z"),
+        "03:30 CEST after the spring transition"
+    );
+    let autumn = utc_ms("2026-10-25T00:30:00Z");
+    assert_eq!(
+        hestia::runtime::next_scheduled_wakeup_ms(autumn, &ValveLockState::Normal),
+        utc_ms("2026-10-25T02:30:00Z"),
+        "03:30 CET after the autumn transition"
+    );
+}
+
+#[test]
+fn lot2_auto_recovering_wakeup_honors_resume_timestamp() {
+    let now = paris_ms("2026-01-15", "12:00:00");
+    let recovering = ValveLockState::AutoRecovering {
+        resume_at_ms: now + 20_000,
+        accumulated_hot_ms: 900_000,
+        last_hot_boiler_ms: now,
+    };
+    assert_eq!(
+        hestia::runtime::next_scheduled_wakeup_ms(now, &recovering),
+        now + 20_000
+    );
+
+    let overdue = ValveLockState::AutoRecovering {
+        resume_at_ms: now - 1_000,
+        accumulated_hot_ms: 900_000,
+        last_hot_boiler_ms: now,
+    };
+    assert_eq!(
+        hestia::runtime::next_scheduled_wakeup_ms(now, &overdue),
+        now,
+        "an overdue recovery must wake immediately, not sleep until a past instant"
+    );
 }

@@ -11,21 +11,22 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{
-    DateTime, Datelike, Duration as ChronoDuration, NaiveDate, SecondsFormat, TimeZone, Timelike,
-    Utc,
+    DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveTime, SecondsFormat, TimeZone,
+    Timelike, Utc,
 };
 use chrono_tz::Europe::Paris;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::clock::{paris_date, paris_datetime, Clock, SystemClock};
+use crate::clock::{next_local_occurrence, paris_date, paris_datetime, Clock, SystemClock};
 use crate::config::Config;
 use crate::domain::engine::{self, EngineOutput};
 use crate::domain::model::{EngineState, WorldSnapshot};
 use crate::domain::telemetry;
 use crate::domain::types::{
     BinaryInterval, DailyEnergy, DomainEvent, IntervalKind, SensorReading, SensorValue, TempSample,
+    ValveLockState,
 };
 use crate::ha::decoder::{self, HaState};
 use crate::ha::executor::{Executor, Outcome};
@@ -49,6 +50,30 @@ const OUTSIDE_TEMPERATURE_ENTITY: &str = "sensor.vitrocrossal_300_cu3a_outside_t
 const BURNER_ENTITY: &str = "binary_sensor.vitrocrossal_300_cu3a_burner";
 const DHW_CHARGING_ENTITY: &str = "binary_sensor.vitrocrossal_300_cu3a_dhw_charging";
 const TICK_S: u64 = 60;
+const SCHEDULED_WAKEUP_TIMES: [(u32, u32); 6] =
+    [(0, 0), (3, 30), (6, 0), (19, 0), (20, 30), (22, 0)];
+
+/// Next strict-future Paris wall-clock wakeup, or an immediate/past-due TRV
+/// recovery resume. Calendar arithmetic stays in `clock.rs`; the one-tick
+/// fallback is only for an unrepresentable timestamp.
+pub fn next_scheduled_wakeup_ms(now_ms: i64, valve_lock: &ValveLockState) -> i64 {
+    let next_paris_ms = SCHEDULED_WAKEUP_TIMES
+        .into_iter()
+        .filter_map(|(hour, minute)| {
+            let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+            next_local_occurrence(now_ms, time).ok()
+        })
+        .min()
+        .unwrap_or_else(|| now_ms.saturating_add(60_000));
+    match valve_lock {
+        ValveLockState::AutoRecovering { resume_at_ms, .. } => {
+            next_paris_ms.min((*resume_at_ms).max(now_ms))
+        }
+        ValveLockState::Normal
+        | ValveLockState::Suspecting { .. }
+        | ValveLockState::Locked { .. } => next_paris_ms,
+    }
+}
 
 fn lock_path_for(sqlite_path: &Path) -> PathBuf {
     let mut lock_path = sqlite_path.as_os_str().to_os_string();
@@ -1249,7 +1274,18 @@ impl Daemon {
 
         let mut mqtt_commands_open = true;
         loop {
+            let loop_start_ms = self.clock.now_ms();
+            let scheduled_wakeup_ms =
+                next_scheduled_wakeup_ms(loop_start_ms, &self.state.valve_lock);
+            let scheduled_delay_ms =
+                scheduled_wakeup_ms.saturating_sub(loop_start_ms).max(0) as u64;
+            let scheduled_wakeup =
+                tokio::time::Instant::now() + Duration::from_millis(scheduled_delay_ms);
             tokio::select! {
+                _ = tokio::time::sleep_until(scheduled_wakeup) => {
+                    let now = self.clock.now_ms();
+                    self.evaluate_once(now).await?;
+                }
                 _ = ticker.tick() => {
                     let now = self.clock.now_ms();
                     self.evaluate_once(now).await?;

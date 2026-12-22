@@ -48,7 +48,7 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
   l'état fermé) et **0,05 °C à la fermeture** (depuis l'état ouvert) ; cible
   ouverte **25 °C**, cible fermée = consigne − 2,0 °C (plancher **12 °C**).
 - **Anti-battement** : **20 min** (1 200 s) hors urgence ; toute écriture
-  exige `abs(Δ) > 0,2 °C`.
+  exige `abs(Δ) > 0,05 °C`.
 - **Puits thermique** :
   - **urgence** : ≥ **5 allumages brûleur/h** → ouverture forcée (conservé) ;
   - **normal** : **désactivé par défaut**

@@ -159,7 +159,10 @@ pub struct EngineState {
     pub heating_started_ms: Option<i64>,
     pub heating_stopped_ms: Option<i64>,
     pub salon_demand: bool,
-    pub bedroom_demand: bool,
+    #[serde(default, alias = "bedroom_demand")]
+    pub heating_bedroom_demand: bool,
+    #[serde(default)]
+    pub trv_open_demand: bool,
     pub house_empty_since_ms: Option<i64>,
     pub last_zone_home: Option<u32>,
     pub absence_forced_since_ms: Option<i64>,
@@ -230,7 +233,8 @@ impl Default for EngineState {
             heating_started_ms: None,
             heating_stopped_ms: None,
             salon_demand: false,
-            bedroom_demand: false,
+            heating_bedroom_demand: false,
+            trv_open_demand: false,
             house_empty_since_ms: None,
             last_zone_home: None,
             absence_forced_since_ms: None,

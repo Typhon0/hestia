@@ -183,11 +183,10 @@ fn paris_local(now_ms: i64) -> Option<DateTime<Tz>> {
     }
 }
 
-/// The C5:48 schedule is a single local 20:30 minute, not a UTC time or a
-/// floating default.  Seconds within that minute are idempotent via the date
-/// marker in `EngineState`.
+/// The C5:48 schedule uses the inclusive local 20:30–20:45 window, never a
+/// UTC time or floating default. The date marker keeps it idempotent.
 fn is_slope_window(local: &DateTime<Tz>) -> bool {
-    local.hour() == 20 && local.minute() == 30
+    local.hour() == 20 && (30..=45).contains(&local.minute())
 }
 
 fn evaluate_slope(
@@ -206,18 +205,19 @@ fn evaluate_slope(
         return None;
     }
 
-    // Record the scheduled evaluation, not a successful write.  In particular,
-    // this assignment never touches curve_last_slope_change_ms.
-    state.curve_last_slope_eval_date = Some(date);
-
     let (current, desired, direction) =
         slope_proposal(snapshot, state, now_ms, salon_target, heating_active)?;
+
+    // Stamp only after every proposal gate passes, so a DHW pause or missing
+    // reading can be retried later inside the window. This is not a write
+    // confirmation and never touches curve_last_slope_change_ms.
+    state.curve_last_slope_eval_date = Some(date);
     let action = match direction {
         SlopeDirection::Increase => "increase",
         SlopeDirection::Decrease => "decrease",
     };
     let reason = format!(
-        "C5:48 slope {action} at 20:30 Europe/Paris: {current:.2} -> {desired:.2}; anti-rebound 72000s"
+        "C5:48 slope {action} in 20:30-20:45 Europe/Paris window: {current:.2} -> {desired:.2}; anti-rebound 72000s"
     );
     Some(
         Command::new(
@@ -737,5 +737,63 @@ mod tests {
         );
         assert_eq!(state.curve_last_shift_change_ms, None);
         assert_eq!(state.curve_last_slope_change_ms, None);
+    }
+
+    #[test]
+    fn lot2_dhw_pause_defers_slope_date_until_later_window() {
+        let mut snapshot = snapshot();
+        snapshot.outside_temperature = valid(-2.0);
+        snapshot.salon_temperature = valid(18.0);
+        snapshot.dhw_charging = valid(true);
+        let mut state = EngineState::default();
+
+        let paused = evaluate(
+            &snapshot,
+            &mut state,
+            paris_ms("2026-01-15", "20:30:00"),
+            Some(19.0),
+            Some(true),
+        );
+        assert!(!paused.commands.iter().any(is_slope));
+        assert_eq!(state.curve_last_slope_eval_date, None);
+
+        snapshot.dhw_charging = valid(false);
+        let resumed = evaluate(
+            &snapshot,
+            &mut state,
+            paris_ms("2026-01-15", "20:35:00"),
+            Some(19.0),
+            Some(true),
+        );
+        assert!(resumed.commands.iter().any(is_slope));
+        assert_eq!(
+            state.curve_last_slope_eval_date.as_deref(),
+            Some("2026-01-15")
+        );
+    }
+
+    #[test]
+    fn lot2_slope_window_includes_20_45_but_not_20_46() {
+        for (time, expected) in [("20:45:00", true), ("20:46:00", false)] {
+            let mut snapshot = snapshot();
+            snapshot.outside_temperature = valid(-2.0);
+            snapshot.salon_temperature = valid(18.0);
+            let mut state = EngineState::default();
+
+            let decision = evaluate(
+                &snapshot,
+                &mut state,
+                paris_ms("2026-01-15", time),
+                Some(19.0),
+                Some(true),
+            );
+
+            assert_eq!(decision.commands.iter().any(is_slope), expected, "{time}");
+            assert_eq!(
+                state.curve_last_slope_eval_date.is_some(),
+                expected,
+                "{time}"
+            );
+        }
     }
 }
