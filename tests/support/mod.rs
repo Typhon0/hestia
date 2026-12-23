@@ -100,6 +100,10 @@ pub fn base_snapshot() -> WorldSnapshot {
         ha_trend_sample_count: valid(3),
         salon_target_observed: valid(19.0),
         bedroom_target_observed: valid(17.0),
+        sun_elevation_deg: SensorReading::Unknown,
+        weather_cloud_coverage: SensorReading::Unknown,
+        weather_condition: SensorReading::Unknown,
+        hourly_forecast: Vec::new(),
     }
 }
 

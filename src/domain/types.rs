@@ -197,6 +197,63 @@ impl FromStr for VicareMode {
     }
 }
 
+/// Three-level thermal control mode (`HESTIA_THERMAL_CONTROL_MODE`).
+///
+/// * `Shadow` (default): learning, simulations, preheat tracking and MQTT
+///   sensors only — zero change to boiler/TRV regulation.
+/// * `Schedule`: additionally activates the Lot 2 adaptive preheat and
+///   early-stop behaviour.
+/// * `Full`: additionally activates the Lot 3 inertia regulation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalControlMode {
+    #[default]
+    Shadow,
+    Schedule,
+    Full,
+}
+
+impl ThermalControlMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::Schedule => "schedule",
+            Self::Full => "full",
+        }
+    }
+}
+
+impl fmt::Display for ThermalControlMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ThermalControlMode {
+    type Err = ParseControlDomainError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "shadow" => Ok(Self::Shadow),
+            "schedule" => Ok(Self::Schedule),
+            "full" => Ok(Self::Full),
+            other => Err(ParseControlDomainError(other.to_owned())),
+        }
+    }
+}
+
+/// One hourly weather forecast point, refreshed outside the domain loop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HourlyForecastPoint {
+    pub ts_ms: i64,
+    pub temp_c: Option<f64>,
+    /// Raw HA `cloud_coverage` percent (`0..=100`), normalized at use by
+    /// `thermal::cover_fraction`; `None` when the provider only supplies a
+    /// condition.
+    pub cloud_coverage: Option<f64>,
+    pub condition: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AbsenceTier {
@@ -482,7 +539,10 @@ pub enum CommandAction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Confirmation {
-    VicareMode,
+    /// Confirmed ViCare mode write, carrying the commanded mode so
+    /// `EngineState::confirm` can detect commanded non-heating -> heating
+    /// transitions (Lot 3 short-cycle brake).
+    VicareMode(VicareMode),
     VicareTarget(f64),
     DhwTarget(f64),
     CurveShift,

@@ -21,6 +21,10 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
 - **Durées minimales** : chauffe min **15 min** (900 s) ; repos anti-rebond
   **45 min jour** (2 700 s) / **25 min nuit** (1 500 s) ; absence stop
   **10 min** / redémarrage **30 min** ; grâce `forced dhw` **120 s**.
+  En mode `full` avec modèle salon appris uniquement, le Lot 3 réduit ces
+  planchers (chauffe **10 min** pour un arrêt par inertie seul, repos
+  **20/15 min** + frein `< 2` démarrages de mode commandés/h) — détail
+  verrouillé en §8 ; `shadow`/`schedule` gardent **15/45/25 min**.
 - **Absences** (tiers) :
   - `< 2 h` : sortie courte, **pas de coupure** (inertie pierre de Jaumont) ;
   - `2–4 h` : salon **18 °C**, chambre éco **16 °C** ;
@@ -28,7 +32,9 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
     (`input_number.heating_chambre_away`, décision 14,0 °C) ;
   - absence **forcée** : salon 16 °C, chambre 14 °C, ECS coupée (10 °C) ;
   - **préchauffage** : fenêtre retour prévu **[-2 h, +3 h]**, déclenché 3 h
-    avant le retour (`input_datetime.chauffage_retour_prevu`).
+    avant le retour (`input_datetime.chauffage_retour_prevu`) ; en mode
+    `schedule`/`full` (Lot 2), la borne haute devient le préchauffage
+    adaptatif coordonné (voir §8).
 - **Hors-gel** : toute sonde pièce **< 8,0 °C** → bypass immédiat de tous les
   cooldowns et du quota, `forcedNormal`. Prioritaire sur tout le reste.
 - **Sondes perdues** : si les deux sondes d'ambiance sont invalides →
@@ -204,3 +210,183 @@ Machine à états : `Off (10 °C)`, `EveningCharge (50 °C)`,
   `binary_sensor.vitrocrossal_300_cu3a_dhw_circulation_pump` est
   explicitement **blacklistée** du désérialiseur — aucun effet, aucun log
   thermique, même en cas de bascule sauvage on/off.
+
+## 8. Modèle thermique auto-appris & suivi du préchauffage (`thermal.rs`)
+
+Lot 1 — **shadow pur** : apprentissage, simulations, suivi du préchauffage et
+capteurs MQTT uniquement. Lot 2 (`schedule` et `full`) : préchauffage
+adaptatif coordonné + arrêt anticipé. Lot 3 (`full` uniquement) : régulation
+par inertie dans la bande d'hystérésis. Le mode est choisi par
+`HESTIA_THERMAL_CONTROL_MODE` (défaut `shadow`).
+
+- **Modèle** : `dT/dt = (h − c·T_ext)·q − k·(T − T_ext) + s·S`,
+  `dq/dt = (u − q)/τ` (`τ` si `u ≥ q`, `τ_off` sinon). Régression **4×4 WLS
+  en ligne** (sommes d'équations normales uniquement, **aucun buffer de
+  fenêtres**), ridge `0,01` + prior `h = 1,0 °C/h`, élimination de Gauss 4×4
+  à pivot partiel.
+- **22 candidats τ** par pièce : grille `0, 10, 20, 30, 45, 60, 90, 120, 180,
+  240, 300, 360, 480, 720 min` + 8 paires asymétriques `(10,30) (10,60)
+  (15,45) (20,60) (30,90) (60,180) (120,360) (180,540)`. Sélection sur
+  **MAE plafonnée à 1,0 °C/h, sans poids Huber** (`select_err`/`select_w`) —
+  un mauvais τ ne peut pas masquer ses erreurs de transition.
+- **Fenêtres de 30 min**, trou `> 20 min` = fenêtre perturbée (détecté aussi
+  après reboot via `last_obs_ts_ms` persisté). Garde-fou `τ ≤ 0` : `q`
+  suit `u` instantanément `(u, u)`, jamais de division par zéro.
+- **Oubli 14 j par fenêtre valide ingérée uniquement** (`FORGET =
+  0,5^(1/672)` appliqué dans `ThermalFit::add`) — **jamais sur le temps
+  calendaire** : 10 jours de vacances ou de perturbations n'effacent ni le
+  modèle ni les compteurs. `learned` = `heat_windows ≥ 8` **et**
+  `idle_windows ≥ 8` (compteurs décroissants, `q_mean ≥ 0,5` /
+  `≤ 0,2`).
+- **Robustesse Huber** : limite `2,5 °C/h`, active après **10 fenêtres** ;
+  n'influence que la régression, jamais le classement des τ.
+- **Garde-fous de solve** : `h > 0` et tout fini ; `k` abandonné si `< 0` ;
+  `c` abandonné si spread extérieur `< 1,0 °C` ou `h − c·T ≤ 0` sur
+  `T ∈ {−20, 20}` ; `s` abandonné si `a44 < 1,0`, `s ≤ 0` ou
+  `s < 5·√(variance)` (test t).
+- **Signal de chauffe `u(t)`** :
+  - salon : `heating_active && !dhw_charging` ;
+  - chambre : idem **+** `valve_lock == Normal` **+** logique TRV
+    (`trv_temp < 24 °C` ou state `off` → `u = 0` ; appelant avec mesure
+    `< trv_temp − 0,5` → `u = 1` si chaudière en chauffe ; sinon modulation
+    proportionnelle partielle Aqara E1 → **perturbé**).
+- **Perturbations** (fenêtre jetée, `q` ré-ancré sur la commande courante) :
+  aération active, `dhw_charging`, lectures invalides, `u` inconnu, trou
+  `> 20 min`, pas d'horloge arrière intégré, `valve_lock != Normal`,
+  **coupure météo de jour** si `HESTIA_WEATHER_ENTITY` configurée
+  (`sun_elevation > 0` + météo invalide) ; la nuit (`elevation ≤ 0`),
+  `S = 0` est valide et non perturbé ; météo **non configurée** → `S = 0`
+  sans perturbation (`a44 < SUN_MIN` donc `s = 0`).
+- **Solaire** : `S = max(0, sin(elevation)) · (1 − 0,75·cover^3,4)` ;
+  `cover` depuis `cloud_coverage` — **toujours un pourcentage HA `0..=100`
+  divisé par 100** (`cover_fraction` : `1,0` = 1 % de nuage = ciel quasi
+  dégagé, **pas** 100 % couvert ; valeurs bornées `[0,1]`) — ou table de
+  conditions (`sunny 0,1`, `partlycloudy 0,5`, `cloudy 0,9`, pluie/neige/
+  brouillard `1,0`…) ; `sun.sun` attr `elevation` ; NOAA optionnel via
+  `HESTIA_LATITUDE`/`HESTIA_LONGITUDE` pour les simulations futures ;
+  prévisions `weather.get_forecasts` horaires rafraîchies toutes **30 min**
+  (enveloppe `result.response[entity].forecast`, 24 points max, cache expiré
+  après 90 min). Les couvertures restent en pourcentages bruts dans les
+  fermetures de simulation pour n'être normalisées **qu'une seule fois**.
+- **Préchauffage** : `recommended = clamp(ceil(simulé) + 15 min, 30, 360)`,
+  repli fixe **180 min** tant que non appris ; `PreheatTracker` **séparé
+  salon/chambre** + `trigger_room` (`salon|chambre|both`, pièce dont le
+  préchauffage adaptatif est le plus long) ; un démarrage piloté par la
+  chambre n'alimente pas les statistiques salon ; historique borné à
+  **20 résultats** ; interruption **avant** `return_expected_ms` non
+  enregistrée ; `offset_min = (reached − return)/60 000` (négatif = avance).
+- **Lot 2 — préchauffage adaptatif coordonné** (modes `schedule`/`full`
+  uniquement ; `shadow` garde la fenêtre fixe 3 h et ne touche à aucun
+  verrou) :
+  - plan pré-calculé avant `heating::evaluate` (`thermal::build_context`) :
+    `salon_preheat_ms` simulé vers la cible de confort (repli 3 h si non
+    appris), `chambre_preheat_ms` simulé si chambre apprise (sinon `None`) ;
+    chaudière à **`max(salon, chambre)` borné `[30 min ; 6 h]`** (marge
+    +15 min déjà incluse) ;
+  - `trigger_room` : `both` si écart salon/chambre **≤ 1 min**, `chambre`
+    si la chambre est plus longue, sinon `salon` (`both` en repli sans
+    modèle appris) ;
+  - **verrouillage anti-battement** (`preheat_latched_return_ms`) : une fois
+    `PreheatingReturn` entré pour un `return_expected_ms`, l'épisode reste
+    verrouillé malgré les fluctuations de l'estimation (±30 min), jusqu'au
+    retour réel, à un changement d'horaire prévu, ou au dépassement de
+    **+2 h** après le retour — ces conditions effacent aussi le verrou TRV ;
+  - **ouverture TRV chambre différée** (`preheat_trv_latched_return_ms`) :
+    pendant `PreheatingReturn`, si chambre apprise, la cible chambre reste
+    à la valeur absence (`heating_chambre_away`) tant que
+    `now < retour − preheat_chambre`, puis cible normale et verrou posé ;
+    chambre non apprise → cible normale immédiatement ;
+  - les cibles d'épisode du tracker viennent du contexte (cibles de
+    confort), jamais de la cible absence tenue pendant le différé.
+- **Lot 2 — arrêt anticipé (optimal stop)** (modes `schedule`/`full`,
+  tier `Present`, modèle appris) :
+  - salon : bascule **21h30 Europe/Paris** (transition `hour >= 21.5` de
+    `normal_targets`), cible réduite `heating_salon_night` ; chambre :
+    uniquement si `HESTIA_CHAMBRE_STOP_TIME` est configuré, cible réduite
+    `heating_chambre_eco` ;
+  - fenêtre **(0 ; 60 min]** avant la bascule ; plancher de confort =
+    **`cible_courante − 0,4 °C`** (hystérésis), **jamais** la cible
+    suivante ; engagement si `predict_cooling_minutes` n'atteint pas le
+    plancher avant la bascule (ou jamais sous 60 min) ;
+  - **annulation de sécurité persistée** : si `T_pièce < plancher` et
+    `remaining >= 15 min` (`MINIMUM_HEAT_MS`), retour à la cible confort et
+    `*_optimal_stop_cancelled_until_ms = stop_ts` (interdit toute
+    ré-engagement jusqu'à la bascule, effacé après) ; si
+    `remaining < 15 min`, **pas d'annulation** (pas de micro-relance avant
+    le coucher) ;
+  - la coupure chaudière passe toujours par `mode_cooldown_allows` :
+    **`MINIMUM_HEAT_MS` (15 min)** et les cooldowns restent autoritaires ;
+  - hors-gel `< 8 °C`, repli sondes perdues `17 °C`, verrouillage vanne et
+    aération restent **strictement prioritaires** sur tout le Lot 2 ;
+  - `salon_optimal_stop_active` / `chambre_optimal_stop_active` publiés sur
+    `sensor.hestia_preheat_estimate` (`false` en mode `shadow`).
+- **Compteur de démarrages commandés (Lot 3)** :
+  `heating_mode_start_times_ms` enregistre `now_ms` dans
+  `EngineState::confirm` **uniquement** sur transition commandée
+  non-chauffe → chauffe (`Confirmation::VicareMode(new_mode)` avec
+  `last_vicare_mode` précédent `Some` non chauffant) — **jamais** sur
+  `None → valide` au boot ou à une reconnexion HA ; purge des timestamps
+  `> 60 min` ; helper `heating_mode_starts_last_hour(now_ms)` (frein
+  anti-court-cycle Lot 3, distinct du compteur brûleur brut
+  `telemetry.starts_last_hour`).
+- **Lot 3 — régulation par inertie** (mode `full` uniquement pour
+  l'actionnement ; la décision est calculée et publiée dans **tous** les
+  modes) :
+  - **Helper pur unique** `thermal::inertia_decision` (entrée
+    `InertiaInput`) : calculé **une seule fois** par passe dans
+    `heating::evaluate_with_thermal`, porté par
+    `HeatingDecision.inertia_decision` et republié **à l'identique** par
+    `thermal::evaluate` sur `sensor.hestia_preheat_estimate`
+    (`inertia_shadow_decision`) — publication shadow et actionnement `full`
+    ne peuvent jamais diverger. Valeurs verrouillées :
+    `none | stop | start | inertia_blocked_short_cycle | not_learned |
+    outside_band`.
+  - **Bande** (salon uniquement) : `salon_temp` et cible valides/finies,
+    hors-gel (`>= 8,0 °C`), pas d'aération salon, pas de sondes perdues,
+    et température **strictement dans `[cible − 0,4 ; cible)`** — la bande
+    où `room_demand` conserve la demande précédente. Hors bande (ou gel /
+    aération / sondes perdues) → `outside_band` ; lectures invalides →
+    `none` ; modèle non appris ou non résolu → `not_learned`.
+  - **Arrêt anticipé** (demande salon précédente active) : horizon
+    `min(2·τ_off, 60 min)` (`INERTIA_STOP_HORIZON_MAX_MIN` — radiateurs,
+    dépassement réel observé médiane **0,2 °C**, max **0,2 °C** ; jamais
+    `2·540 = 1080 min`), `peak = extreme_ahead(T, u=0, outdoor_fn, sun_fn)`
+    avec météo **dynamique** (prévisions horaires + NOAA, jamais un soleil
+    de midi figé) ; si `peak >= cible` → `stop`.
+  - **Démarrage anticipé** (demande salon précédente inactive) : horizon
+    `min(2·τ, 90 min)` (`INERTIA_START_HORIZON_MAX_MIN`), `trough =
+    extreme_ahead(T, u=1, ...)` ; si `trough <= cible − 0,4` → frein
+    anti-court-cycle dur : `heating_mode_starts_last_hour(now) < 2`
+    (`INERTIA_MAX_MODE_STARTS_PER_HOUR`, compteur de démarrages de mode
+    **commandés** — jamais `telemetry.starts_last_hour`, médiane brûleur
+    **7/h** dans `hestia-shadow.db`) ; si ouvert → `start`, sinon →
+    `inertia_blocked_short_cycle` (demande maintenue à false + log
+    `tracing::warn!` structuré en mode `full`).
+  - **Découplage strict salon/chambre** : en `full`, un `stop` ne met à
+    false **que** `demands.salon` (raison de commande
+    `inertia anticipation stop`) — une demande chambre légitime
+    (`demands.bedroom == true`) conserve `desired_mode = ForcedNormal`.
+  - **Planchers réduits** (`mode_cooldown_allows`, uniquement si
+    `mode == Full` **et** modèle salon appris+résolu **et** `!away` **et**
+    transition hors gel / sondes perdues / grâce ECS forcée) :
+    chauffe min **10 min** (`INERTIA_MIN_HEAT_MS`, vs 15) **uniquement**
+    pour un arrêt par inertie — les coupures *optimal stop* (Lot 2) et
+    standard gardent **15 min** (`MINIMUM_HEAT_MS`) ; repos avant
+    démarrage **20 min jour** (`INERTIA_DAY_OFF_COOLDOWN_MS`, vs 45) /
+    **15 min nuit** (`INERTIA_NIGHT_OFF_COOLDOWN_MS`, vs 25), avec
+    enforce du frein `heating_mode_starts_last_hour < 2` sur tout
+    démarrage en plancher réduit. En `shadow` et `schedule`, tous les
+    cooldowns restent strictement **15 / 45 / 25 min** et `demands.salon`
+    n'est jamais modifié.
+  - **Sûreté inchangée** : hors-gel `< 8,0 °C`, repli sondes perdues
+    `17 °C`, verrouillage vanne, cooldowns d'absence et grâce ECS forcée
+    restent **strictement prioritaires** sur toute décision d'inertie.
+- **Extraction `temp_samples`** : `#[serde(skip)]` dans `EngineState`
+  (kv_state allégé), hydratation SQLite au boot via
+  `temp_samples_since_with_anchor` (outside **26 h**, chambre/salon **2 h**,
+  + 1 ancre `≤ cutoff`) ; rétention `aeration::prune_samples` alignée ;
+  aucun `dirty_temp_samples` parasite au premier tick.
+- **CLI** : `hestiad report-thermal` (modèles persistés + trackers) et
+  `hestiad report-thermal --replay` (proxy hors-ligne : fusion des
+  intervalles brûleur séparés de `≤ 8 min`, hors ECS ; labelled
+  approximation).

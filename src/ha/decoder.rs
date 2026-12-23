@@ -514,6 +514,12 @@ fn read_security_lock<'a>(lookup: &impl Fn(&str) -> Option<&'a HaState>) -> Sens
 /// entities, the unconnected DHW circulation relay, `timer.hot_water_boost`,
 /// and unrelated HA domains are excluded to prevent feedback storms and
 /// broadcast lag on busy instances.
+///
+/// `sun.sun` and the `weather.*` domain are accepted as read-only inputs for
+/// the thermal model: weather entities are low-volume and can never be
+/// self-published by the daemon, so no feedback loop is possible. The
+/// decoder only reads the single entity configured via
+/// `HESTIA_WEATHER_ENTITY`; other weather entities are ignored at lookup.
 pub fn is_input_entity(entity_id: &str) -> bool {
     if entity_id == BLACKLISTED_DHW_CIRCULATION_PUMP
         || entity_id == BOOST_TIMER_NOT_AN_INPUT
@@ -521,6 +527,9 @@ pub fn is_input_entity(entity_id: &str) -> bool {
         || entity_id.starts_with("binary_sensor.hestia_")
     {
         return false;
+    }
+    if entity_id == "sun.sun" || entity_id.starts_with("weather.") {
+        return true;
     }
     matches!(
         entity_id,
@@ -616,15 +625,28 @@ pub fn is_input_entity_for_mode(entity_id: &str, publish_shadow_prefix: bool) ->
 /// explicitly excluded from lookup. The heating circulation pump remains a
 /// separate, valid input. Every `WorldSnapshot` field is assigned explicitly.
 pub fn snapshot_from_states(states: &[HaState]) -> WorldSnapshot {
-    snapshot_with_lookup(|entity_id| {
-        if snapshot_lookup_excluded(entity_id) {
-            None
-        } else {
-            states
-                .iter()
-                .find(|state| state.entity_id.as_str() == entity_id)
-        }
-    })
+    snapshot_from_states_with_weather(states, None)
+}
+
+/// [`snapshot_from_states`] with the configured weather entity id: its state
+/// becomes `weather_condition` and its `cloud_coverage` attribute becomes
+/// `weather_cloud_coverage`. `sun.sun` is always read when present.
+pub fn snapshot_from_states_with_weather(
+    states: &[HaState],
+    weather_entity: Option<&str>,
+) -> WorldSnapshot {
+    snapshot_with_lookup(
+        |entity_id| {
+            if snapshot_lookup_excluded(entity_id) {
+                None
+            } else {
+                states
+                    .iter()
+                    .find(|state| state.entity_id.as_str() == entity_id)
+            }
+        },
+        weather_entity,
+    )
 }
 
 /// Build the identical snapshot from the daemon's `BTreeMap` state cache.
@@ -633,19 +655,33 @@ pub fn snapshot_from_states(states: &[HaState]) -> WorldSnapshot {
 /// slice scan in [`snapshot_from_states`]. Both paths delegate to
 /// [`snapshot_with_lookup`], so their output can never drift apart.
 pub fn snapshot_from_state_map(states: &BTreeMap<String, HaState>) -> WorldSnapshot {
-    snapshot_with_lookup(|entity_id| {
-        if snapshot_lookup_excluded(entity_id) {
-            None
-        } else {
-            states.get(entity_id)
-        }
-    })
+    snapshot_from_state_map_with_weather(states, None)
+}
+
+/// [`snapshot_from_state_map`] with the configured weather entity id.
+pub fn snapshot_from_state_map_with_weather(
+    states: &BTreeMap<String, HaState>,
+    weather_entity: Option<&str>,
+) -> WorldSnapshot {
+    snapshot_with_lookup(
+        |entity_id| {
+            if snapshot_lookup_excluded(entity_id) {
+                None
+            } else {
+                states.get(entity_id)
+            }
+        },
+        weather_entity,
+    )
 }
 
 /// Shared decoding behind [`snapshot_from_states`] and
 /// [`snapshot_from_state_map`]: one lookup closure drives every field, so
 /// the slice and map paths cannot drift apart.
-fn snapshot_with_lookup<'a>(lookup: impl Fn(&str) -> Option<&'a HaState>) -> WorldSnapshot {
+fn snapshot_with_lookup<'a>(
+    lookup: impl Fn(&str) -> Option<&'a HaState>,
+    weather_entity: Option<&str>,
+) -> WorldSnapshot {
     WorldSnapshot {
         heating_state: read_text(lookup(VICARE_CLIMATE)),
         vicare_mode: read_vicare_mode_attribute(lookup(VICARE_CLIMATE), "active_vicare_mode"),
@@ -735,6 +771,18 @@ fn snapshot_with_lookup<'a>(lookup: impl Fn(&str) -> Option<&'a HaState>) -> Wor
         ha_trend_sample_count: read_unsigned_attribute(lookup(BEDROOM_TREND), "sample_count"),
         salon_target_observed: read_number(lookup("sensor.consigne_chauffage_salon")),
         bedroom_target_observed: read_number(lookup("sensor.consigne_chauffage_chambre")),
+        sun_elevation_deg: read_number_attribute(lookup("sun.sun"), "elevation"),
+        weather_cloud_coverage: match weather_entity {
+            Some(entity_id) => read_number_attribute(lookup(entity_id), "cloud_coverage"),
+            None => SensorReading::Unknown,
+        },
+        weather_condition: match weather_entity {
+            Some(entity_id) => read_text(lookup(entity_id)),
+            None => SensorReading::Unknown,
+        },
+        // Injected by the runtime from the 30-minute forecast cache; the
+        // decoder never reads it from entity states.
+        hourly_forecast: Vec::new(),
     }
 }
 
@@ -1397,6 +1445,12 @@ mod tests {
             ),
             state("sensor.consigne_chauffage_salon", "19.25"),
             state("sensor.consigne_chauffage_chambre", "16.75"),
+            state_with_attributes("sun.sun", "above_horizon", json!({"elevation": 12.5})),
+            state_with_attributes(
+                "weather.forecast_maison",
+                "partlycloudy",
+                json!({"cloud_coverage": 40.0}),
+            ),
         ]
     }
 
@@ -1480,8 +1534,21 @@ mod tests {
             ha_trend_sample_count: valid(6),
             salon_target_observed: valid(19.25),
             bedroom_target_observed: valid(16.75),
+            sun_elevation_deg: valid(12.5),
+            weather_cloud_coverage: valid(40.0),
+            weather_condition: valid("partlycloudy".to_owned()),
+            hourly_forecast: Vec::new(),
         };
-        assert_eq!(snapshot_from_states(&states), expected);
+        assert_eq!(
+            snapshot_from_states_with_weather(&states, Some("weather.forecast_maison")),
+            expected
+        );
+        // Without a configured weather entity the weather readings stay
+        // Unknown while sun.sun is still decoded.
+        let unconfigured = snapshot_from_states(&states);
+        assert_eq!(unconfigured.sun_elevation_deg, valid(12.5));
+        assert_eq!(unconfigured.weather_cloud_coverage, SensorReading::Unknown);
+        assert_eq!(unconfigured.weather_condition, SensorReading::Unknown);
     }
 
     #[test]

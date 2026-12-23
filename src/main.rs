@@ -26,6 +26,13 @@ enum Command {
     SeedFromHa,
     /// Print a summary of recorded shadow-mode divergences.
     ReportShadow,
+    /// Print the learned thermal models and preheat trackers; with --replay,
+    /// replay SQLite history through the online learner (offline proxy).
+    ReportThermal {
+        /// Replay temp_samples + binary_intervals with a merged-burner proxy.
+        #[arg(long)]
+        replay: bool,
+    },
     /// Backfill historical daily energy rows from InfluxDB v2 into SQLite.
     BackfillMonth {
         /// Start date in Europe/Paris (YYYY-MM-DD). Mutually exclusive with --days.
@@ -74,6 +81,7 @@ async fn main() -> Result<()> {
         Command::Run => runtime::run(config).await,
         Command::SeedFromHa => runtime::seed_from_ha(config).await,
         Command::ReportShadow => runtime::report_shadow(config).await,
+        Command::ReportThermal { replay } => runtime::report_thermal(config, replay).await,
         Command::BackfillMonth {
             since,
             days,

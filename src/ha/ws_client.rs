@@ -356,6 +356,25 @@ impl WsClient {
         self.call_service_inner(request).await
     }
 
+    /// Call a Home Assistant service with `return_response: true` and return
+    /// the raw `result` payload (for `weather.get_forecasts` this is the
+    /// `{"response": {entity_id: {"forecast": [...]}}}` envelope).
+    ///
+    /// Strictly no retry and no REST fallback: a failed forecast fetch must
+    /// never consume ViCare quota or block the control loop — the caller logs
+    /// a warning and lets the cache expire.
+    pub async fn call_service_with_response(
+        &self,
+        request: ServiceRequest,
+    ) -> Result<Value, TransportError> {
+        if self.connection_state() != ConnectionState::Connected {
+            return Err(state_error(self.connection_state()));
+        }
+        let id = self.allocate_id()?;
+        let payload = call_service_message_with_response(id, &request)?;
+        self.send_request(id, payload, "call_service").await
+    }
+
     async fn get_states_inner(&self) -> Result<Vec<HaState>, TransportError> {
         if self.connection_state() != ConnectionState::Connected {
             return Err(state_error(self.connection_state()));
@@ -528,6 +547,22 @@ fn call_service_message(id: u64, request: &ServiceRequest) -> Result<Value, Tran
         "domain": request.domain,
         "service": request.service,
         "service_data": service_data(request)?
+    }))
+}
+
+/// `call_service` frame with `"return_response": true`, used by
+/// [`WsClient::call_service_with_response`].
+fn call_service_message_with_response(
+    id: u64,
+    request: &ServiceRequest,
+) -> Result<Value, TransportError> {
+    Ok(json!({
+        "id": id,
+        "type": "call_service",
+        "domain": request.domain,
+        "service": request.service,
+        "service_data": service_data(request)?,
+        "return_response": true
     }))
 }
 
@@ -1216,6 +1251,29 @@ mod tests {
             message["service_data"],
             json!({"title": "title", "message": "message"})
         );
+    }
+
+    #[test]
+    fn call_service_with_response_frame_sets_return_response() {
+        let request = ServiceRequest::new(
+            "weather",
+            "get_forecasts",
+            "weather.forecast_maison",
+            json!({"type": "hourly"}),
+        );
+        let message = call_service_message_with_response(11, &request).unwrap();
+        assert_eq!(message["id"], 11);
+        assert_eq!(message["type"], "call_service");
+        assert_eq!(message["domain"], "weather");
+        assert_eq!(message["service"], "get_forecasts");
+        assert_eq!(message["return_response"], json!(true));
+        assert_eq!(
+            message["service_data"],
+            json!({"entity_id": "weather.forecast_maison", "type": "hourly"})
+        );
+        // The plain fire-and-forget frame must NOT carry the flag.
+        let plain = call_service_message(11, &request).unwrap();
+        assert!(plain.get("return_response").is_none());
     }
 
     #[test]

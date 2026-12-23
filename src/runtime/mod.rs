@@ -8,6 +8,7 @@ mod backfill;
 mod maintenance;
 mod seed;
 mod shadow_report;
+mod thermal_report;
 
 pub use backfill::{backfill_month, BackfillOptions};
 pub use maintenance::{backup, dump_state, BACKUP_RETENTION_DAYS};
@@ -15,6 +16,7 @@ pub use seed::{latch_first_charge_done_date, seed_from_ha};
 pub use shadow_report::{
     classify_shadow_episodes, report_shadow, DivergenceClass, ShadowEpisode, SHADOW_TRANSIENT_MS,
 };
+pub use thermal_report::report_thermal;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -32,7 +34,8 @@ use crate::config::Config;
 use crate::domain::engine::{self, EngineOutput};
 use crate::domain::model::{EngineState, WorldSnapshot};
 use crate::domain::types::{
-    Alert, ControlDomain, DomainEvent, IntervalKind, SensorValue, ValveLockState,
+    Alert, ControlDomain, DomainEvent, HourlyForecastPoint, IntervalKind, SensorValue,
+    ValveLockState,
 };
 use crate::ha::decoder::{self, HaState};
 use crate::ha::executor::{Executor, Outcome};
@@ -54,6 +57,19 @@ const TICK_S: u64 = 60;
 const STATE_COALESCE: Duration = Duration::from_millis(150);
 const SCHEDULED_WAKEUP_TIMES: [(u32, u32); 6] =
     [(0, 0), (3, 30), (6, 0), (19, 0), (20, 30), (22, 0)];
+
+/// temp_samples hydration cutoffs at daemon startup: the gas 24 h average
+/// needs 24 h + margin + anchor outside; the aeration 360 s gradient needs
+/// its window + margin + anchor for the rooms. Matches `aeration::prune_samples`.
+const HYDRATE_OUTSIDE_CUTOFF_MS: i64 = 26 * 3_600_000;
+const HYDRATE_ROOM_CUTOFF_MS: i64 = 2 * 3_600_000;
+/// Weather forecast refresh period.
+const FORECAST_REFRESH_MS: i64 = 30 * 60_000;
+/// Forecast cache lifetime after the last successful fetch; older data is
+/// dropped so a stale forecast never drives simulations.
+const FORECAST_CACHE_TTL_MS: i64 = 90 * 60_000;
+/// Maximum forecast points kept per refresh.
+const FORECAST_MAX_POINTS: usize = 24;
 
 /// Next strict-future Paris wall-clock wakeup, or an immediate/past-due TRV
 /// recovery resume. Calendar arithmetic stays in `clock.rs`; the one-tick
@@ -301,6 +317,12 @@ struct Daemon {
     last_quota_date: Option<String>,
     last_purge_date: Option<String>,
     heartbeat_entity_missing_logged: bool,
+    forecast_cache: Vec<HourlyForecastPoint>,
+    forecast_cache_ms: Option<i64>,
+    last_forecast_attempt_ms: Option<i64>,
+    forecast_in_flight: bool,
+    forecast_tx: mpsc::Sender<Result<Vec<HourlyForecastPoint>, String>>,
+    forecast_rx: mpsc::Receiver<Result<Vec<HourlyForecastPoint>, String>>,
 }
 
 impl Daemon {
@@ -347,7 +369,13 @@ impl Daemon {
         let states = ws.get_states().await.context("initial HA resync")?;
         let states = state_map(states);
         let now = SystemClock.now_ms();
-        let state = load_state(&store, now).await?;
+        let mut state = load_state(&store, now).await?;
+        // Hydrate the in-memory temp_samples cache directly from SQLite
+        // BEFORE the evaluation loop starts: `dirty_temp_samples` compares
+        // previous vs next inside one evaluation, so hydrating here emits no
+        // spurious rewrites on the first tick.
+        hydrate_temp_samples(&store, &mut state, now).await?;
+        let (forecast_tx, forecast_rx) = mpsc::channel(1);
         Ok(Self {
             config,
             clock: SystemClock,
@@ -367,12 +395,30 @@ impl Daemon {
             last_quota_date: None,
             last_purge_date: None,
             heartbeat_entity_missing_logged: false,
+            forecast_cache: Vec::new(),
+            forecast_cache_ms: None,
+            last_forecast_attempt_ms: None,
+            forecast_in_flight: false,
+            forecast_tx,
+            forecast_rx,
         })
     }
 
     fn snapshot(&self) -> WorldSnapshot {
         // Zero-clone `O(log N)` lookups straight from the state cache.
-        decoder::snapshot_from_state_map(&self.states)
+        let mut snapshot = decoder::snapshot_from_state_map_with_weather(
+            &self.states,
+            self.config.weather_entity.as_deref(),
+        );
+        // Inject the forecast cache only while it is fresh; expired data is
+        // dropped so simulations fall back to current readings.
+        if let Some(fetched_ms) = self.forecast_cache_ms {
+            let now = self.clock.now_ms();
+            if now.saturating_sub(fetched_ms) <= FORECAST_CACHE_TTL_MS {
+                snapshot.hourly_forecast = self.forecast_cache.clone();
+            }
+        }
+        snapshot
     }
 
     async fn event_loop(&mut self) -> Result<()> {
@@ -554,6 +600,7 @@ impl Daemon {
     async fn evaluate_once(&mut self, now_ms: i64) -> Result<()> {
         self.sync_quota_if_due(now_ms).await?;
         self.maybe_run_daily_purge(now_ms).await;
+        self.maybe_refresh_forecast(now_ms);
         let snapshot = self.snapshot();
         let previous = self.state.clone();
         let events = std::mem::take(&mut self.pending_events);
@@ -585,6 +632,46 @@ impl Daemon {
         self.persist_evaluation(&previous, &snapshot, &output, now_ms)
             .await?;
         Ok(())
+    }
+
+    /// Refresh the weather forecast cache when due. Applies completed
+    /// fetches (non-blocking `try_recv`), then spawns a new fetch task when
+    /// the 30-minute period elapsed and none is in flight. The fetch runs on
+    /// a separate task so a slow or failing HA response never blocks the
+    /// control loop; errors log a warning and let the cache expire.
+    fn maybe_refresh_forecast(&mut self, now_ms: i64) {
+        while let Ok(result) = self.forecast_rx.try_recv() {
+            self.forecast_in_flight = false;
+            match result {
+                Ok(points) => {
+                    self.forecast_cache = points;
+                    self.forecast_cache_ms = Some(now_ms);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "weather forecast fetch failed; cache will expire");
+                }
+            }
+        }
+        let Some(entity_id) = self.config.weather_entity.clone() else {
+            return;
+        };
+        if self.forecast_in_flight {
+            return;
+        }
+        let due = self
+            .last_forecast_attempt_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= FORECAST_REFRESH_MS);
+        if !due {
+            return;
+        }
+        self.last_forecast_attempt_ms = Some(now_ms);
+        self.forecast_in_flight = true;
+        let tx = self.forecast_tx.clone();
+        let ws = self.ws.clone();
+        tokio::spawn(async move {
+            let result = fetch_forecast(&ws, &entity_id).await;
+            let _ = tx.send(result).await;
+        });
     }
 
     async fn sync_quota_if_due(&mut self, now_ms: i64) -> Result<()> {
@@ -957,6 +1044,111 @@ fn state_map(states: Vec<HaState>) -> BTreeMap<String, HaState> {
         .collect()
 }
 
+/// Fetch the hourly forecast for the configured weather entity over the WS
+/// connection with `return_response: true`. Strictly no retry and no REST
+/// fallback: a failure must never consume quota or block the control loop.
+async fn fetch_forecast(
+    ws: &WsClient,
+    entity_id: &str,
+) -> Result<Vec<HourlyForecastPoint>, String> {
+    let request = ServiceRequest::new(
+        "weather",
+        "get_forecasts",
+        entity_id,
+        json!({ "type": "hourly" }),
+    );
+    let result = ws
+        .call_service_with_response(request)
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_forecast_response(&result, entity_id)
+}
+
+/// Parse the `weather.get_forecasts` response envelope
+/// `result["response"][entity_id]["forecast"]` (HA nests the payload under
+/// `"response"` when `return_response: true`) into up to
+/// [`FORECAST_MAX_POINTS`] valid points. Points carrying `NaN`/`inf` floats
+/// are rejected; `cloud_coverage` may be missing when `condition` is present
+/// (the solar model falls back to the condition cover table).
+fn parse_forecast_response(
+    value: &serde_json::Value,
+    entity_id: &str,
+) -> Result<Vec<HourlyForecastPoint>, String> {
+    let forecast = value
+        .get("response")
+        .and_then(|response| response.get(entity_id))
+        .and_then(|entry| entry.get("forecast"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            format!("forecast response missing result.response[{entity_id}].forecast")
+        })?;
+    let mut points = Vec::new();
+    for entry in forecast {
+        if points.len() >= FORECAST_MAX_POINTS {
+            break;
+        }
+        if let Some(point) = parse_forecast_point(entry) {
+            points.push(point);
+        }
+    }
+    Ok(points)
+}
+
+/// Parse one forecast entry; `None` when the timestamp is unparseable, a
+/// float is non-finite, or the point carries no usable information at all.
+fn parse_forecast_point(entry: &serde_json::Value) -> Option<HourlyForecastPoint> {
+    let object = entry.as_object()?;
+    let ts_ms = parse_forecast_datetime(object.get("datetime")?)?;
+    let temp_c = match object.get("temperature") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let temp = value.as_f64()?;
+            if !temp.is_finite() {
+                return None;
+            }
+            Some(temp)
+        }
+    };
+    let cloud_coverage = match object.get("cloud_coverage") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let cover = value.as_f64()?;
+            if !cover.is_finite() {
+                return None;
+            }
+            Some(cover)
+        }
+    };
+    let condition = object
+        .get("condition")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if temp_c.is_none() && cloud_coverage.is_none() && condition.is_none() {
+        return None;
+    }
+    Some(HourlyForecastPoint {
+        ts_ms,
+        temp_c,
+        cloud_coverage,
+        condition,
+    })
+}
+
+/// Forecast datetimes are RFC 3339 with an explicit offset; offset-less
+/// formats are interpreted as UTC (HA convention).
+fn parse_forecast_datetime(value: &serde_json::Value) -> Option<i64> {
+    let raw = value.as_str()?;
+    if let Ok(datetime) = DateTime::parse_from_rfc3339(raw) {
+        return Some(datetime.timestamp_millis());
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, format) {
+            return Some(naive.and_utc().timestamp_millis());
+        }
+    }
+    None
+}
+
 fn format_timestamp(now_ms: i64) -> Result<String> {
     DateTime::<Utc>::from_timestamp_millis(now_ms)
         .map(|datetime| datetime.to_rfc3339_opts(SecondsFormat::Millis, true))
@@ -1013,6 +1205,33 @@ async fn load_state(store: &StoreActor, now_ms: i64) -> Result<EngineState> {
     // used for recovery.
     let _ = now_ms;
     Ok(state)
+}
+
+/// Hydrate the in-memory `temp_samples` cache from SQLite at daemon startup,
+/// before the evaluation loop starts. Each key loads every sample inside its
+/// retention window plus the single anchor sample at or before the cutoff
+/// (`temp_samples_since_with_anchor`), matching `aeration::prune_samples`
+/// exactly so the first prune is a no-op and `dirty_temp_samples` emits no
+/// spurious rewrites on the first tick.
+async fn hydrate_temp_samples(
+    store: &StoreActor,
+    state: &mut EngineState,
+    now_ms: i64,
+) -> Result<()> {
+    for (key, cutoff_ms) in [
+        ("outside", now_ms.saturating_sub(HYDRATE_OUTSIDE_CUTOFF_MS)),
+        ("chambre", now_ms.saturating_sub(HYDRATE_ROOM_CUTOFF_MS)),
+        ("salon", now_ms.saturating_sub(HYDRATE_ROOM_CUTOFF_MS)),
+    ] {
+        let samples = store
+            .temp_samples_since_with_anchor(key, cutoff_ms)
+            .await
+            .with_context(|| format!("hydrate temp_samples for {key}"))?;
+        for sample in samples {
+            state.record_temp_sample(sample);
+        }
+    }
+    Ok(())
 }
 
 async fn persist_state(store: &StoreActor, state: &EngineState, now_ms: i64) -> Result<()> {
@@ -1628,6 +1847,30 @@ fn canonical_definitions() -> Vec<SensorDefinition> {
             None,
             "mdi:water-boiler",
         ),
+        (
+            "sensor.hestia_salon_thermal_model",
+            "hestia_salon_thermal_model",
+            None,
+            None,
+            None,
+            "mdi:chart-bell-curve",
+        ),
+        (
+            "sensor.hestia_chambre_thermal_model",
+            "hestia_chambre_thermal_model",
+            None,
+            None,
+            None,
+            "mdi:chart-bell-curve",
+        ),
+        (
+            "sensor.hestia_preheat_estimate",
+            "hestia_preheat_estimate",
+            Some("min"),
+            None,
+            None,
+            "mdi:timer-outline",
+        ),
     ];
     specs
         .into_iter()
@@ -2164,5 +2407,159 @@ mod tests {
         assert!(!alert_is_shadow(&heating_alert, &all));
         assert!(!alert_is_shadow(&trv_alert, &all));
         assert!(alert_is_shadow(&unmapped, &all));
+    }
+
+    // --- Lot 1: thermal forecast + hydration -----------------------------------
+
+    #[test]
+    fn forecast_response_unwraps_the_response_envelope() {
+        let value = json!({
+            "response": {
+                "weather.forecast_maison": {
+                    "forecast": [
+                        {
+                            "datetime": "2026-01-15T13:00:00+00:00",
+                            "temperature": 5.5,
+                            "cloud_coverage": 40,
+                            "condition": "partlycloudy"
+                        },
+                        {
+                            "datetime": "2026-01-15T14:00:00+00:00",
+                            "temperature": 6.0,
+                            "condition": "sunny"
+                        },
+                        {
+                            "datetime": "2026-01-15T15:00:00+00:00",
+                            "temperature": null,
+                            "cloud_coverage": null,
+                            "condition": null
+                        },
+                        {
+                            "datetime": "not-a-date",
+                            "temperature": 1.0
+                        }
+                    ]
+                }
+            }
+        });
+        let points = parse_forecast_response(&value, "weather.forecast_maison").unwrap();
+        // The all-null point and the bad datetime are dropped; the
+        // condition-only point is kept (cloud cover falls back to the
+        // condition table in the solar model).
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].temp_c, Some(5.5));
+        assert_eq!(points[0].cloud_coverage, Some(40.0));
+        assert_eq!(points[0].condition.as_deref(), Some("partlycloudy"));
+        assert_eq!(points[1].temp_c, Some(6.0));
+        assert_eq!(points[1].cloud_coverage, None);
+        assert_eq!(points[1].condition.as_deref(), Some("sunny"));
+        assert_eq!(
+            points[0].ts_ms,
+            chrono::DateTime::parse_from_rfc3339("2026-01-15T13:00:00+00:00")
+                .unwrap()
+                .timestamp_millis()
+        );
+        // Missing envelope: error, never a panic.
+        assert!(parse_forecast_response(&json!({}), "weather.forecast_maison").is_err());
+        assert!(parse_forecast_response(
+            &json!({"response": {"other.entity": {"forecast": []}}}),
+            "weather.forecast_maison"
+        )
+        .is_err());
+        // Empty forecast: empty cache, not an error.
+        let empty = parse_forecast_response(
+            &json!({"response": {"weather.forecast_maison": {"forecast": []}}}),
+            "weather.forecast_maison",
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn forecast_response_caps_at_24_points() {
+        let forecast: Vec<serde_json::Value> = (0..30)
+            .map(|hour| {
+                json!({
+                    "datetime": format!("2026-01-15T{:02}:00:00+00:00", hour % 24),
+                    "temperature": hour as f64,
+                })
+            })
+            .collect();
+        let value = json!({
+            "response": { "weather.x": { "forecast": forecast } }
+        });
+        let points = parse_forecast_response(&value, "weather.x").unwrap();
+        assert_eq!(points.len(), FORECAST_MAX_POINTS);
+    }
+
+    #[tokio::test]
+    async fn hydrate_temp_samples_loads_window_plus_anchor_without_dirty_rewrites() {
+        let store = StoreActor::open(":memory:").unwrap();
+        let now = 1_700_000_000_000_i64;
+        // Outside: one sample older than the 26 h cutoff (becomes the
+        // anchor) and one inside the window.
+        store
+            .temp_insert(TempSample::new("outside", now - 30 * 3_600_000, 3.0))
+            .await
+            .unwrap();
+        store
+            .temp_insert(TempSample::new("outside", now - 3_600_000, 4.0))
+            .await
+            .unwrap();
+        // Salon: one sample older than the 2 h cutoff (anchor) and one
+        // inside the window.
+        store
+            .temp_insert(TempSample::new("salon", now - 3 * 3_600_000, 19.0))
+            .await
+            .unwrap();
+        store
+            .temp_insert(TempSample::new("salon", now - 60_000, 19.5))
+            .await
+            .unwrap();
+
+        let mut state = EngineState::default();
+        hydrate_temp_samples(&store, &mut state, now).await.unwrap();
+
+        let outside: Vec<&TempSample> = state
+            .temp_samples
+            .iter()
+            .filter(|sample| sample.sensor_key == "outside")
+            .collect();
+        assert_eq!(outside.len(), 2, "window sample + anchor");
+        assert!(outside
+            .iter()
+            .any(|sample| sample.ts_ms == now - 30 * 3_600_000));
+        let salon: Vec<&TempSample> = state
+            .temp_samples
+            .iter()
+            .filter(|sample| sample.sensor_key == "salon")
+            .collect();
+        assert_eq!(salon.len(), 2);
+        assert!(salon
+            .iter()
+            .any(|sample| sample.ts_ms == now - 3 * 3_600_000));
+
+        // The first evaluation with no new valid readings must not emit any
+        // dirty sample for the hydrated rows (no spurious SQLite rewrites).
+        let snapshot = WorldSnapshot::default();
+        let output = engine::evaluate(
+            &snapshot,
+            &state,
+            now,
+            &crate::domain::model::DomainConfig::default(),
+            &[],
+        );
+        assert!(
+            output.new_temp_samples.is_empty(),
+            "hydration must not produce spurious rewrites: {:?}",
+            output.new_temp_samples
+        );
+        // The anchor survived the first prune.
+        assert!(output
+            .state
+            .temp_samples
+            .iter()
+            .any(|sample| sample.sensor_key == "outside" && sample.ts_ms == now - 30 * 3_600_000));
+        store.shutdown().await.unwrap();
     }
 }

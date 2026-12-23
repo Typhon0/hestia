@@ -50,9 +50,15 @@ const SALON_MIN_GRADIENT: f64 = -0.0017;
 /// Guard window `[08:00, 21:00)` Europe/Paris (hour-granular, as legacy).
 const DAY_START_HOUR: u32 = 8;
 const DAY_END_HOUR: u32 = 21;
-/// Sample history retention; orders of magnitude above [`WINDOW_MS`] so pruning
-/// can never hide a detection, while bounding the persisted state.
-const SAMPLE_RETENTION_MS: i64 = 48 * 3_600_000;
+/// Sample history retention per sensor key. Each retention keeps every sample
+/// inside the window plus the single anchor sample at or before the cutoff
+/// (the latest one), so step integrations and the anchored 360 s gradient
+/// stay exact across the cutoff while the persisted cache stays bounded:
+///
+/// * `outside`: 26 h — covers the gas 24 h weighted average with margin.
+/// * `chambre` / `salon`: 2 h — covers the 360 s trend window with margin.
+const OUTSIDE_RETENTION_MS: i64 = 26 * 3_600_000;
+const ROOM_RETENTION_MS: i64 = 2 * 3_600_000;
 
 /// `TempSample.sensor_key` for the bedroom wall sensor (legacy `sensor.thermo_1_temperature`).
 const KEY_BEDROOM: &str = "chambre";
@@ -149,13 +155,32 @@ fn record_samples(snapshot: &WorldSnapshot, state: &mut EngineState, now_ms: i64
     }
 }
 
-/// Bounds the persisted sample history.
+/// Bounds the in-memory sample history, preserving one anchor per key.
 ///
-/// Retention (48 h) is orders of magnitude larger than the 360 s trend window,
-/// so pruning can never hide a detection; it only bounds state growth.
+/// Retention is per sensor key (26 h outside, 2 h rooms — orders of
+/// magnitude above the 360 s trend window, so pruning can never hide a
+/// detection). The anchor — the latest sample at or before the cutoff — is
+/// always kept: it is what the anchored trend window and the gas 24 h step
+/// average integrate from, and it matches the startup hydration query
+/// `temp_samples_since_with_anchor` exactly.
 fn prune_samples(state: &mut EngineState, now_ms: i64) {
-    let cutoff = now_ms - SAMPLE_RETENTION_MS;
-    state.temp_samples.retain(|sample| sample.ts_ms >= cutoff);
+    for (key, retention_ms) in [
+        (KEY_OUTSIDE, OUTSIDE_RETENTION_MS),
+        (KEY_BEDROOM, ROOM_RETENTION_MS),
+        (KEY_SALON, ROOM_RETENTION_MS),
+    ] {
+        let cutoff = now_ms - retention_ms;
+        let pairs: Vec<(i64, f64)> = state
+            .temp_samples
+            .iter()
+            .filter(|sample| sample.sensor_key == key)
+            .map(|sample| (sample.ts_ms, sample.temp_c))
+            .collect();
+        let anchor = crate::store::queries::anchor_ts_ms(&pairs, cutoff);
+        state.temp_samples.retain(|sample| {
+            sample.sensor_key != key || sample.ts_ms >= cutoff || Some(sample.ts_ms) == anchor
+        });
+    }
 }
 
 /// Evaluates one room: trend window, guards, detection, pause arming.
@@ -871,25 +896,94 @@ mod tests {
     }
 
     #[test]
-    fn old_samples_are_pruned_beyond_retention() {
+    fn old_samples_are_pruned_beyond_retention_but_anchor_is_kept() {
         let now = paris_ms(10, 0, 0);
         let mut state = EngineState::default();
+        // Chambre (2 h retention): the 49 h sample is pruned, the 3 h sample
+        // is the anchor (latest at or before the cutoff) and is kept.
         seed_samples(
             &mut state,
             KEY_BEDROOM,
-            &[(now - 49 * 3_600_000, 19.0), (now - 3_600_000, 19.0)],
+            &[
+                (now - 49 * 3_600_000, 19.0),
+                (now - 3 * 3_600_000, 18.0),
+                (now - 3_600_000, 17.0),
+            ],
+        );
+        // Outside (26 h retention): the 50 h sample is pruned, the 30 h
+        // sample is the anchor (latest at or before the cutoff) and is kept,
+        // the 25 h sample is inside the window.
+        seed_samples(
+            &mut state,
+            KEY_OUTSIDE,
+            &[
+                (now - 50 * 3_600_000, 6.0),
+                (now - 30 * 3_600_000, 5.0),
+                (now - 25 * 3_600_000, 4.0),
+            ],
         );
         let snap = snapshot(19.0, 19.0, false, true);
 
         evaluate(&snap, &mut state, now);
 
-        assert!(state
+        let chambre: Vec<i64> = state
             .temp_samples
             .iter()
-            .all(|sample| sample.ts_ms >= now - SAMPLE_RETENTION_MS));
-        assert!(state
+            .filter(|sample| sample.sensor_key == KEY_BEDROOM)
+            .map(|sample| sample.ts_ms)
+            .collect();
+        assert!(
+            !chambre.contains(&(now - 49 * 3_600_000)),
+            "49 h sample pruned"
+        );
+        assert!(
+            chambre.contains(&(now - 3 * 3_600_000)),
+            "anchor sample at or before the cutoff must be kept"
+        );
+        assert!(chambre.contains(&(now - 3_600_000)));
+        let outside: Vec<i64> = state
             .temp_samples
             .iter()
-            .any(|sample| sample.ts_ms == now - 3_600_000));
+            .filter(|sample| sample.sensor_key == KEY_OUTSIDE)
+            .map(|sample| sample.ts_ms)
+            .collect();
+        assert!(!outside.contains(&(now - 50 * 3_600_000)));
+        assert!(
+            outside.contains(&(now - 30 * 3_600_000)),
+            "outside anchor sample must be kept"
+        );
+        assert!(outside.contains(&(now - 25 * 3_600_000)));
+    }
+
+    #[test]
+    fn prune_keeps_exactly_one_anchor_per_key() {
+        let now = paris_ms(10, 0, 0);
+        let mut state = EngineState::default();
+        // Several samples before the 2 h cutoff: only the latest is the anchor.
+        seed_samples(
+            &mut state,
+            KEY_SALON,
+            &[
+                (now - 10 * 3_600_000, 19.0),
+                (now - 5 * 3_600_000, 19.0),
+                (now - 3 * 3_600_000, 19.0),
+                (now - 60_000, 19.0),
+            ],
+        );
+        let snap = snapshot(19.0, 19.0, false, true);
+
+        evaluate(&snap, &mut state, now);
+
+        let salon: Vec<i64> = state
+            .temp_samples
+            .iter()
+            .filter(|sample| sample.sensor_key == KEY_SALON)
+            .map(|sample| sample.ts_ms)
+            .collect();
+        assert_eq!(
+            salon,
+            vec![now - 3 * 3_600_000, now - 60_000, now],
+            "only the latest pre-cutoff sample survives as anchor, plus in-window samples and the freshly recorded one"
+        );
     }
 }

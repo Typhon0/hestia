@@ -8,5 +8,6 @@ pub mod gas;
 pub mod heating;
 pub mod model;
 pub mod telemetry;
+pub mod thermal;
 pub mod trv;
 pub mod types;

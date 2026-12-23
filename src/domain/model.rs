@@ -1,9 +1,14 @@
+use super::thermal::ThermalState;
 use super::types::{
-    BinaryInterval, Command, Confirmation, DailyEnergy, EcsState, GazparDay, SensorReading,
-    TempSample, ValveLockState, VicareMode,
+    BinaryInterval, Command, Confirmation, DailyEnergy, EcsState, GazparDay, HourlyForecastPoint,
+    SensorReading, TempSample, ThermalControlMode, ValveLockState, VicareMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Sliding window for the Lot 3 short-cycle brake
+/// (`heating_mode_start_times_ms`), milliseconds.
+const HEATING_MODE_START_WINDOW_MS: i64 = 3_600_000;
 
 /// Typed input snapshot from Home Assistant.
 ///
@@ -88,6 +93,16 @@ pub struct WorldSnapshot {
     pub ha_trend_sample_count: SensorReading<u64>,
     pub salon_target_observed: SensorReading<f64>,
     pub bedroom_target_observed: SensorReading<f64>,
+
+    /// `sun.sun` `elevation` attribute, degrees; `Unknown` when absent.
+    pub sun_elevation_deg: SensorReading<f64>,
+    /// Configured weather entity `cloud_coverage` attribute (raw HA percent
+    /// `0..=100`; normalized at use by `thermal::cover_fraction`).
+    pub weather_cloud_coverage: SensorReading<f64>,
+    /// Configured weather entity state (condition string).
+    pub weather_condition: SensorReading<String>,
+    /// Hourly forecast cache, refreshed every 30 min outside the domain loop.
+    pub hourly_forecast: Vec<HourlyForecastPoint>,
 }
 
 impl WorldSnapshot {
@@ -133,6 +148,16 @@ pub struct DomainConfig {
     pub puits_normal_enabled: bool,
     pub corrected_metrics: bool,
     pub control_domains: BTreeSet<super::types::ControlDomain>,
+    /// Three-level thermal control mode; Lot 1 always behaves as `Shadow`.
+    pub thermal_control_mode: ThermalControlMode,
+    /// Whether a weather entity is configured (drives the solar model and
+    /// the daytime-outage disturbance rule).
+    pub weather_entity_configured: bool,
+    /// Optional chambre early-stop wall-clock time `(hour, minute)` (Lot 2).
+    pub chambre_stop_time: Option<(u32, u32)>,
+    /// Optional `(latitude, longitude)` for NOAA solar elevation in
+    /// multi-hour simulations.
+    pub location: Option<(f64, f64)>,
 }
 
 impl Default for DomainConfig {
@@ -141,6 +166,10 @@ impl Default for DomainConfig {
             puits_normal_enabled: false,
             corrected_metrics: true,
             control_domains: BTreeSet::new(),
+            thermal_control_mode: ThermalControlMode::Shadow,
+            weather_entity_configured: false,
+            chambre_stop_time: None,
+            location: None,
         }
     }
 }
@@ -199,7 +228,40 @@ pub struct EngineState {
     pub aeration_chambre_until_ms: Option<i64>,
     pub aeration_salon_until_ms: Option<i64>,
     pub aeration_last_detection_ms: Option<i64>,
+    /// In-memory sample cache, hydrated from SQLite at daemon startup and
+    /// persisted row-by-row via `temp_insert`. Skipped in `kv_state` JSON:
+    /// legacy payloads that still contain `temp_samples` deserialize cleanly
+    /// (no `deny_unknown_fields`) and the field is never re-serialized.
+    #[serde(skip)]
     pub temp_samples: Vec<TempSample>,
+    /// Self-learned thermal models and preheat trackers (recursive/online).
+    #[serde(default)]
+    pub thermal: ThermalState,
+    /// Commanded heating-mode start timestamps (Lot 3 short-cycle brake).
+    /// Populated only on commanded `false -> true` transitions, never on
+    /// `Unknown -> Valid(true)` at boot or HA reconnect.
+    #[serde(default)]
+    pub heating_mode_start_times_ms: Vec<i64>,
+    /// Lot 2 anti-chatter latch: the `return_expected_ms` for which
+    /// `PreheatingReturn` was entered, held until the return, a changed
+    /// expectation, or the post-return grace expiry.
+    #[serde(default)]
+    pub preheat_latched_return_ms: Option<i64>,
+    /// Lot 2 anti-chatter latch: the `return_expected_ms` for which the
+    /// deferred bedroom TRV opening already fired.
+    #[serde(default)]
+    pub preheat_trv_latched_return_ms: Option<i64>,
+    /// Lot 2 optimal stop (end-of-day early setback) engagement flags.
+    #[serde(default)]
+    pub salon_optimal_stop_active: bool,
+    #[serde(default)]
+    pub chambre_optimal_stop_active: bool,
+    /// Lot 2 optimal stop safety cancellation, persisted until the setback
+    /// time (`stop_ts_ms`) to forbid immediate re-engagement.
+    #[serde(default)]
+    pub salon_optimal_stop_cancelled_until_ms: Option<i64>,
+    #[serde(default)]
+    pub chambre_optimal_stop_cancelled_until_ms: Option<i64>,
 
     pub binary_intervals: Vec<BinaryInterval>,
     pub last_burner: Option<bool>,
@@ -267,6 +329,14 @@ impl Default for EngineState {
             aeration_salon_until_ms: None,
             aeration_last_detection_ms: None,
             temp_samples: Vec::new(),
+            thermal: ThermalState::default(),
+            heating_mode_start_times_ms: Vec::new(),
+            preheat_latched_return_ms: None,
+            preheat_trv_latched_return_ms: None,
+            salon_optimal_stop_active: false,
+            chambre_optimal_stop_active: false,
+            salon_optimal_stop_cancelled_until_ms: None,
+            chambre_optimal_stop_cancelled_until_ms: None,
             binary_intervals: Vec::new(),
             last_burner: None,
             last_dhw_charging: None,
@@ -344,8 +414,22 @@ impl EngineState {
     /// Apply a confirmation only after the executor's `ok` outcome.
     pub fn confirm(&mut self, command: &Command, now_ms: i64) {
         match command.confirmation {
-            Some(Confirmation::VicareMode) => {
+            Some(Confirmation::VicareMode(new_mode)) => {
                 self.vicare_last_mode_change_ms = Some(now_ms);
+                // Lot 3 short-cycle brake: record only commanded
+                // non-heating -> heating transitions. Never record when the
+                // previous mode is unknown (`None` at cold boot or HA
+                // reconnect): an `Unknown -> Valid(true)` observation is not
+                // a commanded start.
+                if let Some(previous) = self.last_vicare_mode {
+                    if !previous.is_heating() && new_mode.is_heating() {
+                        self.heating_mode_start_times_ms.push(now_ms);
+                    }
+                }
+                self.last_vicare_mode = Some(new_mode);
+                let cutoff_ms = now_ms.saturating_sub(HEATING_MODE_START_WINDOW_MS);
+                self.heating_mode_start_times_ms
+                    .retain(|ts| *ts >= cutoff_ms);
             }
             Some(Confirmation::VicareTarget(value)) => {
                 self.vicare_last_target_c = Some(value);
@@ -374,6 +458,7 @@ impl EngineState {
     /// Reject non-finite floats before `serde_json` can serialize them as
     /// `null`. The same check is applied after loading persisted state.
     pub(crate) fn validate_finite(&self) -> Result<(), String> {
+        self.thermal.validate_finite()?;
         for (field, value) in [
             ("vicare_last_target_c", self.vicare_last_target_c),
             ("trv_last_target_c", self.trv_last_target_c),
@@ -433,6 +518,16 @@ impl EngineState {
             .entry(paris_date.to_owned())
             .or_insert_with(|| DailyEnergy::empty(paris_date, now_ms))
     }
+
+    /// Commanded heating-mode starts within the last hour (Lot 3 short-cycle
+    /// brake). Counts only timestamps inside the sliding 60-minute window.
+    pub fn heating_mode_starts_last_hour(&self, now_ms: i64) -> usize {
+        let cutoff_ms = now_ms.saturating_sub(HEATING_MODE_START_WINDOW_MS);
+        self.heating_mode_start_times_ms
+            .iter()
+            .filter(|ts| **ts >= cutoff_ms)
+            .count()
+    }
 }
 
 fn observe_cooldown(slot: &mut Option<i64>, observed_ms: i64) {
@@ -454,5 +549,153 @@ fn require_optional_finite(field: &str, value: Option<f64>) -> Result<(), String
     match value {
         Some(value) => require_finite(field, value),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_engine_state_json_with_temp_samples_deserializes_cleanly() {
+        // A pre-Lot-1 payload still carries the full temp_samples array.
+        // With no `deny_unknown_fields` and `#[serde(skip)]` on the field,
+        // it deserializes without error and the samples are dropped.
+        let legacy = r#"{
+            "salon_demand": true,
+            "temp_samples": [
+                {"sensor_key": "outside", "ts_ms": 1000, "temp_c": 5.0},
+                {"sensor_key": "salon", "ts_ms": 1000, "temp_c": 19.0}
+            ],
+            "binary_intervals": []
+        }"#;
+        let state: EngineState = serde_json::from_str(legacy).expect("legacy JSON must load");
+        assert!(state.salon_demand);
+        assert!(
+            state.temp_samples.is_empty(),
+            "temp_samples is skipped on deserialize"
+        );
+        // The field is never re-serialized into kv_state.
+        let serialized = serde_json::to_string(&state).unwrap();
+        assert!(
+            !serialized.contains("temp_samples"),
+            "temp_samples must not be re-serialized: {serialized}"
+        );
+        // New fields default cleanly when absent from legacy payloads.
+        assert_eq!(state.thermal, ThermalState::default());
+        assert!(state.heating_mode_start_times_ms.is_empty());
+    }
+
+    #[test]
+    fn engine_state_roundtrip_preserves_thermal_state() {
+        let mut state = EngineState::default();
+        state.thermal.salon.heat_windows = 9.5;
+        state.thermal.salon.fits[3].a11 = 1.25;
+        state.thermal.preheat.trigger_room = crate::domain::thermal::TriggerRoom::Chambre;
+        state.heating_mode_start_times_ms = vec![1000, 2000];
+        state
+            .temp_samples
+            .push(TempSample::new("outside", 1000, 5.0));
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(!json.contains("temp_samples"));
+        let restored: EngineState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.thermal.salon.heat_windows, 9.5);
+        assert_eq!(restored.thermal.salon.fits[3].a11, 1.25);
+        assert_eq!(
+            restored.thermal.preheat.trigger_room,
+            crate::domain::thermal::TriggerRoom::Chambre
+        );
+        assert_eq!(restored.heating_mode_start_times_ms, vec![1000, 2000]);
+        // Skipped fields do not survive the roundtrip (hydrated from SQLite).
+        assert!(restored.temp_samples.is_empty());
+        // The persisted payload stays small: no sample array, no window buffer.
+        assert!(
+            json.len() < 100_000,
+            "payload too large: {} bytes",
+            json.len()
+        );
+    }
+
+    #[test]
+    fn validate_finite_rejects_non_finite_thermal_fields() {
+        let mut state = EngineState::default();
+        state.thermal.chambre.fits[0].b1 = f64::NAN;
+        assert!(state.validate_finite().is_err());
+    }
+
+    fn vicare_mode_command(mode: VicareMode) -> Command {
+        Command::new(
+            crate::domain::types::ControlDomain::Heating,
+            crate::domain::types::CommandAction::SetVicareMode(mode),
+            "test",
+        )
+        .with_confirmation(Confirmation::VicareMode(mode))
+    }
+
+    #[test]
+    fn confirm_records_commanded_non_heating_to_heating_transition() {
+        let now_ms = 1_700_000_000_000;
+        let mut state = EngineState {
+            last_vicare_mode: Some(VicareMode::Dhw),
+            ..EngineState::default()
+        };
+        state.confirm(&vicare_mode_command(VicareMode::ForcedNormal), now_ms);
+        assert_eq!(state.heating_mode_start_times_ms, vec![now_ms]);
+        assert_eq!(state.heating_mode_starts_last_hour(now_ms), 1);
+        assert_eq!(state.last_vicare_mode, Some(VicareMode::ForcedNormal));
+        // Heating -> heating and heating -> non-heating never record.
+        state.confirm(
+            &vicare_mode_command(VicareMode::DhwAndHeating),
+            now_ms + 1_000,
+        );
+        state.confirm(&vicare_mode_command(VicareMode::Dhw), now_ms + 2_000);
+        assert_eq!(state.heating_mode_start_times_ms, vec![now_ms]);
+        // A new non-heating -> heating transition records again.
+        state.confirm(
+            &vicare_mode_command(VicareMode::ForcedNormal),
+            now_ms + 3_000,
+        );
+        assert_eq!(
+            state.heating_mode_start_times_ms,
+            vec![now_ms, now_ms + 3_000]
+        );
+        assert_eq!(state.heating_mode_starts_last_hour(now_ms + 3_000), 2);
+    }
+
+    #[test]
+    fn confirm_never_records_unknown_to_heating_at_boot_or_reconnect() {
+        let now_ms = 1_700_000_000_000;
+        let mut state = EngineState::default();
+        assert_eq!(state.last_vicare_mode, None);
+        state.confirm(&vicare_mode_command(VicareMode::ForcedNormal), now_ms);
+        assert!(
+            state.heating_mode_start_times_ms.is_empty(),
+            "Unknown -> Valid(true) is not a commanded start"
+        );
+        assert_eq!(state.heating_mode_starts_last_hour(now_ms), 0);
+    }
+
+    #[test]
+    fn confirm_prunes_starts_older_than_one_hour() {
+        let now_ms = 1_700_000_000_000;
+        let mut state = EngineState {
+            last_vicare_mode: Some(VicareMode::Dhw),
+            heating_mode_start_times_ms: vec![
+                now_ms - 3_600_001,
+                now_ms - 3_600_000,
+                now_ms - 60_000,
+            ],
+            ..EngineState::default()
+        };
+        state.confirm(&vicare_mode_command(VicareMode::ForcedNormal), now_ms);
+        // The timestamp exactly at the cutoff survives; older is pruned.
+        assert_eq!(
+            state.heating_mode_start_times_ms,
+            vec![now_ms - 3_600_000, now_ms - 60_000, now_ms]
+        );
+        // The sliding-window helper ignores anything older than 60 min.
+        assert_eq!(state.heating_mode_starts_last_hour(now_ms), 3);
+        assert_eq!(state.heating_mode_starts_last_hour(now_ms + 60_001), 2);
+        assert_eq!(state.heating_mode_starts_last_hour(now_ms + 3_600_001), 0);
     }
 }

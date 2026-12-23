@@ -583,6 +583,33 @@ impl SqliteStore {
         Ok(sample)
     }
 
+    /// Samples at or after `cutoff_ms` plus the single anchor sample (the
+    /// latest sample at or before the cutoff), oldest first. Used to hydrate
+    /// the in-memory `temp_samples` cache at daemon startup: the anchor keeps
+    /// step integrations (gas 24 h average, aeration 360 s gradient) exact
+    /// across the cutoff. Runs on the covering `PRIMARY KEY (sensor_key,
+    /// ts_ms)` index — no full scan.
+    pub fn temp_samples_since_with_anchor(
+        &self,
+        sensor_key: &str,
+        cutoff_ms: i64,
+    ) -> Result<Vec<TempSample>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT sensor_key, ts_ms, temp_c FROM temp_samples \
+             WHERE sensor_key = ?1 AND ts_ms >= COALESCE( \
+                 (SELECT MAX(ts_ms) FROM temp_samples \
+                  WHERE sensor_key = ?1 AND ts_ms <= ?2), \
+                 ?2) \
+             ORDER BY ts_ms ASC",
+        )?;
+        let rows = statement.query_map(params![sensor_key, cutoff_ms], row_to_temp_sample)?;
+        let mut samples = Vec::new();
+        for row in rows {
+            samples.push(row?);
+        }
+        Ok(samples)
+    }
+
     // ------------------------------------------------------------------
     // action_log
     // ------------------------------------------------------------------
@@ -1156,6 +1183,48 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
         }
+    }
+
+    #[test]
+    fn temp_samples_since_with_anchor_preserves_the_anchor() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for (index, ts_min) in [0_i64, 10, 20, 30, 40].iter().enumerate() {
+            store
+                .temp_insert(&TempSample::new("outside", ts_min * 60_000, index as f64))
+                .unwrap();
+        }
+        // Cutoff at 25 min: the anchor is the 20 min sample (latest at or
+        // before the cutoff), plus everything after it.
+        let samples = store
+            .temp_samples_since_with_anchor("outside", 25 * 60_000)
+            .unwrap();
+        let timestamps: Vec<i64> = samples.iter().map(|sample| sample.ts_ms).collect();
+        assert_eq!(timestamps, vec![20 * 60_000, 30 * 60_000, 40 * 60_000]);
+        // Cutoff before every sample: the COALESCE falls back to the cutoff
+        // itself, so all samples are returned.
+        let samples = store
+            .temp_samples_since_with_anchor("outside", -60_000)
+            .unwrap();
+        assert_eq!(samples.len(), 5);
+        // Cutoff after every sample: only the anchor (the latest sample).
+        let samples = store
+            .temp_samples_since_with_anchor("outside", 100 * 60_000)
+            .unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].ts_ms, 40 * 60_000);
+        // Unknown key: empty, never an error.
+        assert!(store
+            .temp_samples_since_with_anchor("salon", 0)
+            .unwrap()
+            .is_empty());
+        // Other keys are not mixed in.
+        store
+            .temp_insert(&TempSample::new("salon", 25 * 60_000, 19.0))
+            .unwrap();
+        let samples = store
+            .temp_samples_since_with_anchor("outside", 25 * 60_000)
+            .unwrap();
+        assert!(samples.iter().all(|sample| sample.sensor_key == "outside"));
     }
 
     /// `VACUUM INTO` must work through `open_for_backup` while another live

@@ -171,6 +171,19 @@ impl StoreActor {
             .await
     }
 
+    /// Samples at or after `cutoff_ms` plus the single anchor sample at or
+    /// before the cutoff; see
+    /// [`SqliteStore::temp_samples_since_with_anchor`](super::sqlite::SqliteStore::temp_samples_since_with_anchor).
+    pub async fn temp_samples_since_with_anchor(
+        &self,
+        sensor_key: &str,
+        cutoff_ms: i64,
+    ) -> Result<Vec<TempSample>, StoreError> {
+        let sensor_key = sensor_key.to_owned();
+        self.run(move |store| store.temp_samples_since_with_anchor(&sensor_key, cutoff_ms))
+            .await
+    }
+
     pub async fn action_log(&self, entry: NewActionLog) -> Result<i64, StoreError> {
         self.run(move |store| store.action_log(&entry)).await
     }

@@ -20,11 +20,12 @@ flowchart LR
         ZHA["Zigbee / ZHA (thermostat1, thermo_1/2)"]
         Gazpar["Gazpar GRDF"]
         UI["Helpers UI & plannings"]
+        Sun["sun.sun + weather.* (optionnel)"]
     end
 
     subgraph Hestia["Démon Rust : hestiad"]
         WS["Client HA WS + REST fallback\n(resync + backoff)"]
-        Core["Moteur pur de régulation\nheating / trv / curve / ecs / aeration / gas / telemetry"]
+        Core["Moteur pur de régulation\nheating / trv / curve / ecs / aeration / gas / telemetry\n+ thermal (modèle 4×4 auto-appris, Lots 1-3)"]
         DB[("SQLite WAL\nacteur dédié")]
         Pub["StatePublisher\nMQTT Discovery + LWT"]
     end
@@ -35,7 +36,7 @@ flowchart LR
         Notif["Notifications multi-canal"]
     end
 
-    ViCare & ZHA & Gazpar & UI --> WS
+    ViCare & ZHA & Gazpar & UI & Sun --> WS
     WS --> Core
     Core <--> DB
     Core -->|"call_service (in-flight + cooldown + quota)"| WS
@@ -57,6 +58,22 @@ flowchart LR
   (nouvel état + commandes + alertes + capteurs + shadow_diffs). Aucune
   entrée/sortie réseau ou disque pendant l'évaluation → tests 100 %
   déterministes avec `FakeClock`.
+- **Modèle thermique** (`domain/thermal.rs`, Lots 1-3) : apprenant 4×4
+  WLS en ligne par pièce (22 candidats `τ`/`τ_off`, oubli 14 j **par fenêtre
+  valide uniquement**), modèle solaire (`sun.sun` + `weather.*` optionnelle +
+  NOAA), simulations `predict_minutes` / `extreme_ahead`, `PreheatTracker`
+  salon/chambre séparés, et helper pur unifié `inertia_decision` (Lot 3).
+  Appelé **après** `heating`, `trv`, `curve`, `ecs`,
+  `gas` ; n'émet **aucune commande**. Lot 1 : shadow pur (aucune décision
+  de régulation modifiée). Lots 2-3 : `thermal::build_context` pré-calcule
+  le contexte avant `heating::evaluate_with_thermal`, qui consomme les
+  modèles pour le préchauffage adaptatif / l'arrêt anticipé
+  (`schedule`+`full`) et la régulation par inertie (`full` uniquement) ;
+  la décision d'inertie est calculée une seule fois dans `heating` et
+  republiée à l'identique par `thermal::evaluate`.
+  Prévisions `weather.get_forecasts` rafraîchies toutes
+  30 min hors boucle domaine (tâche tokio dédiée, cache injecté dans
+  `WorldSnapshot.hourly_forecast`, expiration 90 min).
 - **Lectures strictes** : `SensorReading<T>` =
   `Valid(T) | Unavailable | Unknown | NullAttribute | ParseError`. Toute
   donnée HA manquante, `null` ou non numeric est **explicite** ; le code
@@ -104,6 +121,19 @@ Les règles métier chiffrées de chaque machine sont spécifiées dans
   kind garanti par index unique partiel), `daily_energy` (indexée par
   `paris_date`), `temp_samples`, `action_log` (audit + quota ViCare),
   `shadow_diff_log` (parité Phase 1).
+- **Hydratation `temp_samples` au boot** (Lot 1) : le cache en mémoire
+  `EngineState.temp_samples` est `#[serde(skip)]` (sorti de `kv_state`) et
+  rechargé depuis SQLite **avant la boucle d'évaluation** via
+  `temp_samples_since_with_anchor` (index couvrant `PRIMARY KEY (sensor_key,
+  ts_ms)`) : outside 26 h, chambre/salon 2 h, **+ 1 ancre `≤ cutoff`**.
+  Rétention alignée dans `aeration::prune_samples` ; aucun
+  `dirty_temp_samples` parasite au premier tick. L'état thermique
+  (`EngineState.thermal`) est récursif/en ligne (sommes d'équations
+  normales, pas de buffer de fenêtres) et persiste dans `kv_state`.
+- **CLI hors-ligne** : `hestiad report-thermal` lit `kv_state` en lecture
+  seule (modèles + trackers) ; `--replay` rejoue `temp_samples` +
+  `binary_intervals` avec un proxy brûleur fusionné (≤ 8 min, hors ECS) —
+  approximation hors-ligne labelisée, sans effet sur la base.
 - **Purge quotidienne à 03:30 Europe/Paris** : `temp_samples` 7 j,
   `binary_intervals` 90 j, `action_log` 90 j, `shadow_diff_log` 30 j,
   `daily_energy` illimité.

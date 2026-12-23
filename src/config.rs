@@ -32,7 +32,7 @@
 //! | `HESTIA_CORRECTED_METRICS` | use corrected metrics | true |
 
 use crate::domain::model::DomainConfig;
-use crate::domain::types::{ControlDomain, ParseControlDomainError};
+use crate::domain::types::{ControlDomain, ParseControlDomainError, ThermalControlMode};
 use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
@@ -66,6 +66,11 @@ const KEY_INFLUX_BUCKET: &str = "INFLUX_BUCKET";
 const KEY_PUITS_NORMAL: &str = "HESTIA_PUITS_NORMAL_ENABLED";
 const KEY_CORRECTED_METRICS: &str = "HESTIA_CORRECTED_METRICS";
 const KEY_TIMEZONE: &str = "HESTIA_TZ";
+const KEY_THERMAL_CONTROL_MODE: &str = "HESTIA_THERMAL_CONTROL_MODE";
+const KEY_WEATHER_ENTITY: &str = "HESTIA_WEATHER_ENTITY";
+const KEY_LATITUDE: &str = "HESTIA_LATITUDE";
+const KEY_LONGITUDE: &str = "HESTIA_LONGITUDE";
+const KEY_CHAMBRE_STOP_TIME: &str = "HESTIA_CHAMBRE_STOP_TIME";
 
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
 pub const DEFAULT_IN_FLIGHT_TTL_S: u64 = 105;
@@ -125,7 +130,7 @@ impl fmt::Debug for InfluxConfig {
 ///
 /// URL fields hold the trimmed, validated value; secret fields hold the raw
 /// value verbatim. `Debug` never prints a secret.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct Config {
     pub ha_url: String,
     pub ha_ws_url: String,
@@ -150,6 +155,10 @@ pub struct Config {
     pub influx: Option<InfluxConfig>,
     pub puits_normal_enabled: bool,
     pub corrected_metrics: bool,
+    pub thermal_control_mode: ThermalControlMode,
+    pub weather_entity: Option<String>,
+    pub location: Option<(f64, f64)>,
+    pub chambre_stop_time: Option<(u32, u32)>,
 }
 
 impl fmt::Debug for Config {
@@ -188,6 +197,10 @@ impl fmt::Debug for Config {
             .field("influx", &self.influx)
             .field("puits_normal_enabled", &self.puits_normal_enabled)
             .field("corrected_metrics", &self.corrected_metrics)
+            .field("thermal_control_mode", &self.thermal_control_mode)
+            .field("weather_entity", &self.weather_entity)
+            .field("location", &self.location)
+            .field("chambre_stop_time", &self.chambre_stop_time)
             .finish()
     }
 }
@@ -269,6 +282,10 @@ impl Config {
 
         let puits_normal_enabled = parse_bool(&get, KEY_PUITS_NORMAL, false)?;
         let corrected_metrics = parse_bool(&get, KEY_CORRECTED_METRICS, true)?;
+        let thermal_control_mode = parse_thermal_control_mode(&get)?;
+        let weather_entity = optional(&get, KEY_WEATHER_ENTITY);
+        let location = parse_location(&get)?;
+        let chambre_stop_time = parse_chambre_stop_time(&get)?;
 
         Ok(Self {
             ha_url,
@@ -294,6 +311,10 @@ impl Config {
             influx,
             puits_normal_enabled,
             corrected_metrics,
+            thermal_control_mode,
+            weather_entity,
+            location,
+            chambre_stop_time,
         })
     }
 
@@ -308,6 +329,10 @@ impl Config {
             puits_normal_enabled: self.puits_normal_enabled,
             corrected_metrics: self.corrected_metrics,
             control_domains: self.control_domains.clone(),
+            thermal_control_mode: self.thermal_control_mode,
+            weather_entity_configured: self.weather_entity.is_some(),
+            chambre_stop_time: self.chambre_stop_time,
+            location: self.location,
         }
     }
 }
@@ -540,6 +565,78 @@ fn parse_influx(
             .unwrap_or_else(|| DEFAULT_INFLUX_BUCKET.to_owned()),
         token,
     }))
+}
+
+fn parse_thermal_control_mode(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<ThermalControlMode, ConfigError> {
+    match optional(get, KEY_THERMAL_CONTROL_MODE) {
+        None => Ok(ThermalControlMode::Shadow),
+        Some(raw) => raw.parse::<ThermalControlMode>().map_err(|_| {
+            ConfigError::InvalidValue(
+                KEY_THERMAL_CONTROL_MODE,
+                format!("expected `shadow`, `schedule` or `full`, got `{raw}`"),
+            )
+        }),
+    }
+}
+
+/// Optional `(latitude, longitude)` pair: both set or both unset, finite and
+/// within `[-90, 90]` / `[-180, 180]`.
+fn parse_location(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<(f64, f64)>, ConfigError> {
+    let latitude = optional(get, KEY_LATITUDE);
+    let longitude = optional(get, KEY_LONGITUDE);
+    let (latitude, longitude) = match (latitude, longitude) {
+        (None, None) => return Ok(None),
+        (Some(lat), Some(lon)) => (lat, lon),
+        _ => {
+            return Err(ConfigError::IncompletePair(KEY_LATITUDE, KEY_LONGITUDE));
+        }
+    };
+    let lat = latitude.parse::<f64>().map_err(|_| {
+        ConfigError::InvalidValue(KEY_LATITUDE, format!("`{latitude}` is not a float"))
+    })?;
+    let lon = longitude.parse::<f64>().map_err(|_| {
+        ConfigError::InvalidValue(KEY_LONGITUDE, format!("`{longitude}` is not a float"))
+    })?;
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return Err(ConfigError::InvalidValue(
+            KEY_LATITUDE,
+            format!("must be finite within [-90, 90], got {lat}"),
+        ));
+    }
+    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+        return Err(ConfigError::InvalidValue(
+            KEY_LONGITUDE,
+            format!("must be finite within [-180, 180], got {lon}"),
+        ));
+    }
+    Ok(Some((lat, lon)))
+}
+
+/// Optional `HH:MM` wall-clock time (00..=23, 00..=59) for the Lot 2 chambre
+/// early stop.
+fn parse_chambre_stop_time(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<(u32, u32)>, ConfigError> {
+    let Some(raw) = optional(get, KEY_CHAMBRE_STOP_TIME) else {
+        return Ok(None);
+    };
+    let invalid = || {
+        ConfigError::InvalidValue(
+            KEY_CHAMBRE_STOP_TIME,
+            format!("expected `HH:MM` with hour 00..=23 and minute 00..=59, got `{raw}`"),
+        )
+    };
+    let (hour, minute) = raw.split_once(':').ok_or_else(invalid)?;
+    let hour = hour.parse::<u32>().map_err(|_| invalid())?;
+    let minute = minute.parse::<u32>().map_err(|_| invalid())?;
+    if hour > 23 || minute > 59 {
+        return Err(invalid());
+    }
+    Ok(Some((hour, minute)))
 }
 
 #[cfg(test)]
@@ -976,5 +1073,167 @@ mod tests {
         assert!(domain.puits_normal_enabled);
         assert!(!domain.corrected_metrics);
         assert_eq!(domain.control_domains, BTreeSet::from([ControlDomain::Ecs]));
+    }
+
+    #[test]
+    fn thermal_defaults_are_shadow_and_unconfigured() {
+        let config = Config::from_lookup(lookup(MINIMAL)).unwrap();
+        assert_eq!(config.thermal_control_mode, ThermalControlMode::Shadow);
+        assert_eq!(config.weather_entity, None);
+        assert_eq!(config.location, None);
+        assert_eq!(config.chambre_stop_time, None);
+        let domain = config.domain_config();
+        assert_eq!(domain.thermal_control_mode, ThermalControlMode::Shadow);
+        assert!(!domain.weather_entity_configured);
+        assert_eq!(domain.location, None);
+        assert_eq!(domain.chambre_stop_time, None);
+    }
+
+    #[test]
+    fn thermal_control_mode_is_parsed_and_validated() {
+        for (raw, expected) in [
+            ("shadow", ThermalControlMode::Shadow),
+            ("schedule", ThermalControlMode::Schedule),
+            ("full", ThermalControlMode::Full),
+            ("Full", ThermalControlMode::Full),
+        ] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_THERMAL_CONTROL_MODE", raw),
+            ];
+            let config = Config::from_lookup(lookup(&pairs)).unwrap();
+            assert_eq!(config.thermal_control_mode, expected, "{raw}");
+        }
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_THERMAL_CONTROL_MODE", "turbo"),
+        ];
+        assert!(matches!(
+            Config::from_lookup(lookup(&pairs)),
+            Err(ConfigError::InvalidValue(KEY_THERMAL_CONTROL_MODE, _))
+        ));
+    }
+
+    #[test]
+    fn location_requires_a_complete_valid_pair() {
+        // Both set: accepted and passed to the domain config.
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_LATITUDE", "49.12"),
+            ("HESTIA_LONGITUDE", "6.17"),
+            ("HESTIA_WEATHER_ENTITY", "weather.forecast_maison"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(config.location, Some((49.12, 6.17)));
+        assert_eq!(
+            config.weather_entity.as_deref(),
+            Some("weather.forecast_maison")
+        );
+        let domain = config.domain_config();
+        assert_eq!(domain.location, Some((49.12, 6.17)));
+        assert!(domain.weather_entity_configured);
+        // Half pair: rejected.
+        for pairs in [
+            vec![
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_LATITUDE", "49.12"),
+            ],
+            vec![
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_LONGITUDE", "6.17"),
+            ],
+        ] {
+            assert_eq!(
+                Config::from_lookup(lookup(&pairs)),
+                Err(ConfigError::IncompletePair(KEY_LATITUDE, KEY_LONGITUDE))
+            );
+        }
+        // Out of range or non-finite: rejected.
+        for (key, raw) in [
+            (KEY_LATITUDE, "91.0"),
+            (KEY_LATITUDE, "-90.1"),
+            (KEY_LATITUDE, "abc"),
+            (KEY_LATITUDE, "NaN"),
+            (KEY_LONGITUDE, "180.5"),
+            (KEY_LONGITUDE, "inf"),
+        ] {
+            let (lat, lon) = if key == KEY_LATITUDE {
+                (raw, "6.0")
+            } else {
+                ("49.0", raw)
+            };
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                (KEY_LATITUDE, lat),
+                (KEY_LONGITUDE, lon),
+            ];
+            assert!(
+                matches!(
+                    Config::from_lookup(lookup(&pairs)),
+                    Err(ConfigError::InvalidValue(_, _))
+                ),
+                "expected {key}={raw} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn chambre_stop_time_is_validated() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_CHAMBRE_STOP_TIME", "21:30"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(config.chambre_stop_time, Some((21, 30)));
+        assert_eq!(config.domain_config().chambre_stop_time, Some((21, 30)));
+        for raw in ["24:00", "21:60", "9:5:00", "abc", "21h30", "-1:30"] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_CHAMBRE_STOP_TIME", raw),
+            ];
+            assert!(
+                matches!(
+                    Config::from_lookup(lookup(&pairs)),
+                    Err(ConfigError::InvalidValue(KEY_CHAMBRE_STOP_TIME, _))
+                ),
+                "expected `{raw}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_prints_the_new_non_secret_fields() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_THERMAL_CONTROL_MODE", "schedule"),
+            ("HESTIA_WEATHER_ENTITY", "weather.forecast_maison"),
+            ("HESTIA_LATITUDE", "49.12"),
+            ("HESTIA_LONGITUDE", "6.17"),
+            ("HESTIA_CHAMBRE_STOP_TIME", "21:30"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        let debug = format!("{config:?}");
+        assert!(debug.contains("Schedule"), "{debug}");
+        assert!(debug.contains("weather.forecast_maison"), "{debug}");
+        assert!(debug.contains("49.12"), "{debug}");
+        assert!(debug.contains("(21, 30)"), "{debug}");
     }
 }

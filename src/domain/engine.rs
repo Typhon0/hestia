@@ -2,7 +2,7 @@ use super::model::{DomainConfig, EngineState, WorldSnapshot};
 use super::types::{
     Alert, Command, DomainEvent, SensorReading, SensorValue, ShadowDiff, TempSample,
 };
-use super::{aeration, curve, ecs, gas, heating, telemetry, trv};
+use super::{aeration, curve, ecs, gas, heating, telemetry, thermal, trv};
 use std::collections::HashMap;
 
 /// Result of one deterministic evaluation. No network, clock, or database is
@@ -31,13 +31,17 @@ pub fn evaluate(
     let aeration = aeration::evaluate(snapshot, &mut next, now_ms);
     let telemetry =
         telemetry::evaluate_with_metrics(snapshot, &mut next, now_ms, config.corrected_metrics);
+    // Lot 2: pre-compute the coordinated thermal context (adaptive preheat
+    // plan, models, simulation weather) before the heating pass consumes it.
+    let thermal_context = thermal::build_context(snapshot, &next, now_ms, config);
     let previous_zone_home = next.last_zone_home;
-    let heating = heating::evaluate(
+    let heating = heating::evaluate_with_thermal(
         snapshot,
         &mut next,
         now_ms,
         aeration.chambre_active,
         aeration.salon_active,
+        &thermal_context,
     );
     let heating_active = heating
         .desired_mode
@@ -81,6 +85,18 @@ pub fn evaluate(
         heating.bedroom_target,
         config.corrected_metrics,
     );
+    // Lot 1: shadow-only thermal learning. Runs after every regulating
+    // domain and never alters their decisions. Lot 2: the same pass feeds
+    // the trackers/sensors from the pre-computed context.
+    let thermal = thermal::evaluate(
+        snapshot,
+        &mut next,
+        now_ms,
+        config,
+        &heating,
+        &aeration,
+        &thermal_context,
+    );
 
     let shadow_diffs = build_shadow_diffs(snapshot, &heating, &trv, &curve, &ecs);
 
@@ -94,6 +110,7 @@ pub fn evaluate(
     commands.extend(curve.commands);
     commands.extend(ecs.commands);
     commands.extend(gas.commands);
+    commands.extend(thermal.commands);
     alerts.extend(aeration.alerts);
     alerts.extend(telemetry.alerts);
     alerts.extend(heating.alerts);
@@ -101,6 +118,7 @@ pub fn evaluate(
     alerts.extend(curve.alerts);
     alerts.extend(ecs.alerts);
     alerts.extend(gas.alerts);
+    alerts.extend(thermal.alerts);
     sensors.extend(aeration.sensors);
     sensors.extend(telemetry.sensors);
     sensors.extend(heating.sensors);
@@ -108,6 +126,7 @@ pub fn evaluate(
     sensors.extend(curve.sensors);
     sensors.extend(ecs.sensors);
     sensors.extend(gas.sensors);
+    sensors.extend(thermal.sensors);
 
     let unique_sensors = dedup_sensors(sensors);
     let new_temp_samples = dirty_temp_samples(state, &next);
@@ -324,5 +343,213 @@ mod tests {
             Some(3)
         );
         assert!(dedup_sensors(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn lot2_schedule_mode_matches_shadow_until_models_are_learned() {
+        use crate::domain::types::{SensorReading, ThermalControlMode, VicareMode};
+
+        fn valid<T>(value: T) -> SensorReading<T> {
+            SensorReading::Valid(value)
+        }
+
+        let now_ms = 1_700_000_000_000;
+        let snapshot = WorldSnapshot {
+            heating_state: valid("off".to_owned()),
+            vicare_mode: valid(VicareMode::Dhw),
+            vicare_temperature: valid(19.0),
+            bedroom_temperature: valid(18.0),
+            salon_temperature: valid(18.0),
+            outside_temperature: valid(5.0),
+            zone_home: valid(0),
+            house_empty_since_ms: valid(now_ms - 5 * 3_600_000),
+            return_expected_ms: valid(now_ms + 2 * 3_600_000),
+            schedule_salon: valid(true),
+            schedule_bedroom: valid(true),
+            heating_salon_day: valid(19.0),
+            heating_salon_evening: valid(19.0),
+            heating_salon_night: valid(17.0),
+            heating_chambre_sleep: valid(17.0),
+            heating_chambre_eco: valid(16.0),
+            heating_chambre_away: valid(14.0),
+            heating_salon_away: valid(16.0),
+            heating_salon_away_short: valid(18.0),
+            ..WorldSnapshot::default()
+        };
+        let state = EngineState {
+            last_zone_home: Some(0),
+            house_empty_since_ms: Some(now_ms - 5 * 3_600_000),
+            ..EngineState::default()
+        };
+        let shadow_config = DomainConfig::default();
+        let schedule_config = DomainConfig {
+            thermal_control_mode: ThermalControlMode::Schedule,
+            ..DomainConfig::default()
+        };
+
+        let shadow = evaluate(&snapshot, &state, now_ms, &shadow_config, &[]);
+        let schedule = evaluate(&snapshot, &state, now_ms, &schedule_config, &[]);
+
+        // Unlearned models: the coordinated window falls back to the fixed
+        // 3 h, so regulation and published sensors are identical.
+        assert_eq!(shadow.commands, schedule.commands);
+        assert_eq!(shadow.sensors, schedule.sensors);
+        // The only state difference: Schedule latches the preheat episode.
+        assert_eq!(shadow.state.preheat_latched_return_ms, None);
+        assert_eq!(
+            schedule.state.preheat_latched_return_ms,
+            Some(now_ms + 2 * 3_600_000)
+        );
+        assert!(!schedule.state.salon_optimal_stop_active);
+        assert!(!schedule.state.chambre_optimal_stop_active);
+    }
+
+    /// Build an `EngineState` whose salon model is learned from a synthetic
+    /// 52 h ground truth (h = 6, c = 0.03, k = 0.35, tau = 45, tau_off = 90),
+    /// ending in a 5 h idle stretch so the selected candidate's `q_now` is
+    /// near zero.
+    fn learned_salon_state() -> EngineState {
+        use crate::domain::thermal::{q_after, RoomObservation};
+
+        let start_ms = 1_700_000_000_000_i64;
+        let mut state = EngineState::default();
+        let (mut t, mut q, mut thermo) = (18.0_f64, 0.0_f64, false);
+        for minute in 0..52 * 60_i64 {
+            let hour = (minute % 1440) as f64 / 60.0;
+            let enabled = (5.0..9.0).contains(&hour) || (17.0..23.0).contains(&hour);
+            let u = if !enabled {
+                thermo = false;
+                0.0
+            } else if t < 18.8 {
+                thermo = true;
+                1.0
+            } else if t > 19.2 {
+                thermo = false;
+                0.0
+            } else if thermo {
+                1.0
+            } else {
+                0.0
+            };
+            let t_out = 5.0 + 3.0 * (2.0 * std::f64::consts::PI * minute as f64 / 1440.0).sin();
+            let (q_next, q_avg) = q_after(q, u, 1.0, 45.0, 90.0);
+            t += ((6.0 - 0.03 * t_out) * q_avg - 0.35 * (t - t_out)) / 60.0;
+            q = q_next;
+            if minute % 5 == 0 {
+                state.thermal.salon.observe(
+                    start_ms + minute * 60_000,
+                    RoomObservation {
+                        temp_c: Some(t),
+                        outdoor_c: Some(t_out),
+                        sun: 0.0,
+                        u: Some(u),
+                        disturbed: false,
+                    },
+                );
+            }
+        }
+        assert!(state.thermal.salon.learned(), "synthetic run must learn");
+        assert!(
+            state.thermal.salon.model().is_some(),
+            "a candidate must be selected"
+        );
+        state
+    }
+
+    #[test]
+    fn lot3_inertia_brake_uses_commanded_mode_starts_not_raw_burner_cycling() {
+        use crate::domain::types::{BinaryInterval, IntervalKind, ThermalControlMode, VicareMode};
+
+        fn valid<T>(value: T) -> SensorReading<T> {
+            SensorReading::Valid(value)
+        }
+
+        // 2023-11-16T12:13:20Z = 13:13 Europe/Paris: day target applies,
+        // well after the synthetic learning window.
+        let start_ms = 1_700_000_000_000_i64;
+        let now_ms = start_ms + 62 * 3_600_000;
+        let config = DomainConfig {
+            thermal_control_mode: ThermalControlMode::Full,
+            ..DomainConfig::default()
+        };
+        // Present, salon idle inside the day band [18.6, 19.0), boiler off.
+        let snapshot = WorldSnapshot {
+            heating_state: valid("off".to_owned()),
+            vicare_mode: valid(VicareMode::Dhw),
+            vicare_temperature: valid(19.0),
+            salon_temperature: valid(18.8),
+            bedroom_temperature: valid(19.0),
+            outside_temperature: valid(5.0),
+            dhw_charging: valid(false),
+            zone_home: valid(1),
+            schedule_salon: valid(true),
+            schedule_bedroom: valid(true),
+            heating_salon_day: valid(19.0),
+            heating_salon_evening: valid(19.0),
+            heating_salon_night: valid(17.0),
+            heating_chambre_sleep: valid(17.0),
+            heating_chambre_eco: valid(16.0),
+            heating_chambre_away: valid(14.0),
+            heating_salon_away: valid(16.0),
+            heating_salon_away_short: valid(18.0),
+            ..WorldSnapshot::default()
+        };
+        let base_state = |mode_starts: Vec<i64>| {
+            let mut state = learned_salon_state();
+            state.last_zone_home = Some(1);
+            state.heating_stopped_ms = Some(now_ms - 30 * 60_000);
+            state.vicare_last_mode_change_ms = Some(now_ms - 30 * 60_000);
+            state.heating_mode_start_times_ms = mode_starts;
+            // Raw burner cycling: 8 ignitions in the last hour (production
+            // median is 7/h) — none of them commanded mode starts.
+            state.binary_intervals = (0..8)
+                .map(|i| BinaryInterval::new(IntervalKind::Burner, now_ms - (50 - i * 5) * 60_000))
+                .collect();
+            state
+        };
+        let sensor_attr = |output: &EngineOutput, entity: &str, key: &str| {
+            output
+                .sensors
+                .iter()
+                .find(|sensor| sensor.entity_id == entity)
+                .and_then(|sensor| sensor.attributes.get(key))
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        };
+
+        // 8 raw burner starts/h but 0 commanded mode starts: the inertia
+        // start is NOT blocked (the brake never reads the burner count).
+        let output = evaluate(&snapshot, &base_state(Vec::new()), now_ms, &config, &[]);
+        assert!(output.sensors.iter().any(|sensor| sensor.entity_id
+            == "sensor.vitrocrossal_allumages_derniere_heure"
+            && sensor.value == "8"));
+        assert!(output.state.salon_demand, "inertia start actuated in Full");
+        assert_eq!(
+            sensor_attr(
+                &output,
+                "sensor.hestia_preheat_estimate",
+                "inertia_shadow_decision"
+            ),
+            Some("start".to_owned())
+        );
+
+        // 2 commanded mode starts in the hour: the same scenario is blocked
+        // at the decision level, whatever the burner count says.
+        let output = evaluate(
+            &snapshot,
+            &base_state(vec![now_ms - 10 * 60_000, now_ms - 20 * 60_000]),
+            now_ms,
+            &config,
+            &[],
+        );
+        assert!(!output.state.salon_demand, "brake keeps the demand off");
+        assert_eq!(
+            sensor_attr(
+                &output,
+                "sensor.hestia_preheat_estimate",
+                "inertia_shadow_decision"
+            ),
+            Some("inertia_blocked_short_cycle".to_owned())
+        );
     }
 }

@@ -31,6 +31,7 @@ appel effectué par les tests locaux.
 | **Gazpar** | `sensor.gazpar_card` (attr `daily`), `sensor.gazpar_temperature`, `sensor.gaz_kwh_jour`, `sensor.gaz_kwh_mois`, `sensor.gaz_kwh_annee` |
 | **Helpers UI** | `input_number.heating_chambre_sleep/eco/away`, `input_number.heating_salon_day/evening/night/away/away_short`, `input_number.gaz_price_kwh`, `input_number.dju_base_temperature`, `input_number.gaz_converter_factor_kwh_m3`, `input_boolean.chauffage_mode_absence_forcee` (lecture seule), `input_boolean.ecs_coupure_weekend_absent`, `input_boolean.heating_curve_autotuning_enabled`, `input_boolean.ecs_rattrapage_legionelle`, `input_boolean.ecs_rattrapage_matinal_requis`, `input_datetime.thermostat1_last_set`, `input_datetime.heating_curve_last_shift_change`, `input_datetime.heating_curve_last_slope_change` |
 | **Watchdog / miroirs** | `input_boolean.hestia_degraded_mode`, `input_boolean.hestia_watchdog_active`, `input_boolean.securite_vanne_chambre_bloquee` (repli legacy : `input_boolean.security_valve_locked`), `input_datetime.vicare_last_mode_change` |
+| **Solaire & météo (Lot 1)** | `sun.sun` (attr `elevation`), entité `weather.*` configurée par `HESTIA_WEATHER_ENTITY` (state → condition, attr `cloud_coverage` ; pourcentages normalisés à l'usage). Le domaine `weather.*` est accepté en entrée WS (lecture seule, jamais auto-publié) mais seul l'entity_id configuré est décodé |
 | **Read-backs techniques** | `sensor.vitrocrossal_bruleur_temps_ecs_jour` (secours si le registre interne est absent), `binary_sensor.chute_temperature_chambre` attr `sample_count` (témoin de reboot HA conservé dans le snapshot mais ignoré par le moteur), `sensor.consigne_chauffage_salon` et `sensor.consigne_chauffage_chambre` (comparaisons shadow uniquement) |
 
 **Sources ou cibles HA uniquement, non lues par le décodeur** :
@@ -65,6 +66,7 @@ zéro ou en valeur par défaut silencieuse.
 | `input_datetime.set_datetime` / `input_boolean.turn_*` | `input_datetime.vicare_last_mode_change`, `input_boolean.securite_vanne_chambre_bloquee` | **miroirs de rollback** (domaine `mirror`) : cooldown ViCare monotone plus récent que le helper, puis absence de renvoi après convergence ; vrai verrou TRV ; zéro écriture en shadow | 0 |
 | `timer.start` / `timer.cancel` | `timer.hot_water_boost` | **miroir visuel Lovelace uniquement** — jamais écouté comme déclencheur | 0 |
 | `notify.*` (multi-canal) | `HESTIA_NOTIFY_SERVICES`, Discord, Telegram | routage par sévérité ; muets iPhone/Telegram en shadow ; anti-spam | 0 |
+| `weather.get_forecasts` (`return_response: true`) | entité `HESTIA_WEATHER_ENTITY` | **lecture seule** ; au démarrage puis toutes les **30 min** via WS ; **strictement sans retry ni fallback REST** ; enveloppe `result.response[entity_id].forecast`, 24 points max ; erreur → `warn` + expiration du cache (90 min), jamais de blocage de la boucle | 0 |
 
 **Règle T1 prioritaire** : si `climate.*_heating.attributes.temperature` est
 `null`, `unavailable`, `unknown` ou invalide, la décision de chauffage ne
@@ -200,6 +202,27 @@ divergences sont journalisées dans `shadow_diff_log`.
   (`shadow`/`active`), `sensor.hestia_uptime_seconds`,
   `sensor.hestia_vicare_writes_today`, `sensor.hestia_last_decision`,
   `binary_sensor.hestia_ecs_boost_active`.
+- **Modèle thermique (Lot 1, lecture seule)** :
+  `sensor.hestia_salon_thermal_model` et
+  `sensor.hestia_chambre_thermal_model` (état `ready`/`learning`/
+  `unavailable` ; attrs `h`, `k`, `c`, `s`, `tau_min`, `tau_off_min`,
+  `mae_c_h`, `select_mae_c_h`, `heat_windows`, `idle_windows`, `q_now`,
+  `outdoor_mean_c`, `min_per_deg_0c/5c/10c`), et
+  `sensor.hestia_preheat_estimate` (état = minutes entières ou `unknown` ;
+  attrs `mode` (`shadow`/`schedule`/`full`/`fixed_fallback`),
+  `salon_adaptive_min`, `chambre_adaptive_min`, `boiler_preheat_min`,
+  `fixed_min` (180), `safety_margin_min` (15), `target_c`, `outdoor_c`,
+  `tracker_state`, `trigger_room`, `last_offset_min`, `hit_rate_pct`,
+  `samples_count`, `recent_results`, `salon_optimal_stop_active`,
+  `chambre_optimal_stop_active` (état réel de l'arrêt anticipé Lot 2,
+  `false` en mode `shadow`), `inertia_shadow_decision` (Lot 3 :
+  `none|stop|start|inertia_blocked_short_cycle|not_learned|outside_band` —
+  décision d'inertie salon calculée **une seule fois** par
+  `heating::evaluate_with_thermal` puis republiée à l'identique ici ;
+  actionnée sur `demands.salon` **uniquement** en mode `full`, simple
+  observation en `shadow`/`schedule`). Tout attribut
+  optionnel non fini ou absent est
+  **omis** (jamais `NaN`/`inf`/`null`).
 - **Compatibilité Alexa conservée** (republiées sous les mêmes IDs) :
   `sensor.temperature_exterieure_moyenne_24h`,
   `binary_sensor.chute_temperature_chambre`,

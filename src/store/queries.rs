@@ -279,6 +279,19 @@ pub fn samples_in_anchored_window(
         .collect()
 }
 
+/// Timestamp of the anchor sample for a cutoff: the latest sample at or
+/// before `cutoff_ms`. Mirrors the `COALESCE((SELECT MAX(ts_ms) ...), cutoff)`
+/// subquery of `SqliteStore::temp_samples_since_with_anchor` and the
+/// anchor-preserving retention in `aeration::prune_samples`. Returns `None`
+/// when no sample exists at or before the cutoff.
+pub fn anchor_ts_ms(samples: &[(i64, f64)], cutoff_ms: i64) -> Option<i64> {
+    samples
+        .iter()
+        .filter(|(ts, _)| *ts <= cutoff_ms)
+        .map(|(ts, _)| *ts)
+        .max()
+}
+
 /// Ordinary-least-squares linear regression over `(x, y)` points.
 ///
 /// At least three points are required so a fit is never a trivial two-point

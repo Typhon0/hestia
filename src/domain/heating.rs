@@ -6,9 +6,13 @@
 //! an invalid measurement is never replaced by a numeric measurement fallback.
 
 use crate::domain::model::{EngineState, WorldSnapshot};
+use crate::domain::thermal::{
+    inertia_decision, InertiaInput, ThermalContext, ThermalModel, INERTIA_DAY_OFF_COOLDOWN_MS,
+    INERTIA_MAX_MODE_STARTS_PER_HOUR, INERTIA_MIN_HEAT_MS, INERTIA_NIGHT_OFF_COOLDOWN_MS,
+};
 use crate::domain::types::{
     AbsenceTier, Alert, Command, CommandAction, Confirmation, ControlDomain, HelperValue,
-    SensorReading, SensorValue, Severity, VicareMode,
+    SensorReading, SensorValue, Severity, ThermalControlMode, VicareMode,
 };
 use chrono::Timelike;
 
@@ -24,6 +28,13 @@ const FORCED_DHW_GRACE_MS: i64 = 120 * 1_000;
 const POST_ECS_HOT_MS: i64 = 15 * 60 * 1_000;
 const PREHEAT_BEFORE_MS: i64 = 3 * 60 * 60 * 1_000;
 const PREHEAT_AFTER_MS: i64 = 2 * 60 * 60 * 1_000;
+/// Lot 2 optimal stop: maximum early-setback anticipation window.
+const OPTIMAL_STOP_WINDOW_MS: i64 = 60 * 60 * 1_000;
+/// Lot 2 optimal stop: simulation horizon, minutes.
+const OPTIMAL_STOP_WINDOW_MIN: f64 = 60.0;
+/// Lot 2 salon early-stop wall-clock time (Europe/Paris), matching the
+/// `normal_targets` `hour >= 21.5` setback transition.
+const SALON_STOP_TIME: (u32, u32) = (21, 30);
 const VICARE_FLOOR_C: f64 = 19.0;
 const VICARE_BOOST_MAX_C: f64 = 21.0;
 const VICARE_SMALL_BOOST_MAX_C: f64 = 20.0;
@@ -46,6 +57,12 @@ pub struct HeatingDecision {
     pub commands: Vec<Command>,
     pub alerts: Vec<Alert>,
     pub sensors: Vec<SensorValue>,
+    /// Unified Lot 3 inertia decision (`none | stop | start |
+    /// inertia_blocked_short_cycle | not_learned | outside_band`), computed
+    /// once per pass by [`evaluate_with_thermal`] and republished verbatim
+    /// by `thermal::evaluate` as `inertia_shadow_decision` — shadow
+    /// publication and `Full`-mode actuation can never drift apart.
+    pub inertia_decision: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +99,9 @@ struct RoomDemands {
 /// function does not advance `vicare_last_mode_change_ms` or
 /// `vicare_last_target_c`; executors must return success and apply the attached
 /// [`Confirmation`] before those values change.
+///
+/// Backward-compatible Lot 1 entry point: delegates with a shadow thermal
+/// context, so behaviour is identical to pre-Lot-2 regulation.
 pub fn evaluate(
     snapshot: &WorldSnapshot,
     state: &mut EngineState,
@@ -89,19 +109,118 @@ pub fn evaluate(
     aeration_chambre_active: bool,
     aeration_salon_active: bool,
 ) -> HeatingDecision {
-    let presence = update_presence(snapshot, state, now_ms);
+    evaluate_with_thermal(
+        snapshot,
+        state,
+        now_ms,
+        aeration_chambre_active,
+        aeration_salon_active,
+        &ThermalContext::shadow(),
+    )
+}
+
+/// Evaluate one heating pass with the Lot 2+3 thermal context.
+///
+/// When `context.mode` is `Shadow` the regulation is byte-identical to Lot 1
+/// (fixed 3 h preheat window, no latching, no TRV deferral, no optimal stop,
+/// no inertia actuation — the inertia decision is still computed and
+/// published for shadow observation). `Schedule` and `Full` activate the
+/// coordinated adaptive preheating and the end-of-day optimal stop; `Full`
+/// additionally activates the Lot 3 inertia regulation with reduced
+/// cooldown floors.
+pub fn evaluate_with_thermal(
+    snapshot: &WorldSnapshot,
+    state: &mut EngineState,
+    now_ms: i64,
+    aeration_chambre_active: bool,
+    aeration_salon_active: bool,
+    context: &ThermalContext,
+) -> HeatingDecision {
+    let lot2 = context.mode != ThermalControlMode::Shadow;
+    let presence = update_presence(
+        snapshot,
+        state,
+        now_ms,
+        lot2,
+        context.boiler_preheat_before_ms,
+    );
     let sensor_loss = update_sensor_loss(snapshot, state, now_ms);
     let observed = observe_heating(snapshot, state, now_ms);
     let post_ecs_hot = update_dhw_and_check_post_hot(snapshot, state, now_ms);
-    let targets = targets_for_presence(snapshot, presence.tier, now_ms);
-    let demands = calculate_demands(
+    let mut targets = targets_for_presence(snapshot, presence.tier, now_ms);
+    if lot2 {
+        apply_deferred_bedroom_trv(
+            snapshot,
+            state,
+            now_ms,
+            presence.tier,
+            context,
+            &mut targets,
+        );
+        apply_optimal_stop(
+            snapshot,
+            state,
+            now_ms,
+            presence.tier,
+            context,
+            &mut targets,
+        );
+    } else {
+        // Shadow mode: the published flags reflect the actual (inactive)
+        // optimal-stop state.
+        state.salon_optimal_stop_active = false;
+        state.chambre_optimal_stop_active = false;
+    }
+    let both_lost = sensor_loss.salon_lost && sensor_loss.bedroom_lost;
+    let mut demands = calculate_demands(
         snapshot,
         state,
         targets,
         aeration_chambre_active,
         aeration_salon_active,
     );
-    let both_lost = sensor_loss.salon_lost && sensor_loss.bedroom_lost;
+    // Lot 3: unified inertia decision, computed exactly once per pass in
+    // every mode — the shadow publication and the Full-mode actuation
+    // read the same string, so they can never drift apart.
+    let inertia = inertia_decision(&InertiaInput {
+        salon_temp_c: snapshot.salon_temperature.finite(),
+        salon_target_c: targets.salon,
+        previous_salon_demand: state.salon_demand,
+        salon_learned: state.thermal.salon.learned(),
+        salon_model: context.salon_model.as_ref(),
+        aeration_salon_active,
+        both_lost,
+        mode_starts_last_hour: state.heating_mode_starts_last_hour(now_ms),
+        outdoor_fn: &*context.outdoor_fn,
+        sun_fn: &*context.sun_fn,
+        now_ms,
+    });
+    let full = context.mode == ThermalControlMode::Full;
+    // Strict salon/bedroom decoupling: an inertia stop clears ONLY the
+    // salon demand — a legitimate bedroom demand must keep
+    // `desired_mode = ForcedNormal`.
+    let inertia_stop_active = full && inertia == "stop" && demands.salon;
+    let inertia_start_active = full && inertia == "start";
+    if inertia_stop_active {
+        demands.salon = false;
+    } else if inertia_start_active {
+        demands.salon = true;
+    }
+    if full && inertia == "inertia_blocked_short_cycle" {
+        tracing::warn!(
+            decision = inertia,
+            mode_starts_last_hour = state.heating_mode_starts_last_hour(now_ms),
+            max_starts_per_hour = INERTIA_MAX_MODE_STARTS_PER_HOUR,
+            "inertia start blocked by the anti-short-cycle brake"
+        );
+    }
+    let floors = CooldownFloors::new(
+        context.mode,
+        state.thermal.salon.learned() && context.salon_model.is_some(),
+        presence.tier.is_some_and(|tier| tier.is_away()),
+        both_lost,
+        inertia_stop_active,
+    );
     let desired_mode = desired_mode(snapshot, targets, demands, both_lost);
     let vicare_target = desired_mode.and_then(|_| {
         calculate_vicare_target(
@@ -123,6 +242,8 @@ pub fn evaluate(
         presence,
         demands.frost,
         both_lost,
+        floors,
+        inertia_stop_active,
         now_ms,
     );
     let alerts = build_sensor_alerts(sensor_loss, both_lost, state, now_ms);
@@ -143,13 +264,14 @@ pub fn evaluate(
         commands,
         alerts,
         sensors,
+        inertia_decision: Some(inertia),
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Targets {
-    salon: Option<f64>,
-    bedroom: Option<f64>,
+pub(crate) struct Targets {
+    pub(crate) salon: Option<f64>,
+    pub(crate) bedroom: Option<f64>,
 }
 
 fn elapsed_ms(now_ms: i64, since_ms: i64) -> Option<i64> {
@@ -178,6 +300,8 @@ fn update_presence(
     snapshot: &WorldSnapshot,
     state: &mut EngineState,
     now_ms: i64,
+    lot2: bool,
+    boiler_preheat_before_ms: i64,
 ) -> PresenceContext {
     let previous_home = state.last_zone_home;
     let current_home = snapshot.zone_home.valid().copied();
@@ -209,12 +333,20 @@ fn update_presence(
     }
 
     let (forced, forced_since_ms) = update_forced_absence(snapshot, state, now_ms);
+    let preheat = update_preheat_latch(
+        state,
+        someone_home,
+        snapshot.return_expected_ms.valid().copied(),
+        now_ms,
+        lot2,
+        boiler_preheat_before_ms,
+    );
     let tier = classify_absence(
-        snapshot,
         someone_home,
         forced,
         state.house_empty_since_ms,
         now_ms,
+        preheat,
     );
     PresenceContext {
         someone_home,
@@ -246,24 +378,74 @@ fn update_forced_absence(
     (forced, state.absence_forced_since_ms)
 }
 
+/// Preheat-window decision with Lot 2 anti-chatter latching.
+///
+/// * Shadow (`lot2 == false`): the exact Lot 1 fixed window
+///   `[-PREHEAT_AFTER_MS ; PREHEAT_BEFORE_MS]`, no latch side effects.
+/// * Schedule/Full: the window upper bound becomes the coordinated
+///   `boiler_preheat_before_ms`; once `PreheatingReturn` is entered for a
+///   given `return_expected_ms` it stays latched (even if the adaptive
+///   estimate fluctuates) until the real return, a changed expectation, or
+///   the post-return grace expiry — which also clears the TRV latch.
+fn update_preheat_latch(
+    state: &mut EngineState,
+    someone_home: Option<bool>,
+    return_expected_ms: Option<i64>,
+    now_ms: i64,
+    lot2: bool,
+    boiler_preheat_before_ms: i64,
+) -> bool {
+    if !lot2 {
+        return someone_home == Some(false)
+            && return_expected_ms
+                .and_then(|returned| returned.checked_sub(now_ms))
+                .is_some_and(|difference| {
+                    (-PREHEAT_AFTER_MS..=PREHEAT_BEFORE_MS).contains(&difference)
+                });
+    }
+    let expired = return_expected_ms
+        .is_some_and(|returned| now_ms > returned.saturating_add(PREHEAT_AFTER_MS));
+    if someone_home == Some(true) || return_expected_ms.is_none() || expired {
+        state.preheat_latched_return_ms = None;
+        state.preheat_trv_latched_return_ms = None;
+    }
+    let Some(return_ms) = return_expected_ms else {
+        return false;
+    };
+    if someone_home != Some(false) {
+        return false;
+    }
+    // A changed return expectation invalidates both latches.
+    if state
+        .preheat_latched_return_ms
+        .is_some_and(|latched| latched != return_ms)
+    {
+        state.preheat_latched_return_ms = None;
+        state.preheat_trv_latched_return_ms = None;
+    }
+    let in_window = return_ms.checked_sub(now_ms).is_some_and(|difference| {
+        (-PREHEAT_AFTER_MS..=boiler_preheat_before_ms).contains(&difference)
+    });
+    let latched = state.preheat_latched_return_ms == Some(return_ms)
+        && now_ms <= return_ms.saturating_add(PREHEAT_AFTER_MS);
+    let active = in_window || latched;
+    if active {
+        state.preheat_latched_return_ms = Some(return_ms);
+    }
+    active
+}
+
 fn classify_absence(
-    snapshot: &WorldSnapshot,
     someone_home: Option<bool>,
     forced: bool,
     empty_since_ms: Option<i64>,
     now_ms: i64,
+    preheat: bool,
 ) -> Option<AbsenceTier> {
     let away_duration_ms = match (someone_home, empty_since_ms) {
         (Some(false), Some(since)) => elapsed_ms(now_ms, since),
         _ => None,
     };
-    let return_expected_ms = snapshot.return_expected_ms.valid().copied();
-    let preheat = someone_home == Some(false)
-        && return_expected_ms
-            .and_then(|returned| returned.checked_sub(now_ms))
-            .is_some_and(|difference| {
-                (-PREHEAT_AFTER_MS..=PREHEAT_BEFORE_MS).contains(&difference)
-            });
 
     if preheat {
         Some(AbsenceTier::PreheatingReturn)
@@ -284,7 +466,7 @@ fn classify_absence(
     }
 }
 
-fn normal_targets(snapshot: &WorldSnapshot, now_ms: i64) -> Targets {
+pub(crate) fn normal_targets(snapshot: &WorldSnapshot, now_ms: i64) -> Targets {
     let hour = local_hour(now_ms);
     let salon = match snapshot.schedule_salon.valid().copied() {
         Some(true) => match hour {
@@ -322,6 +504,186 @@ fn targets_for_presence(
         | Some(AbsenceTier::ShortOuting)
         | Some(AbsenceTier::PreheatingReturn)
         | None => normal_targets(snapshot, now_ms),
+    }
+}
+
+/// Lot 2 deferred bedroom TRV opening during `PreheatingReturn`.
+///
+/// While the coordinated preheat is running and the chambre adaptive lead
+/// time says the bedroom must not be heated yet (`now < return - chambre
+/// preheat`), the bedroom target is held at the away value so no bedroom
+/// demand reaches the TRV. Once the opening time arrives — or the opening
+/// already fired for this `return_expected_ms` — the normal target applies
+/// and the TRV latch is set. Frost protection, valve lock and cooldowns stay
+/// authoritative downstream (they never read this hold as a safety override).
+fn apply_deferred_bedroom_trv(
+    snapshot: &WorldSnapshot,
+    state: &mut EngineState,
+    now_ms: i64,
+    tier: Option<AbsenceTier>,
+    context: &ThermalContext,
+    targets: &mut Targets,
+) {
+    if tier != Some(AbsenceTier::PreheatingReturn) {
+        return;
+    }
+    let (Some(chambre_preheat_ms), Some(return_ms)) = (
+        context.chambre_preheat_ms,
+        snapshot.return_expected_ms.valid().copied(),
+    ) else {
+        // Unlearned chambre model (or unknown return): normal target at once.
+        return;
+    };
+    let open_at_ms = return_ms.saturating_sub(chambre_preheat_ms);
+    if state.preheat_trv_latched_return_ms != Some(return_ms) && now_ms < open_at_ms {
+        targets.bedroom = snapshot.heating_chambre_away.finite();
+    } else {
+        state.preheat_trv_latched_return_ms = Some(return_ms);
+    }
+}
+
+/// Next Europe/Paris occurrence of a wall-clock time, `None` when the clock
+/// or the time is invalid.
+fn stop_time_ms(now_ms: i64, hour: u32, minute: u32) -> Option<i64> {
+    let time = chrono::NaiveTime::from_hms_opt(hour, minute, 0)?;
+    crate::clock::next_local_occurrence(now_ms, time).ok()
+}
+
+/// Per-room inputs for the Lot 2 optimal stop decision.
+struct OptimalStopRoom<'a> {
+    learned: bool,
+    model: Option<&'a ThermalModel>,
+    room_temp: Option<f64>,
+    current_target: Option<f64>,
+    stop_ts_ms: Option<i64>,
+}
+
+/// Lot 2 optimal stop (end-of-day early setback) state machine for one room.
+///
+/// Returns whether the optimal stop is active (caller then substitutes the
+/// reduced target). The comfort floor is always `current_target -
+/// HYSTERESIS_C`, never the next schedule target. Safety cancellation
+/// persists `cancelled_until_ms = stop_ts_ms` to forbid immediate
+/// re-engagement, and never fires when less than [`MINIMUM_HEAT_MS`] remains
+/// (a micro-restart right before the setback would be pointless).
+fn update_optimal_stop(
+    active: &mut bool,
+    cancelled_until_ms: &mut Option<i64>,
+    room: OptimalStopRoom<'_>,
+    context: &ThermalContext,
+    now_ms: i64,
+) -> bool {
+    // An expired cancellation clears first.
+    if cancelled_until_ms.is_some_and(|until_ms| now_ms >= until_ms) {
+        *cancelled_until_ms = None;
+    }
+    let Some(stop_ts_ms) = room.stop_ts_ms else {
+        *active = false;
+        return false;
+    };
+    let Some(remaining_ms) = stop_ts_ms.checked_sub(now_ms) else {
+        *active = false;
+        return false;
+    };
+    if remaining_ms <= 0 || remaining_ms > OPTIMAL_STOP_WINDOW_MS {
+        *active = false;
+        return false;
+    }
+    let (Some(temp), Some(target)) = (room.room_temp, room.current_target) else {
+        *active = false;
+        return false;
+    };
+    if !room.learned {
+        *active = false;
+        return false;
+    }
+    let comfort_floor = target - HYSTERESIS_C;
+    if *cancelled_until_ms == Some(stop_ts_ms) {
+        *active = false;
+        return false;
+    }
+    if *active {
+        if temp < comfort_floor && remaining_ms >= MINIMUM_HEAT_MS {
+            *active = false;
+            *cancelled_until_ms = Some(stop_ts_ms);
+            return false;
+        }
+        // Below the floor with less than MINIMUM_HEAT_MS left: keep the stop
+        // active rather than trigger a pointless micro-restart.
+        return true;
+    }
+    let Some(model) = room.model else {
+        return false;
+    };
+    let remaining_min = remaining_ms as f64 / 60_000.0;
+    let cooling_minutes = model.predict_cooling_minutes(
+        temp,
+        comfort_floor,
+        &*context.outdoor_fn,
+        &*context.sun_fn,
+        now_ms,
+        OPTIMAL_STOP_WINDOW_MIN,
+    );
+    // Engage when the room cannot cool to the comfort floor before the
+    // setback (never within the horizon, or only after the stop time).
+    *active = match cooling_minutes {
+        None => true,
+        Some(minutes) => minutes >= remaining_min,
+    };
+    *active
+}
+
+/// Lot 2 optimal stop for both rooms. Active only in `Present` tier; the
+/// salon stops early toward the 21:30 setback (`heating_salon_night`), the
+/// chambre only when `chambre_stop_time` is configured (toward
+/// `heating_chambre_eco`). Outside the `Present` tier both flags read false.
+fn apply_optimal_stop(
+    snapshot: &WorldSnapshot,
+    state: &mut EngineState,
+    now_ms: i64,
+    tier: Option<AbsenceTier>,
+    context: &ThermalContext,
+    targets: &mut Targets,
+) {
+    if tier != Some(AbsenceTier::Present) {
+        state.salon_optimal_stop_active = false;
+        state.chambre_optimal_stop_active = false;
+        return;
+    }
+    let salon_active = update_optimal_stop(
+        &mut state.salon_optimal_stop_active,
+        &mut state.salon_optimal_stop_cancelled_until_ms,
+        OptimalStopRoom {
+            learned: state.thermal.salon.learned(),
+            model: context.salon_model.as_ref(),
+            room_temp: snapshot.salon_temperature.finite(),
+            current_target: targets.salon,
+            stop_ts_ms: stop_time_ms(now_ms, SALON_STOP_TIME.0, SALON_STOP_TIME.1),
+        },
+        context,
+        now_ms,
+    );
+    if salon_active {
+        targets.salon = snapshot.heating_salon_night.finite();
+    }
+    let chambre_stop_ts_ms = context
+        .chambre_stop_time
+        .and_then(|(hour, minute)| stop_time_ms(now_ms, hour, minute));
+    let chambre_active = update_optimal_stop(
+        &mut state.chambre_optimal_stop_active,
+        &mut state.chambre_optimal_stop_cancelled_until_ms,
+        OptimalStopRoom {
+            learned: state.thermal.chambre.learned(),
+            model: context.chambre_model.as_ref(),
+            room_temp: snapshot.bedroom_temperature.finite(),
+            current_target: targets.bedroom,
+            stop_ts_ms: chambre_stop_ts_ms,
+        },
+        context,
+        now_ms,
+    );
+    if chambre_active {
+        targets.bedroom = snapshot.heating_chambre_eco.finite();
     }
 }
 
@@ -626,11 +988,55 @@ fn forced_dhw_grace(presence: PresenceContext, desired: VicareMode, now_ms: i64)
         .is_some_and(|elapsed| elapsed < FORCED_DHW_GRACE_MS)
 }
 
-fn off_cooldown_ms(now_ms: i64) -> Option<i64> {
-    match local_hour(now_ms) {
-        Some(hour) if hour >= 8.0 => Some(DAY_OFF_COOLDOWN_MS),
-        Some(_) => Some(NIGHT_OFF_COOLDOWN_MS),
-        None => None,
+/// Lot 3 cooldown floors handed to [`mode_cooldown_allows`].
+///
+/// The standard floors (`15 / 45 / 25 min`, no brake) apply everywhere
+/// except `Full` mode with a learned, solved salon model, not away, and
+/// not on a lost-sensor safety transition — where the reduced Lot 3
+/// floors and the `< 2` commanded-starts-per-hour brake apply. Frost and
+/// forced-DHW grace bypass cooldowns entirely before the floors are
+/// consulted, and away cooldowns stay strictly authoritative.
+#[derive(Debug, Clone, Copy)]
+struct CooldownFloors {
+    /// Minimum heat time before a stop transition.
+    minimum_heat_ms: i64,
+    /// Off cooldown before a start, daytime (Paris hour >= 8).
+    day_off_ms: i64,
+    /// Off cooldown before a start, nighttime.
+    night_off_ms: i64,
+    /// Anti-short-cycle brake on commanded mode starts, when active.
+    max_starts_per_hour: Option<usize>,
+}
+
+impl CooldownFloors {
+    fn new(
+        mode: ThermalControlMode,
+        salon_model_ready: bool,
+        away: bool,
+        both_lost: bool,
+        inertia_stop_active: bool,
+    ) -> Self {
+        let reduced = mode == ThermalControlMode::Full && salon_model_ready && !away && !both_lost;
+        Self {
+            // The 10 min floor applies ONLY to inertia stops; optimal-stop
+            // (Lot 2) and standard cuts keep MINIMUM_HEAT_MS (15 min).
+            minimum_heat_ms: if reduced && inertia_stop_active {
+                INERTIA_MIN_HEAT_MS
+            } else {
+                MINIMUM_HEAT_MS
+            },
+            day_off_ms: if reduced {
+                INERTIA_DAY_OFF_COOLDOWN_MS
+            } else {
+                DAY_OFF_COOLDOWN_MS
+            },
+            night_off_ms: if reduced {
+                INERTIA_NIGHT_OFF_COOLDOWN_MS
+            } else {
+                NIGHT_OFF_COOLDOWN_MS
+            },
+            max_starts_per_hour: reduced.then_some(INERTIA_MAX_MODE_STARTS_PER_HOUR),
+        }
     }
 }
 
@@ -642,6 +1048,7 @@ fn mode_cooldown_allows(
     state: &EngineState,
     snapshot: &WorldSnapshot,
     frost: bool,
+    floors: CooldownFloors,
     now_ms: i64,
 ) -> bool {
     if frost || forced_dhw_grace(presence, desired, now_ms) {
@@ -675,12 +1082,25 @@ fn mode_cooldown_allows(
         return cooldown_passed(
             now_ms,
             state.heating_started_ms.or(last_change),
-            MINIMUM_HEAT_MS,
+            floors.minimum_heat_ms,
         );
     }
     if !current_active {
-        let Some(required) = off_cooldown_ms(now_ms) else {
+        let Some(hour) = local_hour(now_ms) else {
             return false;
+        };
+        // Lot 3 anti-short-cycle brake: whenever the reduced off cooldown
+        // applies (Full + learned salon model), commanded heating-mode
+        // starts are capped per sliding hour — never the raw burner count.
+        if let Some(max_starts) = floors.max_starts_per_hour {
+            if state.heating_mode_starts_last_hour(now_ms) >= max_starts {
+                return false;
+            }
+        }
+        let required = if hour >= 8.0 {
+            floors.day_off_ms
+        } else {
+            floors.night_off_ms
         };
         return cooldown_passed(now_ms, state.heating_stopped_ms.or(last_change), required);
     }
@@ -700,17 +1120,23 @@ fn build_commands(
     presence: PresenceContext,
     frost: bool,
     both_lost: bool,
+    floors: CooldownFloors,
+    inertia_stop_active: bool,
     now_ms: i64,
 ) -> Vec<Command> {
     let mut commands = Vec::new();
     if let Some(desired) = desired_mode {
         if mode_change_needed(observed, desired)
-            && mode_cooldown_allows(observed, desired, presence, state, snapshot, frost, now_ms)
+            && mode_cooldown_allows(
+                observed, desired, presence, state, snapshot, frost, floors, now_ms,
+            )
         {
             let reason = if frost {
                 "frost protection below 8C"
             } else if both_lost {
                 "both room sensors lost; 17C safety heating"
+            } else if inertia_stop_active && !desired.is_heating() {
+                "inertia anticipation stop"
             } else if desired.is_heating() {
                 "room heating demand"
             } else {
@@ -721,7 +1147,7 @@ fn build_commands(
                 CommandAction::SetVicareMode(desired),
                 reason,
             )
-            .with_confirmation(Confirmation::VicareMode);
+            .with_confirmation(Confirmation::VicareMode(desired));
             if frost {
                 command = command.with_frost_bypass();
             }
@@ -1190,7 +1616,10 @@ mod tests {
             Some(command) => command,
             None => panic!("a DHW transition should be proposed"),
         };
-        assert_eq!(command.confirmation, Some(Confirmation::VicareMode));
+        assert_eq!(
+            command.confirmation,
+            Some(Confirmation::VicareMode(VicareMode::Dhw))
+        );
         assert_eq!(state.vicare_last_mode_change_ms, Some(previous_change));
 
         state.confirm(command, now);
@@ -1505,5 +1934,1029 @@ mod tests {
 
         assert!(super::mirror_mode_change_command(&snapshot, &state).is_some());
         assert!(super::mirror_house_empty_since_command(&snapshot, &state).is_some());
+    }
+
+    // --- Lot 2: coordinated adaptive preheating & optimal stop -----------------
+
+    use super::evaluate_with_thermal;
+    use crate::domain::thermal::{ThermalContext, ThermalModel, TriggerRoom};
+    use crate::domain::types::ThermalControlMode;
+
+    const MIN_MS: i64 = 60_000;
+
+    /// Hand-built Lot 2 context with constant simulation weather (5 °C
+    /// outdoor, no sun) so preheat/cooling simulations are deterministic.
+    fn lot2_context(
+        mode: ThermalControlMode,
+        boiler_preheat_before_ms: i64,
+        chambre_preheat_ms: Option<i64>,
+        salon_model: Option<ThermalModel>,
+        chambre_model: Option<ThermalModel>,
+    ) -> ThermalContext {
+        ThermalContext {
+            mode,
+            chambre_stop_time: None,
+            boiler_preheat_before_ms,
+            chambre_preheat_ms,
+            trigger_room: TriggerRoom::Both,
+            salon_model,
+            chambre_model,
+            salon_target_c: None,
+            chambre_target_c: None,
+            outdoor_fn: Box::new(|_| 5.0),
+            sun_fn: Box::new(|_| 0.0),
+        }
+    }
+
+    /// Physically consistent model with an adjustable cooling constant:
+    /// at `q_now = 0` the room cools toward the 5 °C outdoor temperature at
+    /// a rate governed by `k` only.
+    fn cooling_model(k: f64) -> ThermalModel {
+        ThermalModel {
+            h: 10.0,
+            c: 0.02,
+            k,
+            s: 0.0,
+            tau_min: 45.0,
+            tau_off_min: 90.0,
+            q_now: 0.0,
+        }
+    }
+
+    fn mark_learned(state: &mut EngineState) {
+        state.thermal.salon.heat_windows = 9.0;
+        state.thermal.salon.idle_windows = 9.0;
+        state.thermal.chambre.heat_windows = 9.0;
+        state.thermal.chambre.idle_windows = 9.0;
+    }
+
+    /// Away-for-5h snapshot with a return expected in `ret_in_ms`.
+    fn away_snapshot(now: i64, ret_in_ms: i64) -> WorldSnapshot {
+        let mut snapshot = snapshot();
+        snapshot.zone_home = valid(0);
+        snapshot.house_empty_since_ms = valid(now - 5 * 60 * MIN_MS);
+        snapshot.return_expected_ms = valid(now + ret_in_ms);
+        snapshot
+    }
+
+    fn away_state(now: i64) -> EngineState {
+        EngineState {
+            last_zone_home: Some(0),
+            house_empty_since_ms: Some(now - 5 * 60 * MIN_MS),
+            ..EngineState::default()
+        }
+    }
+
+    /// 2026-01-15T20:00:00Z = 21:00 Europe/Paris (winter, UTC+1): the salon
+    /// evening target applies and the 21:30 setback is 30 min away.
+    fn evening_ms() -> i64 {
+        ms("2026-01-15T20:00:00Z")
+    }
+
+    /// Evening snapshot: present, salon at the 19.5 °C evening target.
+    fn evening_snapshot(now: i64) -> WorldSnapshot {
+        let mut snapshot = snapshot();
+        snapshot.salon_temperature = valid(19.5);
+        snapshot.heating_salon_evening = valid(19.5);
+        snapshot.heating_salon_night = valid(17.0);
+        let _ = now;
+        snapshot
+    }
+
+    #[test]
+    fn shadow_mode_ignores_the_thermal_context_end_to_end() {
+        let now = evening_ms();
+        let snapshot = away_snapshot(now, 2 * 60 * MIN_MS);
+        let mut learned = away_state(now);
+        mark_learned(&mut learned);
+        // A context that would change everything in Schedule mode: 30 min
+        // boiler window, deferred TRV, slow-cooling models inside the optimal
+        // stop window, configured chambre stop time.
+        let mut context = lot2_context(
+            ThermalControlMode::Shadow,
+            30 * MIN_MS,
+            Some(20 * MIN_MS),
+            Some(cooling_model(0.02)),
+            Some(cooling_model(0.02)),
+        );
+        context.chambre_stop_time = Some((21, 45));
+
+        let mut state_a = learned.clone();
+        let mut state_b = learned.clone();
+        let decision_a = evaluate(&snapshot, &mut state_a, now, false, false);
+        let decision_b =
+            evaluate_with_thermal(&snapshot, &mut state_b, now, false, false, &context);
+
+        // Byte-identical regulation and state: Shadow never reads the
+        // context for regulation. The Lot 3 inertia decision is a shadow
+        // observation, not regulation: the backward-compat shadow context
+        // carries no model ("not_learned"), while the Shadow-mode context
+        // reports what its model implies ("outside_band": 19.0 °C sits at
+        // the 19.0 °C target, outside [18.6, 19.0)).
+        assert_eq!(decision_a.inertia_decision, Some("not_learned"));
+        assert_eq!(decision_b.inertia_decision, Some("outside_band"));
+        let regulation = |decision: &super::HeatingDecision| super::HeatingDecision {
+            inertia_decision: None,
+            ..decision.clone()
+        };
+        assert_eq!(regulation(&decision_a), regulation(&decision_b));
+        assert_eq!(state_a, state_b);
+        // The fixed 3 h Lot 1 window still applies (2 h < 3 h): preheating,
+        // where a 30 min coordinated window would not engage.
+        assert_eq!(decision_a.absence_tier, Some(AbsenceTier::PreheatingReturn));
+        assert_eq!(state_a.preheat_latched_return_ms, None);
+        assert_eq!(state_a.preheat_trv_latched_return_ms, None);
+        assert!(!state_a.salon_optimal_stop_active);
+        assert!(!state_a.chambre_optimal_stop_active);
+    }
+
+    #[test]
+    fn schedule_mode_uses_the_coordinated_boiler_preheat_window() {
+        let now = day_ms();
+        let context = lot2_context(ThermalControlMode::Schedule, 45 * MIN_MS, None, None, None);
+        // Return in 40 min: inside the 45 min coordinated window.
+        let snapshot = away_snapshot(now, 40 * MIN_MS);
+        let mut state = away_state(now);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::PreheatingReturn));
+        assert_eq!(state.preheat_latched_return_ms, Some(now + 40 * MIN_MS));
+
+        // Return in 50 min: outside the 45 min window, long away instead.
+        let snapshot = away_snapshot(now, 50 * MIN_MS);
+        let mut state = away_state(now);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::LongAway));
+        assert_eq!(state.preheat_latched_return_ms, None);
+
+        // Shadow keeps the fixed 3 h window for the same 50 min return.
+        let mut state = away_state(now);
+        let decision = evaluate(&snapshot, &mut state, now, false, false);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::PreheatingReturn));
+    }
+
+    #[test]
+    fn preheat_latch_survives_fluctuation_and_clears_on_return_change_or_expiry() {
+        let now = day_ms();
+        let ret_ms = now + 50 * MIN_MS;
+        let mut state = away_state(now);
+        // Enter PreheatingReturn with a 60 min coordinated window.
+        let wide = lot2_context(ThermalControlMode::Schedule, 60 * MIN_MS, None, None, None);
+        let snap = away_snapshot(now, 50 * MIN_MS);
+        let decision = evaluate_with_thermal(&snap, &mut state, now, false, false, &wide);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::PreheatingReturn));
+        assert_eq!(state.preheat_latched_return_ms, Some(ret_ms));
+
+        // +30 min fluctuation: the estimate shrinks to 30 min. Ten minutes
+        // later the return is 40 min away — outside the new window — but the
+        // latch keeps PreheatingReturn engaged.
+        let narrow = lot2_context(ThermalControlMode::Schedule, 30 * MIN_MS, None, None, None);
+        let later = now + 10 * MIN_MS;
+        let snap = away_snapshot(later, 40 * MIN_MS);
+        let decision = evaluate_with_thermal(&snap, &mut state, later, false, false, &narrow);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::PreheatingReturn));
+        assert_eq!(state.preheat_latched_return_ms, Some(ret_ms));
+
+        // Return home: both latches clear.
+        state.preheat_trv_latched_return_ms = Some(ret_ms);
+        let mut home = snapshot();
+        home.zone_home = valid(1);
+        let decision = evaluate_with_thermal(&home, &mut state, later, false, false, &narrow);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::Present));
+        assert_eq!(state.preheat_latched_return_ms, None);
+        assert_eq!(state.preheat_trv_latched_return_ms, None);
+
+        // A changed return expectation clears both latches and does not
+        // re-enter on the stale latch.
+        let mut state = away_state(now);
+        state.preheat_latched_return_ms = Some(ret_ms);
+        state.preheat_trv_latched_return_ms = Some(ret_ms);
+        let moved_ret = ret_ms + 40 * MIN_MS;
+        let snapshot = away_snapshot(now, 90 * MIN_MS);
+        debug_assert_eq!(snapshot.return_expected_ms.valid(), Some(&moved_ret));
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &narrow);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::LongAway));
+        assert_eq!(state.preheat_latched_return_ms, None);
+        assert_eq!(state.preheat_trv_latched_return_ms, None);
+
+        // Past the post-return grace (ret + 2 h): latches clear, no preheat.
+        let mut state = away_state(now);
+        state.preheat_latched_return_ms = Some(ret_ms);
+        state.preheat_trv_latched_return_ms = Some(ret_ms);
+        let expired = ret_ms + 2 * 60 * MIN_MS + 1;
+        let mut snapshot = away_snapshot(expired, 0);
+        snapshot.return_expected_ms = valid(ret_ms);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, expired, false, false, &wide);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::LongAway));
+        assert_eq!(state.preheat_latched_return_ms, None);
+        assert_eq!(state.preheat_trv_latched_return_ms, None);
+    }
+
+    #[test]
+    fn deferred_bedroom_trv_holds_away_target_until_open_time_then_latches() {
+        let now = day_ms();
+        let ret_ms = now + 50 * MIN_MS;
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            60 * MIN_MS,
+            Some(20 * MIN_MS),
+            None,
+            None,
+        );
+        let mut state = away_state(now);
+        let mut snapshot = away_snapshot(now, 50 * MIN_MS);
+        snapshot.bedroom_temperature = valid(15.0);
+
+        // Before `ret - chambre_preheat` (now + 30 min): the bedroom target
+        // is held at the away value, suppressing the bedroom demand.
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::PreheatingReturn));
+        assert_eq!(decision.bedroom_target, Some(14.0));
+        assert!(!decision.bedroom_demand);
+        assert_eq!(state.preheat_trv_latched_return_ms, None);
+
+        // At now + 35 min the opening time has passed: normal target, demand
+        // resumes, and the TRV latch is set for this return.
+        let later = now + 35 * MIN_MS;
+        let snapshot = away_snapshot(later, 15 * MIN_MS);
+        let mut snapshot = snapshot;
+        snapshot.bedroom_temperature = valid(15.0);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, later, false, false, &context);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::PreheatingReturn));
+        assert_eq!(decision.bedroom_target, Some(17.0));
+        assert!(decision.bedroom_demand);
+        assert_eq!(state.preheat_trv_latched_return_ms, Some(ret_ms));
+
+        // Once latched, the normal target applies immediately.
+        let even_later = now + 40 * MIN_MS;
+        let mut snapshot = away_snapshot(even_later, 10 * MIN_MS);
+        snapshot.bedroom_temperature = valid(15.0);
+        let decision =
+            evaluate_with_thermal(&snapshot, &mut state, even_later, false, false, &context);
+        assert_eq!(decision.bedroom_target, Some(17.0));
+        assert_eq!(state.preheat_trv_latched_return_ms, Some(ret_ms));
+
+        // Unlearned chambre (no adaptive lead time): normal target at once.
+        let context = lot2_context(ThermalControlMode::Schedule, 60 * MIN_MS, None, None, None);
+        let mut state = away_state(now);
+        let mut snapshot = away_snapshot(now, 50 * MIN_MS);
+        snapshot.bedroom_temperature = valid(15.0);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.bedroom_target, Some(17.0));
+        assert_eq!(state.preheat_trv_latched_return_ms, None);
+    }
+
+    #[test]
+    fn optimal_stop_engages_only_when_the_room_cannot_cool_to_the_comfort_floor() {
+        let now = evening_ms();
+        // Slow cooling (k = 0.02): 19.5 -> 19.1 takes ~84 min, unreachable
+        // within the 60 min horizon -> engage 30 min before the 21:30 stop.
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            Some(cooling_model(0.02)),
+            None,
+        );
+        let mut state = EngineState::default();
+        mark_learned(&mut state);
+        let snapshot = evening_snapshot(now);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(state.salon_optimal_stop_active);
+        assert_eq!(decision.salon_target, Some(17.0));
+
+        // Medium cooling (k = 0.04): floor reached in ~42 min >= 30 min
+        // remaining -> still engage.
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            Some(cooling_model(0.04)),
+            None,
+        );
+        let mut state = EngineState::default();
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(state.salon_optimal_stop_active);
+        assert_eq!(decision.salon_target, Some(17.0));
+
+        // Fast cooling (k = 0.08): the floor is reached in ~21 min < 30 min
+        // remaining -> do NOT engage. This pins the floor to
+        // `current_target - HYSTERESIS_C` (19.1 °C): against the next target
+        // (17.0 °C) the same model would cool for hours and wrongly engage.
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            Some(cooling_model(0.08)),
+            None,
+        );
+        let mut state = EngineState::default();
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(!state.salon_optimal_stop_active);
+        assert_eq!(decision.salon_target, Some(19.5));
+    }
+
+    #[test]
+    fn optimal_stop_respects_the_sixty_minute_cap() {
+        // 20:00 Paris: the 21:30 setback is 90 min away, outside the cap.
+        let now = ms("2026-01-15T19:00:00Z");
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            Some(cooling_model(0.02)),
+            None,
+        );
+        let mut state = EngineState::default();
+        mark_learned(&mut state);
+        let snapshot = evening_snapshot(now);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(!state.salon_optimal_stop_active);
+        assert_eq!(decision.salon_target, Some(19.5));
+    }
+
+    #[test]
+    fn optimal_stop_boiler_cut_respects_minimum_heat_ms() {
+        let now = evening_ms();
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            Some(cooling_model(0.02)),
+            None,
+        );
+        let mut snapshot = evening_snapshot(now);
+        snapshot.vicare_mode = valid(VicareMode::ForcedNormal);
+        snapshot.heating_state = valid("heat".to_owned());
+        // Boiler started 5 min ago: the optimal stop may engage, but the
+        // mode cut must wait for the 15 min minimum heat.
+        let mut state = EngineState {
+            vicare_last_mode_change_ms: Some(now - 5 * MIN_MS),
+            heating_started_ms: Some(now - 5 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(state.salon_optimal_stop_active);
+        assert_eq!(decision.desired_mode, Some(VicareMode::Dhw));
+        assert!(
+            mode_commands(&decision).is_empty(),
+            "cut blocked by MINIMUM_HEAT_MS"
+        );
+
+        // After 20 min of heating the same cut is allowed.
+        let mut state = EngineState {
+            vicare_last_mode_change_ms: Some(now - 20 * MIN_MS),
+            heating_started_ms: Some(now - 20 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(state.salon_optimal_stop_active);
+        assert_eq!(mode_commands(&decision).len(), 1);
+    }
+
+    #[test]
+    fn optimal_stop_cancels_below_the_floor_and_persists_the_cancellation() {
+        let now = evening_ms();
+        let stop_ts_ms = now + 30 * MIN_MS; // 21:30 Paris = 20:30 UTC
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            Some(cooling_model(0.02)),
+            None,
+        );
+        let mut state = EngineState::default();
+        mark_learned(&mut state);
+        let snapshot = evening_snapshot(now);
+        let _ = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(state.salon_optimal_stop_active);
+
+        // Five minutes later the room is below the comfort floor with 25 min
+        // remaining (>= 15 min): cancel and persist the cancellation.
+        let later = now + 5 * MIN_MS;
+        let mut snapshot = evening_snapshot(later);
+        snapshot.salon_temperature = valid(19.0);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, later, false, false, &context);
+        assert!(!state.salon_optimal_stop_active);
+        assert_eq!(
+            state.salon_optimal_stop_cancelled_until_ms,
+            Some(stop_ts_ms)
+        );
+        assert_eq!(decision.salon_target, Some(19.5));
+
+        // The cancellation forbids re-engagement for this setback.
+        let decision = evaluate_with_thermal(&snapshot, &mut state, later, false, false, &context);
+        assert!(!state.salon_optimal_stop_active);
+        assert_eq!(decision.salon_target, Some(19.5));
+
+        // After the setback time the cancellation clears (and the next
+        // setback is a full day away, outside the cap).
+        let after = stop_ts_ms + 5 * MIN_MS;
+        let snapshot = evening_snapshot(after);
+        let _ = evaluate_with_thermal(&snapshot, &mut state, after, false, false, &context);
+        assert_eq!(state.salon_optimal_stop_cancelled_until_ms, None);
+        assert!(!state.salon_optimal_stop_active);
+    }
+
+    #[test]
+    fn optimal_stop_does_not_cancel_when_less_than_minimum_heat_remains() {
+        let now = evening_ms();
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            Some(cooling_model(0.02)),
+            None,
+        );
+        let mut state = EngineState::default();
+        mark_learned(&mut state);
+        let snapshot = evening_snapshot(now);
+        let _ = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(state.salon_optimal_stop_active);
+
+        // 21:20 Paris: 10 min before the setback, below the floor. No
+        // pointless micro-restart: the stop stays active.
+        let late = now + 20 * MIN_MS;
+        let mut snapshot = evening_snapshot(late);
+        snapshot.salon_temperature = valid(19.0);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, late, false, false, &context);
+        assert!(state.salon_optimal_stop_active);
+        assert_eq!(state.salon_optimal_stop_cancelled_until_ms, None);
+        assert_eq!(decision.salon_target, Some(17.0));
+    }
+
+    #[test]
+    fn chambre_optimal_stop_requires_the_configured_stop_time() {
+        // 21:15 Paris: a 22:00 chambre stop is 45 min away.
+        let now = ms("2026-01-15T20:15:00Z");
+        let mut context = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            None,
+            Some(cooling_model(0.02)),
+        );
+        context.chambre_stop_time = Some((22, 0));
+        let mut state = EngineState::default();
+        // Only the chambre model is learned.
+        state.thermal.chambre.heat_windows = 9.0;
+        state.thermal.chambre.idle_windows = 9.0;
+        let mut snapshot = snapshot();
+        snapshot.bedroom_temperature = valid(17.0);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(state.chambre_optimal_stop_active);
+        assert_eq!(decision.bedroom_target, Some(16.0));
+        assert!(!state.salon_optimal_stop_active);
+
+        // Without `HESTIA_CHAMBRE_STOP_TIME` the chambre never stops early.
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            None,
+            Some(cooling_model(0.02)),
+        );
+        let mut state = EngineState::default();
+        state.thermal.chambre.heat_windows = 9.0;
+        state.thermal.chambre.idle_windows = 9.0;
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(!state.chambre_optimal_stop_active);
+        assert_eq!(decision.bedroom_target, Some(17.0));
+    }
+
+    #[test]
+    fn frost_and_lost_sensors_override_preheat_latching_and_optimal_stop() {
+        let now = day_ms();
+        // Frost during a deferred TRV hold: the frost demand wins over the
+        // held away target.
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            60 * MIN_MS,
+            Some(20 * MIN_MS),
+            None,
+            None,
+        );
+        let mut state = away_state(now);
+        let mut snapshot = away_snapshot(now, 50 * MIN_MS);
+        snapshot.bedroom_temperature = valid(7.5);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.bedroom_target, Some(14.0));
+        assert!(decision.bedroom_demand);
+        assert_eq!(decision.desired_mode, Some(VicareMode::ForcedNormal));
+        assert!(mode_commands(&decision)
+            .iter()
+            .any(|command| command.frost_bypass));
+
+        // Frost inside the optimal stop window: never engages from a frost
+        // temperature, and an active stop cancels while frost heats.
+        let evening = evening_ms();
+        let context = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            Some(cooling_model(0.02)),
+            None,
+        );
+        let mut state = EngineState::default();
+        mark_learned(&mut state);
+        let mut snapshot = evening_snapshot(evening);
+        snapshot.salon_temperature = valid(7.5);
+        let decision =
+            evaluate_with_thermal(&snapshot, &mut state, evening, false, false, &context);
+        assert!(!state.salon_optimal_stop_active);
+        assert!(decision.salon_demand);
+        assert_eq!(decision.desired_mode, Some(VicareMode::ForcedNormal));
+
+        // Frost while a latched preheat is active: the latch only selects
+        // targets, the frost demand and its cooldown bypass stay
+        // authoritative.
+        let latched_now = day_ms();
+        let ret_ms = latched_now + 50 * MIN_MS;
+        let wide = lot2_context(ThermalControlMode::Schedule, 60 * MIN_MS, None, None, None);
+        let narrow = lot2_context(ThermalControlMode::Schedule, 30 * MIN_MS, None, None, None);
+        let mut state = away_state(latched_now);
+        let snap = away_snapshot(latched_now, 50 * MIN_MS);
+        let _ = evaluate_with_thermal(&snap, &mut state, latched_now, false, false, &wide);
+        assert_eq!(state.preheat_latched_return_ms, Some(ret_ms));
+        // The window shrinks (fluctuation) but the latch holds the episode...
+        let later = latched_now + 10 * MIN_MS;
+        let mut snap = away_snapshot(later, 40 * MIN_MS);
+        snap.salon_temperature = valid(7.5);
+        let decision = evaluate_with_thermal(&snap, &mut state, later, false, false, &narrow);
+        assert_eq!(decision.absence_tier, Some(AbsenceTier::PreheatingReturn));
+        assert!(decision.salon_demand);
+        assert_eq!(decision.desired_mode, Some(VicareMode::ForcedNormal));
+        assert!(mode_commands(&decision)
+            .iter()
+            .any(|command| command.frost_bypass));
+
+        // Both sensors lost inside the window: the 17 °C safety fallback
+        // stays authoritative and the flags read false.
+        let mut state = EngineState::default();
+        mark_learned(&mut state);
+        let mut snapshot = evening_snapshot(evening);
+        snapshot.salon_temperature = SensorReading::Unavailable;
+        snapshot.bedroom_temperature = SensorReading::Unknown;
+        let decision =
+            evaluate_with_thermal(&snapshot, &mut state, evening, false, false, &context);
+        assert_eq!(decision.desired_mode, Some(VicareMode::ForcedNormal));
+        assert_eq!(decision.vicare_target, Some(17.0));
+        assert!(!state.salon_optimal_stop_active);
+        assert!(!state.chambre_optimal_stop_active);
+    }
+
+    // --- Lot 3: inertia regulation (Full mode) --------------------------------
+
+    /// Stop-scenario model: residual heat (`q_now = 1`) overshoots the
+    /// target within minutes after a stop (constant 5 °C outdoor, no sun —
+    /// matches `lot2_context` weather).
+    fn inertia_stop_model(q_now: f64) -> ThermalModel {
+        ThermalModel {
+            h: 10.0,
+            c: 0.02,
+            k: 0.02,
+            s: 0.0,
+            tau_min: 45.0,
+            tau_off_min: 90.0,
+            q_now,
+        }
+    }
+
+    /// Start-scenario model: from cold with a slow `tau` and strong `k`,
+    /// the room keeps cooling for about an hour after a start command.
+    fn inertia_start_model() -> ThermalModel {
+        ThermalModel {
+            h: 10.0,
+            c: 0.02,
+            k: 0.5,
+            s: 0.0,
+            tau_min: 90.0,
+            tau_off_min: 90.0,
+            q_now: 0.0,
+        }
+    }
+
+    /// Midday snapshot: salon inside the day-target band, boiler observed
+    /// through `vicare_mode` (which drives `heating_active`).
+    fn band_snapshot(now: i64, salon_temp: f64, mode: VicareMode) -> WorldSnapshot {
+        let mut snapshot = snapshot();
+        snapshot.salon_temperature = valid(salon_temp);
+        snapshot.vicare_mode = valid(mode);
+        let _ = now;
+        snapshot
+    }
+
+    #[test]
+    fn lot3_full_inertia_stop_clears_salon_demand_with_ten_minute_floor() {
+        let now = day_ms();
+        let context = lot2_context(
+            ThermalControlMode::Full,
+            180 * MIN_MS,
+            None,
+            Some(inertia_stop_model(1.0)),
+            None,
+        );
+        // Salon calling for heat (previous demand), 18.8 °C inside
+        // [18.6, 19.0), residual heat projects an overshoot >= 19.0 °C.
+        let snapshot = band_snapshot(now, 18.8, VicareMode::ForcedNormal);
+        let mut state = EngineState {
+            salon_demand: true,
+            heating_started_ms: Some(now - 12 * MIN_MS),
+            vicare_last_mode_change_ms: Some(now - 12 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+
+        assert_eq!(decision.inertia_decision, Some("stop"));
+        assert!(
+            !decision.salon_demand,
+            "inertia stop clears the salon demand"
+        );
+        assert!(!decision.bedroom_demand);
+        assert_eq!(decision.desired_mode, Some(VicareMode::Dhw));
+        // 12 min of heat >= the reduced 10 min inertia floor: the cut fires.
+        let commands = mode_commands(&decision);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(
+            commands[0].action,
+            CommandAction::SetVicareMode(VicareMode::Dhw)
+        );
+        assert_eq!(commands[0].reason, "inertia anticipation stop");
+
+        // 8 min of heat < 10 min: the demand is still cleared (the decision
+        // is published) but the mode command waits for the floor.
+        let mut state = EngineState {
+            salon_demand: true,
+            heating_started_ms: Some(now - 8 * MIN_MS),
+            vicare_last_mode_change_ms: Some(now - 8 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.inertia_decision, Some("stop"));
+        assert!(!decision.salon_demand);
+        assert!(
+            mode_commands(&decision).is_empty(),
+            "cut blocked by INERTIA_MIN_HEAT_MS (10 min)"
+        );
+
+        // Schedule mode: same decision string, zero actuation.
+        let schedule = lot2_context(
+            ThermalControlMode::Schedule,
+            180 * MIN_MS,
+            None,
+            Some(inertia_stop_model(1.0)),
+            None,
+        );
+        let mut state = EngineState {
+            salon_demand: true,
+            heating_started_ms: Some(now - 12 * MIN_MS),
+            vicare_last_mode_change_ms: Some(now - 12 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &schedule);
+        assert_eq!(decision.inertia_decision, Some("stop"));
+        assert!(decision.salon_demand, "Schedule never acts on inertia");
+        assert_eq!(decision.desired_mode, Some(VicareMode::ForcedNormal));
+        assert!(mode_commands(&decision).is_empty());
+    }
+
+    #[test]
+    fn lot3_inertia_stop_never_clears_a_legitimate_bedroom_demand() {
+        let now = day_ms();
+        let context = lot2_context(
+            ThermalControlMode::Full,
+            180 * MIN_MS,
+            None,
+            Some(inertia_stop_model(1.0)),
+            None,
+        );
+        // Bedroom cold (15.0 < 16.6): a legitimate bedroom demand coexists
+        // with the salon inertia stop.
+        let mut snapshot = band_snapshot(now, 18.8, VicareMode::ForcedNormal);
+        snapshot.bedroom_temperature = valid(15.0);
+        let mut state = EngineState {
+            salon_demand: true,
+            heating_started_ms: Some(now - 12 * MIN_MS),
+            vicare_last_mode_change_ms: Some(now - 12 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+
+        assert_eq!(decision.inertia_decision, Some("stop"));
+        assert!(!decision.salon_demand, "salon demand cleared by inertia");
+        assert!(decision.bedroom_demand, "bedroom demand must survive");
+        assert_eq!(
+            decision.desired_mode,
+            Some(VicareMode::ForcedNormal),
+            "the bedroom demand keeps the boiler heating"
+        );
+        assert!(
+            mode_commands(&decision).is_empty(),
+            "no mode transition while the bedroom still calls for heat"
+        );
+    }
+
+    #[test]
+    fn lot3_full_inertia_start_uses_reduced_off_cooldown_and_brake() {
+        let now = day_ms();
+        let context = lot2_context(
+            ThermalControlMode::Full,
+            180 * MIN_MS,
+            None,
+            Some(inertia_start_model()),
+            None,
+        );
+        // Salon idle (previous demand false), 18.8 °C inside the band, the
+        // projected trough crosses 18.6 °C -> anticipate the start.
+        let snapshot = band_snapshot(now, 18.8, VicareMode::Dhw);
+        let mut state = EngineState {
+            heating_stopped_ms: Some(now - 30 * MIN_MS),
+            vicare_last_mode_change_ms: Some(now - 30 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+
+        assert_eq!(decision.inertia_decision, Some("start"));
+        assert!(decision.salon_demand, "inertia start sets the salon demand");
+        assert_eq!(decision.desired_mode, Some(VicareMode::ForcedNormal));
+        // 30 min off >= the reduced 20 min daytime floor, brake open (0 < 2).
+        let commands = mode_commands(&decision);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(
+            commands[0].action,
+            CommandAction::SetVicareMode(VicareMode::ForcedNormal)
+        );
+
+        // 15 min off < 20 min reduced daytime floor: no command yet.
+        let mut state = EngineState {
+            heating_stopped_ms: Some(now - 15 * MIN_MS),
+            vicare_last_mode_change_ms: Some(now - 15 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.inertia_decision, Some("start"));
+        assert!(decision.salon_demand);
+        assert!(
+            mode_commands(&decision).is_empty(),
+            "start blocked by INERTIA_DAY_OFF_COOLDOWN_MS (20 min)"
+        );
+
+        // Hard brake: 2 commanded mode starts in the sliding hour block the
+        // inertia start at the decision level.
+        let mut state = EngineState {
+            heating_stopped_ms: Some(now - 30 * MIN_MS),
+            vicare_last_mode_change_ms: Some(now - 30 * MIN_MS),
+            heating_mode_start_times_ms: vec![now - 10 * MIN_MS, now - 20 * MIN_MS],
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(
+            decision.inertia_decision,
+            Some("inertia_blocked_short_cycle")
+        );
+        assert!(!decision.salon_demand, "blocked start keeps the demand off");
+        assert!(mode_commands(&decision).is_empty());
+
+        // A single start in the hour leaves the brake open.
+        let mut state = EngineState {
+            heating_stopped_ms: Some(now - 30 * MIN_MS),
+            vicare_last_mode_change_ms: Some(now - 30 * MIN_MS),
+            heating_mode_start_times_ms: vec![now - 10 * MIN_MS],
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.inertia_decision, Some("start"));
+        assert_eq!(mode_commands(&decision).len(), 1);
+    }
+
+    #[test]
+    fn lot3_full_inertia_start_at_night_uses_fifteen_minute_floor() {
+        // 23:30 UTC = 00:30 Europe/Paris: night target 17.0 °C applies.
+        let now = ms("2026-01-15T23:30:00Z");
+        let context = lot2_context(
+            ThermalControlMode::Full,
+            180 * MIN_MS,
+            None,
+            Some(inertia_start_model()),
+            None,
+        );
+        // 16.8 °C inside the night band [16.6, 17.0).
+        let snapshot = band_snapshot(now, 16.8, VicareMode::Dhw);
+        let mut state = EngineState {
+            heating_stopped_ms: Some(now - 16 * MIN_MS),
+            vicare_last_mode_change_ms: Some(now - 16 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.salon_target, Some(17.0));
+        assert_eq!(decision.inertia_decision, Some("start"));
+        assert!(
+            mode_commands(&decision).len() == 1,
+            "16 min off >= the reduced 15 min night floor"
+        );
+
+        // 14 min off < 15 min: blocked.
+        let mut state = EngineState {
+            heating_stopped_ms: Some(now - 14 * MIN_MS),
+            vicare_last_mode_change_ms: Some(now - 14 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.inertia_decision, Some("start"));
+        assert!(mode_commands(&decision).is_empty());
+    }
+
+    #[test]
+    fn lot3_shadow_and_schedule_keep_standard_cooldowns_and_report_same_decision() {
+        let now = day_ms();
+        // Standard (non-inertia) start: 18.5 °C is below the band floor, so
+        // the regular hysteresis demands heat in every mode.
+        let snapshot = band_snapshot(now, 18.5, VicareMode::Dhw);
+        let starts = vec![now - 10 * MIN_MS, now - 20 * MIN_MS];
+        for mode in [
+            ThermalControlMode::Shadow,
+            ThermalControlMode::Schedule,
+            ThermalControlMode::Full,
+        ] {
+            let context = lot2_context(mode, 180 * MIN_MS, None, Some(inertia_start_model()), None);
+            // 30 min off: standard 45 min daytime floor blocks Shadow and
+            // Schedule; the reduced 20 min floor lets Full through.
+            let mut state = EngineState {
+                heating_stopped_ms: Some(now - 30 * MIN_MS),
+                vicare_last_mode_change_ms: Some(now - 30 * MIN_MS),
+                ..EngineState::default()
+            };
+            mark_learned(&mut state);
+            let decision =
+                evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+            assert!(decision.salon_demand, "regular hysteresis demand: {mode:?}");
+            assert_eq!(
+                decision.inertia_decision,
+                Some("outside_band"),
+                "same decision string in every mode: {mode:?}"
+            );
+            match mode {
+                ThermalControlMode::Full => assert_eq!(mode_commands(&decision).len(), 1),
+                _ => assert!(
+                    mode_commands(&decision).is_empty(),
+                    "standard 45 min floor untouched in {mode:?}"
+                ),
+            }
+
+            // 50 min off with 2 commanded starts in the hour: the Lot 3
+            // brake blocks Full only; Shadow/Schedule have no brake and
+            // their standard 45 min floor has passed.
+            let mut state = EngineState {
+                heating_stopped_ms: Some(now - 50 * MIN_MS),
+                vicare_last_mode_change_ms: Some(now - 50 * MIN_MS),
+                heating_mode_start_times_ms: starts.clone(),
+                ..EngineState::default()
+            };
+            mark_learned(&mut state);
+            let decision =
+                evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+            match mode {
+                ThermalControlMode::Full => assert!(
+                    mode_commands(&decision).is_empty(),
+                    "anti-short-cycle brake blocks the Full-mode start"
+                ),
+                _ => assert_eq!(
+                    mode_commands(&decision).len(),
+                    1,
+                    "no brake outside Full: {mode:?}"
+                ),
+            }
+        }
+
+        // Inertia-start scenario: the exact same decision string is
+        // reported in all three modes, but only Full actuates it.
+        let snapshot = band_snapshot(now, 18.8, VicareMode::Dhw);
+        for (mode, expected_demand) in [
+            (ThermalControlMode::Shadow, false),
+            (ThermalControlMode::Schedule, false),
+            (ThermalControlMode::Full, true),
+        ] {
+            let context = lot2_context(mode, 180 * MIN_MS, None, Some(inertia_start_model()), None);
+            let mut state = EngineState {
+                heating_stopped_ms: Some(now - 30 * MIN_MS),
+                vicare_last_mode_change_ms: Some(now - 30 * MIN_MS),
+                ..EngineState::default()
+            };
+            mark_learned(&mut state);
+            let decision =
+                evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+            assert_eq!(
+                decision.inertia_decision,
+                Some("start"),
+                "identical shadow string in {mode:?}"
+            );
+            assert_eq!(
+                decision.salon_demand, expected_demand,
+                "actuation only in Full: {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lot3_optimal_stop_keeps_fifteen_minute_minimum_heat_in_full_mode() {
+        let now = evening_ms();
+        let context = lot2_context(
+            ThermalControlMode::Full,
+            180 * MIN_MS,
+            None,
+            Some(cooling_model(0.02)),
+            None,
+        );
+        let mut snapshot = evening_snapshot(now);
+        snapshot.vicare_mode = valid(VicareMode::ForcedNormal);
+        snapshot.heating_state = valid("heat".to_owned());
+        // Boiler started 12 min ago: above the 10 min inertia floor but
+        // below the 15 min standard floor. The optimal stop is NOT an
+        // inertia stop, so MINIMUM_HEAT_MS stays authoritative.
+        let mut state = EngineState {
+            vicare_last_mode_change_ms: Some(now - 12 * MIN_MS),
+            heating_started_ms: Some(now - 12 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(state.salon_optimal_stop_active);
+        assert_eq!(
+            decision.inertia_decision,
+            Some("outside_band"),
+            "19.5 °C vs the 17.0 °C night target is outside the band"
+        );
+        assert_eq!(decision.desired_mode, Some(VicareMode::Dhw));
+        assert!(
+            mode_commands(&decision).is_empty(),
+            "optimal-stop cut still gated by MINIMUM_HEAT_MS (15 min) in Full"
+        );
+
+        // After 16 min the same cut is allowed.
+        let mut state = EngineState {
+            vicare_last_mode_change_ms: Some(now - 16 * MIN_MS),
+            heating_started_ms: Some(now - 16 * MIN_MS),
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert!(state.salon_optimal_stop_active);
+        assert_eq!(mode_commands(&decision).len(), 1);
+    }
+
+    #[test]
+    fn lot3_frost_and_lost_sensors_override_inertia() {
+        let now = day_ms();
+        let context = lot2_context(
+            ThermalControlMode::Full,
+            180 * MIN_MS,
+            None,
+            Some(inertia_stop_model(1.0)),
+            None,
+        );
+        // Frost: 7.5 °C with a model that would project an overshoot — the
+        // frost demand and its cooldown bypass stay strictly authoritative.
+        let snapshot = band_snapshot(now, 7.5, VicareMode::Dhw);
+        let mut state = EngineState {
+            salon_demand: true,
+            ..EngineState::default()
+        };
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.inertia_decision, Some("outside_band"));
+        assert!(decision.salon_demand, "frost demand is never cleared");
+        assert_eq!(decision.desired_mode, Some(VicareMode::ForcedNormal));
+        assert!(mode_commands(&decision)
+            .iter()
+            .any(|command| command.frost_bypass));
+
+        // Both sensors lost: the 17 °C fallback wins, no inertia simulation.
+        let mut snapshot = band_snapshot(now, 18.8, VicareMode::Dhw);
+        snapshot.salon_temperature = SensorReading::Unavailable;
+        snapshot.bedroom_temperature = SensorReading::Unknown;
+        let mut state = EngineState::default();
+        mark_learned(&mut state);
+        let decision = evaluate_with_thermal(&snapshot, &mut state, now, false, false, &context);
+        assert_eq!(decision.inertia_decision, Some("none"));
+        assert_eq!(decision.desired_mode, Some(VicareMode::ForcedNormal));
+        assert_eq!(decision.vicare_target, Some(17.0));
     }
 }
