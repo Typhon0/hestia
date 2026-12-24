@@ -1318,4 +1318,430 @@ mod tests {
         assert!(state.ecs_rattrapage_matinal_requis);
         assert!(!matches!(state.ecs_state, EcsState::MorningCatchup { .. }));
     }
+
+    // ---- Lot 2 mutation triage: targeted tests for survived mutants ----
+
+    fn dhw_target_reasons(decision: &super::EcsDecision) -> Vec<(f64, &str)> {
+        decision
+            .commands
+            .iter()
+            .filter_map(|command| match &command.action {
+                CommandAction::SetDhwTarget(value) => Some((*value, command.reason.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn helper_commands(decision: &super::EcsDecision) -> Vec<(&str, bool)> {
+        decision
+            .commands
+            .iter()
+            .filter_map(|command| match &command.action {
+                CommandAction::SetHelper {
+                    entity_id,
+                    value: crate::domain::types::HelperValue::Bool(flag),
+                } => Some((entity_id.as_str(), *flag)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lot2_return_at_21h_uses_evening_charge_not_late_recharge() {
+        // Pins LATE_RETURN_START_MIN = 21:15 from below: at 21:00 the first
+        // return window (19:00..21:15) still applies.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_storage_temperature = valid(44.0);
+        let mut state = EngineState::default();
+        state.last_zone_home_for_ecs = Some(0);
+        let decision = run_at(&snapshot, &mut state, "2026-01-07", "21:00:00", &[]);
+        assert_eq!(target(&decision), 50.0);
+        assert!(matches!(
+            state.ecs_state,
+            EcsState::EveningCharge { target_c: 50 }
+        ));
+    }
+
+    #[test]
+    fn lot2_morning_catchup_never_starts_before_06h() {
+        // Pins MORNING_START_MIN = 06:00 from below: at 05:00 every other
+        // catch-up condition holds, yet no recharge may start.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_storage_temperature = valid(41.0);
+        snapshot.ecs_rattrapage_matinal_requis = valid(true);
+        let mut state = EngineState::default();
+        state.ecs_rattrapage_matinal_requis = true;
+        let decision = run_at(&snapshot, &mut state, "2026-01-06", "05:00:00", &[]);
+        assert_eq!(target(&decision), 10.0);
+        assert!(matches!(state.ecs_state, EcsState::Off));
+        assert!(state.ecs_rattrapage_matinal_requis);
+        assert!(helper_commands(&decision).is_empty());
+    }
+
+    #[test]
+    fn lot2_boost_stays_active_until_the_full_hour_elapses() {
+        // Pins BOOST_MS = 60 min from below: 59 minutes after the boost the
+        // state must still be BoostActive with no cancel-timer mirror.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_target = valid(10.0);
+        let mut state = EngineState::default();
+        let boosted = run_at(
+            &snapshot,
+            &mut state,
+            "2026-01-05",
+            "19:50:00",
+            &[DomainEvent::EcsBoost1h],
+        );
+        assert!(matches!(state.ecs_state, EcsState::BoostActive { .. }));
+        assert!(has_timer_command(&boosted, true));
+
+        let still_active = run_at(&snapshot, &mut state, "2026-01-05", "20:49:00", &[]);
+        assert_eq!(target(&still_active), 50.0);
+        assert!(matches!(state.ecs_state, EcsState::BoostActive { .. }));
+        assert!(!has_timer_command(&still_active, false));
+    }
+
+    #[test]
+    fn lot2_weekend_skip_requires_four_full_hours_empty() {
+        // Pins FOUR_HOURS_MS = 4h from below: 3 h empty must not latch the skip.
+        let date = "2026-01-02";
+        let now = paris_ms(date, "19:00:00");
+        let mut snapshot = base_snapshot();
+        snapshot.zone_home = valid(0);
+        snapshot.ecs_weekend_absent = valid(true);
+        snapshot.house_empty_since_ms = valid(now - 3 * 60 * 60 * 1_000);
+        let mut state = EngineState::default();
+        let decision = run_at(&snapshot, &mut state, date, "19:00:00", &[]);
+        assert_eq!(target(&decision), 50.0);
+        assert_eq!(state.ecs_last_weekend_skip_date, None);
+        assert!(!state.ecs_rattrapage_matinal_requis);
+        assert!(!state.ecs_rattrapage_legionelle);
+        assert!(helper_commands(&decision).is_empty());
+    }
+
+    #[test]
+    fn lot2_return_expected_exactly_two_hours_ago_still_blocks_skip() {
+        // Pins TWO_HOURS_MS = 2h: the return interval is inclusive, so a
+        // return expected exactly now-2h counts as "soon" and blocks the skip.
+        let date = "2026-01-02";
+        let now = paris_ms(date, "19:00:00");
+        let mut snapshot = base_snapshot();
+        snapshot.zone_home = valid(0);
+        snapshot.ecs_weekend_absent = valid(true);
+        snapshot.house_empty_since_ms = valid(now - 4 * 60 * 60 * 1_000);
+        snapshot.return_expected_ms = valid(now - 2 * 60 * 60 * 1_000);
+        let mut state = EngineState::default();
+        let decision = run_at(&snapshot, &mut state, date, "19:00:00", &[]);
+        assert_eq!(target(&decision), 50.0);
+        assert_eq!(state.ecs_last_weekend_skip_date, None);
+        assert!(!state.ecs_rattrapage_matinal_requis);
+    }
+
+    #[test]
+    fn lot2_return_expected_over_two_hours_ago_allows_skip() {
+        // Upper pin for TWO_HOURS_MS: just outside the inclusive interval the
+        // skip proceeds (all other conditions met).
+        let date = "2026-01-02";
+        let now = paris_ms(date, "19:00:00");
+        let mut snapshot = base_snapshot();
+        snapshot.zone_home = valid(0);
+        snapshot.ecs_weekend_absent = valid(true);
+        snapshot.house_empty_since_ms = valid(now - 4 * 60 * 60 * 1_000);
+        snapshot.return_expected_ms = valid(now - 2 * 60 * 60 * 1_000 - 1_000);
+        let mut state = EngineState::default();
+        let decision = run_at(&snapshot, &mut state, date, "19:00:00", &[]);
+        assert_eq!(target(&decision), 10.0);
+        assert_eq!(state.ecs_last_weekend_skip_date.as_deref(), Some(date));
+        assert!(state.ecs_rattrapage_matinal_requis);
+    }
+
+    #[test]
+    fn lot2_non_finite_burner_hours_never_trigger_fault_alert() {
+        // Pins finite_value's is_finite guard: -inf burner hours must read as
+        // "no data" (burner_low = false), not as "almost no hours burned".
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_storage_temperature = valid(34.0);
+        let mut state = EngineState::default();
+        state.ecs_fault_since_ms = Some(paris_ms("2026-01-05", "19:00:00"));
+        let decision = run_with_burner(
+            &snapshot,
+            &mut state,
+            "2026-01-05",
+            "19:20:00",
+            Some(f64::NEG_INFINITY),
+        );
+        assert!(alert(&decision, "ecs_heating_fault").is_none());
+        assert_eq!(state.ecs_fault_since_ms, None);
+    }
+
+    #[test]
+    fn lot2_still_zero_home_count_is_not_a_return() {
+        // Pins `current > 0` in update_presence: a 0 -> 0 transition must not
+        // trigger a return recharge.
+        let mut snapshot = base_snapshot();
+        snapshot.zone_home = valid(0);
+        snapshot.dhw_storage_temperature = valid(44.0);
+        let mut state = EngineState::default();
+        state.last_zone_home_for_ecs = Some(0);
+        let decision = run_at(&snapshot, &mut state, "2026-01-07", "21:15:00", &[]);
+        assert_eq!(target(&decision), 50.0);
+        assert!(matches!(
+            state.ecs_state,
+            EcsState::EveningCharge { target_c: 50 }
+        ));
+    }
+
+    #[test]
+    fn lot2_legionella_hard_stop_vetoes_simultaneous_boost() {
+        // Pins hard_stop_pending: at 22:00 with AntiLegionellaActive a manual
+        // boost event must be ignored (no timer mirror, no BoostActive state).
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_target = valid(60.0);
+        snapshot.dhw_storage_temperature = valid(54.0);
+        let mut state = EngineState::default();
+        state.ecs_state = EcsState::AntiLegionellaActive;
+        let decision = run_at(
+            &snapshot,
+            &mut state,
+            "2026-01-04",
+            "22:00:00",
+            &[DomainEvent::EcsBoost1h],
+        );
+        assert_eq!(target(&decision), 10.0);
+        assert!(!has_timer_command(&decision, true));
+        assert!(matches!(state.ecs_state, EcsState::Off));
+        assert!(state.ecs_rattrapage_legionelle);
+        assert!(matches!(
+            alert(&decision, "ecs_legionella_hard_stop").map(|value| value.severity),
+            Some(Severity::Critical)
+        ));
+    }
+
+    #[test]
+    fn lot2_boost_allowed_at_exactly_44_degree_target() {
+        // Pins `target > 44.0` in boost_blocked: 44.0 is not "high", so the
+        // boost is accepted.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_target = valid(44.0);
+        let mut state = EngineState::default();
+        let decision = run_at(
+            &snapshot,
+            &mut state,
+            "2026-01-05",
+            "19:30:00",
+            &[DomainEvent::EcsBoost1h],
+        );
+        assert!(has_timer_command(&decision, true));
+        assert!(matches!(state.ecs_state, EcsState::BoostActive { .. }));
+        assert_eq!(target(&decision), 50.0);
+    }
+
+    #[test]
+    fn lot2_weekend_skip_never_latches_outside_the_evening() {
+        // Pins the first `||` of apply_weekend_skip: at Saturday noon every
+        // other skip condition holds, yet `!in_evening` must veto the skip.
+        let date = "2026-01-03";
+        let now = paris_ms(date, "12:00:00");
+        let mut snapshot = base_snapshot();
+        snapshot.zone_home = valid(0);
+        snapshot.ecs_weekend_absent = valid(true);
+        snapshot.house_empty_since_ms = valid(now - 4 * 60 * 60 * 1_000);
+        let mut state = EngineState::default();
+        let decision = run_at(&snapshot, &mut state, date, "12:00:00", &[]);
+        assert_eq!(target(&decision), 10.0);
+        assert_eq!(state.ecs_last_weekend_skip_date, None);
+        assert!(!state.ecs_rattrapage_matinal_requis);
+        assert!(!state.ecs_rattrapage_legionelle);
+        assert!(helper_commands(&decision).is_empty());
+    }
+
+    #[test]
+    fn lot2_weekend_skip_never_latches_on_a_weekday() {
+        // Pins is_weekend_skip_day and the second `||`: Monday evening with
+        // every other skip condition met must not latch the skip.
+        let date = "2026-01-05";
+        let now = paris_ms(date, "19:00:00");
+        let mut snapshot = base_snapshot();
+        snapshot.zone_home = valid(0);
+        snapshot.ecs_weekend_absent = valid(true);
+        snapshot.house_empty_since_ms = valid(now - 4 * 60 * 60 * 1_000);
+        let mut state = EngineState::default();
+        let decision = run_at(&snapshot, &mut state, date, "19:00:00", &[]);
+        assert_eq!(target(&decision), 50.0);
+        assert_eq!(state.ecs_last_weekend_skip_date, None);
+        assert!(!state.ecs_rattrapage_matinal_requis);
+        assert!(helper_commands(&decision).is_empty());
+    }
+
+    #[test]
+    fn lot2_late_return_recharge_expires_exactly_at_ends_at() {
+        // Pins the LateReturnRecharge arm comparison in select_target: at
+        // now == ends_at (and just after) the recharge is over. The state is
+        // set directly so no intermediate evaluation can reset it first.
+        let ends_at = paris_ms("2026-01-07", "22:00:00");
+        for time in ["22:00:00", "22:01:00"] {
+            let snapshot = base_snapshot();
+            let mut state = EngineState::default();
+            state.ecs_state = EcsState::LateReturnRecharge {
+                ends_at_utc: ends_at,
+                target_c: 50,
+            };
+            let decision = run_at(&snapshot, &mut state, "2026-01-07", time, &[]);
+            assert_eq!(target(&decision), 10.0, "{time}");
+            assert!(matches!(state.ecs_state, EcsState::Off), "{time}");
+        }
+    }
+
+    #[test]
+    fn lot2_boost_cancel_restore_latches_evening_charge_state() {
+        // Pins set_off_or_evening: a cancel restoring 50C must leave the state
+        // in EveningCharge, not Off.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_target = valid(50.0);
+        let mut state = EngineState::default();
+        state.ecs_state = EcsState::BoostActive {
+            ends_at_utc: paris_ms("2026-01-05", "21:00:00"),
+            restore_c: 50,
+        };
+        let decision = run_at(
+            &snapshot,
+            &mut state,
+            "2026-01-05",
+            "20:00:00",
+            &[DomainEvent::EcsBoostCancel],
+        );
+        assert_eq!(target(&decision), 50.0);
+        assert!(matches!(
+            state.ecs_state,
+            EcsState::EveningCharge { target_c: 50 }
+        ));
+    }
+
+    #[test]
+    fn lot2_sunday_legionella_does_not_restart_at_20h30_when_charge_done() {
+        // Pins `minute < LEGIONELLA_WAIT_MIN` in sunday_start: at exactly 20:30
+        // with the first charge already done and no active cycle, Sunday must
+        // stay OFF.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_storage_temperature = valid(50.0);
+        let mut state = EngineState::default();
+        state.first_charge_done_date = Some("2026-01-04".to_owned());
+        let decision = run_at(&snapshot, &mut state, "2026-01-04", "20:30:00", &[]);
+        assert_eq!(target(&decision), 10.0);
+        assert!(!matches!(state.ecs_state, EcsState::AntiLegionellaActive));
+    }
+
+    #[test]
+    fn lot2_legionella_before_20h30_uses_charge_active_reason() {
+        // Pins the second match-arm guard in legionella_schedule: before 20:30
+        // with storage <= 54 the schedule must come from the fallthrough arm
+        // ("legionella charge active"), not the post-20:30 hold arm.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_target = valid(10.0);
+        snapshot.dhw_storage_temperature = valid(50.0);
+        let mut state = EngineState::default();
+        state.ecs_state = EcsState::AntiLegionellaActive;
+        let decision = run_at(&snapshot, &mut state, "2026-01-04", "20:00:00", &[]);
+        assert_eq!(target(&decision), 60.0);
+        assert_eq!(
+            dhw_target_reasons(&decision),
+            vec![(60.0, "legionella charge active")]
+        );
+    }
+
+    #[test]
+    fn lot2_legionella_at_20h30_with_storage_54_uses_post_wait_hold_reason() {
+        // Pins the second match arm from the other side: at exactly 20:30 with
+        // storage == 54 the post-20:30 hold arm must produce the schedule.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_target = valid(10.0);
+        snapshot.dhw_storage_temperature = valid(54.0);
+        let mut state = EngineState::default();
+        state.ecs_state = EcsState::AntiLegionellaActive;
+        let decision = run_at(&snapshot, &mut state, "2026-01-04", "20:30:00", &[]);
+        assert_eq!(target(&decision), 60.0);
+        assert_eq!(
+            dhw_target_reasons(&decision),
+            vec![(60.0, "post-20:30 legionella hold")]
+        );
+    }
+
+    #[test]
+    fn lot2_legionella_hard_stop_with_hot_storage_clears_flag_without_alert() {
+        // Pins the `storage > 54.0` guard of legionella_hard_stop: storage above
+        // 54 at 22:00 means the cycle completed — flag cleared, no alert.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_target = valid(60.0);
+        snapshot.dhw_storage_temperature = valid(55.0);
+        let mut state = EngineState::default();
+        state.ecs_state = EcsState::AntiLegionellaActive;
+        state.ecs_rattrapage_legionelle = true;
+        let decision = run_at(&snapshot, &mut state, "2026-01-04", "22:00:00", &[]);
+        assert_eq!(target(&decision), 10.0);
+        assert!(!state.ecs_rattrapage_legionelle);
+        assert!(alert(&decision, "ecs_legionella_hard_stop").is_none());
+        assert!(helper_commands(&decision)
+            .contains(&("input_boolean.ecs_rattrapage_legionelle", false)));
+    }
+
+    #[test]
+    fn lot2_return_with_storage_at_45_does_not_recharge() {
+        // Pins `storage < 45.0` in return_schedule: exactly 45.0 is not "low",
+        // so a return at 21:15 must not start the late recharge.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_storage_temperature = valid(45.0);
+        let mut state = EngineState::default();
+        state.last_zone_home_for_ecs = Some(0);
+        let decision = run_at(&snapshot, &mut state, "2026-01-07", "21:15:00", &[]);
+        assert_eq!(target(&decision), 50.0);
+        assert!(matches!(
+            state.ecs_state,
+            EcsState::EveningCharge { target_c: 50 }
+        ));
+    }
+
+    #[test]
+    fn lot2_morning_catchup_requires_the_flag() {
+        // Pins the `|| !state.ecs_rattrapage_matinal_requis` term: inside the
+        // window with every other condition met but no flag, nothing starts.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_storage_temperature = valid(41.0);
+        let mut state = EngineState::default();
+        let decision = run_at(&snapshot, &mut state, "2026-01-06", "06:15:00", &[]);
+        assert_eq!(target(&decision), 10.0);
+        assert!(matches!(state.ecs_state, EcsState::Off));
+        assert!(!state.ecs_rattrapage_matinal_requis);
+        assert!(helper_commands(&decision).is_empty());
+    }
+
+    #[test]
+    fn lot2_morning_catchup_requires_someone_home() {
+        // Pins the `|| input.home != Some(true)` term: inside the window with
+        // the flag set but nobody home, nothing starts and the flag survives.
+        let mut snapshot = base_snapshot();
+        snapshot.zone_home = valid(0);
+        snapshot.dhw_storage_temperature = valid(41.0);
+        snapshot.ecs_rattrapage_matinal_requis = valid(true);
+        let mut state = EngineState::default();
+        state.ecs_rattrapage_matinal_requis = true;
+        let decision = run_at(&snapshot, &mut state, "2026-01-06", "06:15:00", &[]);
+        assert_eq!(target(&decision), 10.0);
+        assert!(matches!(state.ecs_state, EcsState::Off));
+        assert!(state.ecs_rattrapage_matinal_requis);
+        assert!(helper_commands(&decision).is_empty());
+    }
+
+    #[test]
+    fn lot2_unchanged_target_emits_no_dhw_write() {
+        // Pins `(current - target_c).abs() <= TARGET_EPSILON_C` in
+        // push_target_command: when the HA target already equals the schedule
+        // target, no SetDhwTarget is sent.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_target = valid(50.0);
+        let mut state = EngineState::default();
+        let decision = run_at(&snapshot, &mut state, "2026-01-05", "19:00:00", &[]);
+        assert_eq!(target(&decision), 50.0);
+        assert!(dhw_targets(&decision).is_empty());
+        assert!(dhw_target_reasons(&decision).is_empty());
+    }
 }

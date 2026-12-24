@@ -7,6 +7,7 @@
 
 use super::{CommandTransport, ConnectionState, HaClient, HaState, ServiceRequest, TransportError};
 use crate::domain::types::DomainEvent;
+use crate::ha::decoder::OptionalEntities;
 use async_trait::async_trait;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{json, Map, Value};
@@ -127,6 +128,9 @@ struct Inner {
 pub struct WsClient {
     ha_ws_url: Arc<str>,
     ha_token: Arc<str>,
+    /// Configured optional entity IDs (humidity inputs) that must pass the
+    /// `state_changed` event filter dynamically.
+    optional_entities: Arc<OptionalEntities>,
     inner: Arc<Inner>,
 }
 
@@ -149,6 +153,7 @@ impl WsClient {
         Self {
             ha_ws_url: Arc::from(ha_ws_url),
             ha_token: Arc::from(ha_token),
+            optional_entities: Arc::new(OptionalEntities::default()),
             inner: Arc::new(Inner {
                 state: Arc::new(AtomicU8::new(STATE_DISCONNECTED)),
                 next_id: AtomicU64::new(1),
@@ -157,6 +162,14 @@ impl WsClient {
                 event_receiver: Mutex::new(event_receiver),
             }),
         }
+    }
+
+    /// Configure the optional entity IDs (e.g. overridden humidity inputs)
+    /// that the `state_changed` event filter must accept dynamically, in
+    /// addition to the static whitelist. Must be called before `connect`.
+    pub fn with_optional_entities(mut self, entities: OptionalEntities) -> Self {
+        self.optional_entities = Arc::new(entities);
+        self
     }
 
     /// Return the explicit connection state.
@@ -265,9 +278,10 @@ impl WsClient {
             receiver,
             self.inner.events.clone(),
             self.inner.state.clone(),
+            self.optional_entities.clone(),
         ));
         for event in queued_events {
-            dispatch_event(&self.inner.events, &event);
+            dispatch_event(&self.inner.events, &event, &self.optional_entities);
         }
         slot.sender = Some(sender);
         slot.task = Some(task);
@@ -629,9 +643,14 @@ fn state_event_data(value: &Value) -> Result<(&str, &Map<String, Value>), Transp
 /// Home Assistant entities the daemon never consumes cost one string
 /// comparison each: no `HaState` allocation, no attribute JSON clones.
 /// Protocol errors (wrong event type, missing entity id) still surface.
-fn parse_state_event(value: &Value) -> Result<Option<HaEvent>, TransportError> {
+/// Configured optional entities (overridden humidity inputs) pass the
+/// filter dynamically via `entities`.
+fn parse_state_event(
+    value: &Value,
+    entities: &OptionalEntities,
+) -> Result<Option<HaEvent>, TransportError> {
     let (entity_id, data) = state_event_data(value)?;
-    if !crate::ha::decoder::is_input_entity(entity_id)
+    if !crate::ha::decoder::is_input_entity_with_options(entity_id, entities)
         && entity_id != super::executor::HEARTBEAT_ENTITY
     {
         return Ok(None);
@@ -694,10 +713,13 @@ fn parse_command_event(value: &Value) -> Result<HaEvent, TransportError> {
     })
 }
 
-fn parse_event(value: &Value) -> Result<Option<HaEvent>, TransportError> {
+fn parse_event(
+    value: &Value,
+    entities: &OptionalEntities,
+) -> Result<Option<HaEvent>, TransportError> {
     let event = value.get("event").unwrap_or(value);
     match event.get("event_type").and_then(Value::as_str) {
-        Some("state_changed") => parse_state_event(value),
+        Some("state_changed") => parse_state_event(value, entities),
         Some("hestia_command") => parse_command_event(value).map(Some),
         _ => Err(TransportError::InvalidResponse(
             "unsupported Home Assistant event type".to_owned(),
@@ -767,16 +789,20 @@ fn decode_result(value: &Value) -> Result<Value, TransportError> {
 /// and happens in the runtime (see
 /// [`crate::ha::decoder::is_input_entity_for_mode`]); the reader keeps the
 /// plain whitelist so live shadow parity still works.
-fn event_is_relevant(event: &HaEvent) -> bool {
+fn event_is_relevant(event: &HaEvent, entities: &OptionalEntities) -> bool {
     event.command.is_some()
         || event.entity_id == super::executor::HEARTBEAT_ENTITY
-        || crate::ha::decoder::is_input_entity(&event.entity_id)
+        || crate::ha::decoder::is_input_entity_with_options(&event.entity_id, entities)
 }
 
-fn dispatch_event(events: &broadcast::Sender<EventEnvelope>, value: &Value) {
-    match parse_event(value) {
+fn dispatch_event(
+    events: &broadcast::Sender<EventEnvelope>,
+    value: &Value,
+    entities: &OptionalEntities,
+) {
+    match parse_event(value, entities) {
         Ok(Some(event)) => {
-            if event_is_relevant(&event) {
+            if event_is_relevant(&event, entities) {
                 let _ = events.send(Ok(event));
             }
         }
@@ -794,6 +820,7 @@ fn process_value(
     value: Value,
     pending: &mut HashMap<u64, Pending>,
     events: &broadcast::Sender<EventEnvelope>,
+    entities: &OptionalEntities,
 ) -> Option<TransportError> {
     if let Some(id) = result_id(&value) {
         if let Some(request) = pending.remove(&id) {
@@ -803,7 +830,7 @@ fn process_value(
     }
     match message_type(&value) {
         Some("event") => {
-            dispatch_event(events, &value);
+            dispatch_event(events, &value, entities);
             None
         }
         Some("auth_invalid") => Some(TransportError::Disconnected(
@@ -876,6 +903,7 @@ async fn run_connection<W, R>(
     mut commands: mpsc::Receiver<ActorCommand>,
     events: broadcast::Sender<EventEnvelope>,
     state: Arc<AtomicU8>,
+    entities: Arc<OptionalEntities>,
 ) where
     W: Sink<Message, Error = WsError> + Unpin + Send + 'static,
     R: Stream<Item = Result<Message, WsError>> + Unpin + Send + 'static,
@@ -956,7 +984,7 @@ async fn run_connection<W, R>(
                             Message::Text(text) => {
                                 match parse_json_text(&text) {
                                     Ok(value) => {
-                                        if let Some(error) = process_value(value, &mut pending, &lifecycle.events) {
+                                        if let Some(error) = process_value(value, &mut pending, &lifecycle.events, &entities) {
                                             lifecycle.terminal = Some(error);
                                             break 'connection;
                                         }
@@ -969,7 +997,7 @@ async fn run_connection<W, R>(
                             Message::Binary(bytes) => {
                                 match parse_json_bytes(&bytes) {
                                     Ok(value) => {
-                                        if let Some(error) = process_value(value, &mut pending, &lifecycle.events) {
+                                        if let Some(error) = process_value(value, &mut pending, &lifecycle.events, &entities) {
                                             lifecycle.terminal = Some(error);
                                             break 'connection;
                                         }
@@ -1176,6 +1204,27 @@ fn state_error(state: ConnectionState) -> TransportError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // Test-local wrappers keeping the pre-options call shape for the existing
+    // filter tests (they do not exercise the dynamic filter). These explicit
+    // items shadow the glob-imported parent functions; tests that exercise
+    // the dynamic filter call `super::parse_event` & co. with explicit
+    // `OptionalEntities`.
+    fn parse_event(value: &Value) -> Result<Option<HaEvent>, TransportError> {
+        super::parse_event(value, &OptionalEntities::default())
+    }
+
+    fn parse_state_event(value: &Value) -> Result<Option<HaEvent>, TransportError> {
+        super::parse_state_event(value, &OptionalEntities::default())
+    }
+
+    fn event_is_relevant(event: &HaEvent) -> bool {
+        super::event_is_relevant(event, &OptionalEntities::default())
+    }
+
+    fn dispatch_event(events: &broadcast::Sender<EventEnvelope>, value: &Value) {
+        super::dispatch_event(events, value, &OptionalEntities::default())
+    }
 
     #[test]
     fn auth_and_subscription_messages_follow_the_ha_protocol() {
@@ -1601,6 +1650,70 @@ mod tests {
             "event": {"event_type": "state_changed", "data": {}}
         }))
         .is_err());
+    }
+
+    #[test]
+    fn dynamic_filter_accepts_configured_humidity_entities() {
+        // An overridden HESTIA_CHAMBRE_HUMIDITY_ENTITY must pass the reader
+        // filter even though it is not in the static whitelist.
+        let entities = OptionalEntities {
+            chambre_humidity_entity: Some("sensor.custom_rh".to_owned()),
+            salon_humidity_entity: Some("sensor.thermo_2_humidity".to_owned()),
+            ..OptionalEntities::default()
+        };
+        let state_changed = |entity_id: &str| {
+            json!({
+                "type": "event",
+                "event": {
+                    "event_type": "state_changed",
+                    "data": {
+                        "entity_id": entity_id,
+                        "old_state": null,
+                        "new_state": {
+                            "entity_id": entity_id,
+                            "state": "55.5",
+                            "attributes": {}
+                        }
+                    }
+                }
+            })
+        };
+
+        // Without configuration the custom entity is dropped before decode.
+        assert!(super::parse_state_event(
+            &state_changed("sensor.custom_rh"),
+            &OptionalEntities::default()
+        )
+        .unwrap()
+        .is_none());
+
+        // With the overridden id configured, the event decodes and reaches
+        // the broadcast channel.
+        let event = super::parse_state_event(&state_changed("sensor.custom_rh"), &entities)
+            .unwrap()
+            .expect("configured humidity entity must pass the reader filter");
+        assert_eq!(event.entity_id, "sensor.custom_rh");
+        assert_eq!(event.new_state.as_ref().unwrap().state, "55.5");
+        assert!(super::event_is_relevant(&event, &entities));
+
+        let (sender, mut receiver) = broadcast::channel(8);
+        super::dispatch_event(&sender, &state_changed("sensor.custom_rh"), &entities);
+        assert!(receiver.try_recv().is_ok());
+        super::dispatch_event(
+            &sender,
+            &state_changed("sensor.thermo_2_humidity"),
+            &entities,
+        );
+        assert!(receiver.try_recv().is_ok());
+
+        // Unconfigured entities stay dropped even with options present.
+        super::dispatch_event(&sender, &state_changed("sensor.unrelated_rh"), &entities);
+        assert!(receiver.try_recv().is_err());
+        assert!(
+            super::parse_state_event(&state_changed("light.salon"), &entities)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

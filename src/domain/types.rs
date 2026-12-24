@@ -197,6 +197,29 @@ impl FromStr for VicareMode {
     }
 }
 
+/// Temperature sensor source selected on the bedroom TRV
+/// (`select.thermostat1_sensor`).
+///
+/// * `Internal`: the TRV regulates on its own probe, glued to the radiator.
+/// * `External`: the TRV regulates on the value written to
+///   `number.thermostat1_external_temperature_input` (driven from
+///   `sensor.thermo_1_temperature` by `hestiad`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrvSensor {
+    Internal,
+    External,
+}
+
+impl TrvSensor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Internal => "internal",
+            Self::External => "external",
+        }
+    }
+}
+
 /// Three-level thermal control mode (`HESTIA_THERMAL_CONTROL_MODE`).
 ///
 /// * `Shadow` (default): learning, simulations, preheat tracking and MQTT
@@ -268,6 +291,17 @@ pub enum AbsenceTier {
 impl AbsenceTier {
     pub const fn is_away(self) -> bool {
         matches!(self, Self::MediumAway | Self::LongAway | Self::ForcedAway)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::ShortOuting => "short_outing",
+            Self::MediumAway => "medium_away",
+            Self::LongAway => "long_away",
+            Self::ForcedAway => "forced_away",
+            Self::PreheatingReturn => "preheating_return",
+        }
     }
 }
 
@@ -523,6 +557,8 @@ pub enum CommandAction {
     SetTrvHvacHeat,
     SetWindowDetectionOff,
     SetExternalTemperature(i64),
+    /// Select the TRV temperature sensor (`select.thermostat1_sensor`).
+    SetTrvSensor(TrvSensor),
     SetHelper {
         entity_id: String,
         value: HelperValue,
@@ -549,6 +585,9 @@ pub enum Confirmation {
     CurveSlope,
     TrvTarget(f64),
     ExternalTemperature(i64),
+    /// Confirmed `select.thermostat1_sensor` write; advances the select-write
+    /// cooldown (`trv_sensor_mgr.last_select_write_ms`).
+    TrvSensor(TrvSensor),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -592,6 +631,7 @@ impl Command {
             | CommandAction::SetTrvHvacHeat
             | CommandAction::SetWindowDetectionOff
             | CommandAction::SetExternalTemperature(_)
+            | CommandAction::SetTrvSensor(_)
             | CommandAction::SetHelper { .. }
             | CommandAction::StartTimer { .. }
             | CommandAction::CancelTimer { .. }
@@ -660,5 +700,32 @@ mod tests {
         ] {
             assert_eq!(reading.finite(), None);
         }
+    }
+
+    #[test]
+    fn lot2_map_applies_the_function_to_valid_values_only() {
+        // Valid is mapped (kills the body-replaced-with-default mutant).
+        assert_eq!(
+            SensorReading::Valid(21.0).map(|value| value * 2.0),
+            SensorReading::Valid(42.0)
+        );
+        // Every non-Valid variant passes through unchanged, without calling
+        // the closure.
+        assert_eq!(
+            SensorReading::<f64>::Unavailable.map(|value| value * 2.0),
+            SensorReading::Unavailable
+        );
+        assert_eq!(
+            SensorReading::<f64>::Unknown.map(|value| value * 2.0),
+            SensorReading::Unknown
+        );
+        assert_eq!(
+            SensorReading::<f64>::NullAttribute.map(|value| value * 2.0),
+            SensorReading::NullAttribute
+        );
+        assert_eq!(
+            SensorReading::<f64>::ParseError("bad".to_owned()).map(|value| value * 2.0),
+            SensorReading::ParseError("bad".to_owned())
+        );
     }
 }

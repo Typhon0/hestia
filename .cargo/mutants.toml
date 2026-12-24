@@ -1,0 +1,221 @@
+# cargo-mutants configuration — Lot 2 (mutation testing).
+# Reference: https://mutants.rs/ — scoring, targets and ratchet are documented
+# in docs/mutation-baseline.md; day-to-day usage in docs/operations.md.
+
+# Scope: only the pure domain logic. Its behavior must be pinned by the
+# deterministic unit tests living next to the code; I/O adapters (ha/, store/,
+# runtime/, notify/) are out of mutation scope.
+# NOTE: keep this on a single line — scripts/mutants.sh rewrites it (sed) to
+# build file-scoped configs for `file`/`safety` runs, because cargo-mutants
+# unions CLI --file with this setting instead of intersecting.
+examine_globs = ["src/domain/**/*.rs"]
+
+# Mutated builds must run the same test suite as CI.
+additional_cargo_test_args = ["--all-features"]
+
+# Lower bound (seconds) for the per-mutant test timeout: domain tests are fast,
+# but a cold incremental rebuild on a loaded machine can exceed the auto-set
+# timeout and would wrongly count mutants as "timeout".
+minimum_test_timeout = 20
+
+# Exclusions — deliberately minimal. Each entry carries its justification.
+# Further (equivalent-mutant) exclusions may ONLY be added during triage, each
+# with a written justification reviewed in docs/mutation-baseline.md, capped at
+# <= 5% of total mutants.
+exclude_re = [
+  # Structured log calls carry no domain behavior: mutating them cannot change
+  # a regulation decision, only log output.
+  "tracing::",
+  # Formatting implementations only: Debug/Display produce no domain behavior.
+  "impl .*(Debug|Display) for",
+  # Lot 2 triage (heating.rs:311, was 209 before Lot 3): the `if full && inertia ==
+  # "inertia_blocked_short_cycle"` condition only gates a tracing::warn! log
+  # line (the warn! itself is already excluded via `tracing::`); mutating the
+  # condition changes log output only, never a decision, command or state.
+  # Genuinely equivalent, logging-only mutants. Line-anchored on purpose: if
+  # production lines above 311 ever shift, these mutants reappear as missed
+  # (fail-visible) instead of silently excluding unrelated mutants.
+  'src/domain/heating\.rs:311:(13|24):',
+  # Lot 2 triage (heating.rs:1070, was 918 before Lot 3): `None if demands.frost => VICARE_FLOOR_C`
+  # with the guard mutated to `true` is unreachable. calculate_vicare_target
+  # enters the any_demand branch only when a room demands heat, and with both
+  # targets None a demand is possible only via frost (room_demand) or an
+  # inertia start (which requires a salon target) — so demands.frost is always
+  # true on that arm and the mutated guard never changes behavior.
+  # Genuinely equivalent mutant; the guard->false sibling remains tested.
+  'src/domain/heating\.rs:1070:21: replace match guard demands\.frost with true',
+  # Lot 2 triage (trv.rs:111, was 92 before Lot 4): TrvDecision::empty() builds
+  # exactly the derived Default (every field None/false/empty) — field-for-field
+  # identical, so no test can observe a difference. Genuinely equivalent mutant.
+  'src/domain/trv\.rs:111:9: replace TrvDecision::empty',
+  # Lot 2 triage (trv.rs:504, was 426 before Lot 4): `Some(count) => count > 0`
+  # mutated to `>=` only differs at count == 0, but zone_home == Some(0) forces
+  # is_away() true, which early-returns false before this match is ever
+  # reached. Unreachable difference — genuinely equivalent mutant.
+  'src/domain/trv\.rs:504:30: replace > with >= in is_returning_home',
+  # Lot 2 triage (trv.rs:1196, was 928 before Lot 4): the first `<` of
+  # `now_ms < last || elapsed < ANTICHATTER_MS` mutated to `<=`/`==` never
+  # changes the outcome: at now == last the elapsed disjunct (0 < ANTICHATTER)
+  # already blocks, and for now < last the saturating subtraction yields a
+  # negative elapsed that is still < ANTICHATTER. Genuinely equivalent.
+  'src/domain/trv\.rs:1196:27: replace < with (<=|==) in make_target_command',
+  # Lot 2 triage (trv.rs:1252, was 984 before Lot 4): `now_ms < stored`
+  # mutated to `<=` in track_since only differs at now == stored, where the
+  # reset writes Some(now_ms) == Some(stored) — the identical value.
+  # Genuinely equivalent.
+  'src/domain/trv\.rs:1252:32: replace < with <= in track_since',
+  # Lot 2 triage (trv.rs:1446, was 1178 before Lot 4): same masked-disjunct
+  # structure as trv.rs:1196 for the external-value cooldown
+  # (`now_ms < last_sync || elapsed < EXTERNAL_COOLDOWN_MS`). Genuinely
+  # equivalent mutants.
+  'src/domain/trv\.rs:1446:19: replace < with (<=|==) in external_temperature_command',
+  # Lot 2 triage (trv.rs:1582, was 1314 before Lot 4): same masked-disjunct
+  # structure for the calibration backward-clock guard (`now_ms < since ||
+  # elapsed < CALIBRATION_DELAY_MS`). Genuinely equivalent mutants.
+  'src/domain/trv\.rs:1582:23: replace < with (<=|==) in calibration_alert',
+  # Lot 4 triage (trv.rs:1099): the last two disjuncts of the bypass chain
+  # (`lock_update.force_write`, `exercise_update.force_write`) are redundant —
+  # make_target_command recomputes `force_write` from the same two flags and
+  # skips the whole gate block (observed-target trust, epsilon, anti-chatter)
+  # whenever either holds, so `bypass` is never consulted on those paths.
+  # Mutating the `||` before `exercise_update.force_write` to `&&` changes
+  # `bypass` only when exactly one of the two flags holds — precisely when
+  # `force_write` short-circuits the gate block — so no command, state or
+  # sensor can observe a difference. Genuinely equivalent mutant.
+  # Line-anchored on purpose.
+  'src/domain/trv\.rs:1099:9: replace \|\| with && in build_control',
+  # Lot 2 triage (curve.rs:229): `error.abs() < MIN_SALON_ERROR_C` mutated to
+  # `<=` only differs when |target - salon| == fl(0.8) exactly. The proposal
+  # gate requires target >= 18.5, so salon = target ∓ fl(0.8) >= 17.7 > 16;
+  # every f64 >= 16 is an integer multiple of 2^-48, hence the exact
+  # difference is a multiple of 2^-48. But fl(0.8) = 7205759403792794 * 2^-53
+  # has mantissa == 26 (mod 32), so it is not a multiple of 2^-48, and no
+  # multiple of 2^-48 lies within its round-to-nearest interval (nearest grid
+  # points are 6 and 26 units of 2^-53 away vs a half-interval of 0.5).
+  # The differing input is unreachable — genuinely equivalent mutant.
+  'src/domain/curve\.rs:229:42: replace < with <= in slope_proposal',
+  # Lot 2 triage (curve.rs:240): `error > 0.0` mutated to `>=` only differs at
+  # error == ±0.0 (NaN compares false under both operators, infinities true
+  # under both). But error == ±0.0 is rejected one line earlier by
+  # `!error.is_finite() || error.abs() < MIN_SALON_ERROR_C` (0.0 < 0.8), so
+  # the direction select never observes it — genuinely equivalent mutant.
+  'src/domain/curve\.rs:240:30: replace > with >= in slope_proposal',
+  # Lot 2 triage (telemetry.rs:514): the DHW window filter `end > start`
+  # mutated to `>=` additionally admits zero-length DHW windows (end == start).
+  # Every zero-length window is clipped away in burner_coverage:
+  # clipped_start = max(s, burner_start) >= s >= min(s, burner_end) =
+  # clipped_end, so `clipped_end > clipped_start` is always false and the
+  # window never reaches the coverage lists. No aggregate, sensor or decision
+  # can observe it — genuinely equivalent mutant.
+  'src/domain/telemetry\.rs:514:37: replace > with >= in aggregate_by_paris_date',
+  # Lot 2 triage (mold.rs:85/86): in dew_point_c the guard disjuncts
+  # `!temp_c.is_finite()`, `!room_rh_pct.is_finite()` and `room_rh_pct <= 0.0`
+  # mutated from `||` to `&&` only admit inputs where exactly one condition
+  # holds; every such input still returns None downstream because alpha
+  # becomes NaN or +/-inf (ln of a non-positive or non-finite RH, or
+  # 17.62*T/(243.12+T) with non-finite T) and the later
+  # `17.62 - alpha <= 0.0` check plus the final is_finite() filter reject it.
+  # The mutated guard is weaker, so it can never turn a Some into a None
+  # either — identical return value on every input. Genuinely equivalent.
+  'src/domain/mold\.rs:85:9: replace \|\| with && in dew_point_c',
+  'src/domain/mold\.rs:86:9: replace \|\| with && in dew_point_c',
+  # Lot 2 triage (gas.rs:499): `previous < day_start_ms` mutated to `<=` only
+  # differs at previous == day_start_ms. day_start_ms is today's Paris
+  # midnight, so paris_date(previous) == today != yesterday and the very next
+  # check (`paris_date(previous).as_str() != yesterday`) returns early
+  # regardless — the mutated comparison never changes the outcome on any
+  # input the caller can produce. Genuinely equivalent mutant.
+  'src/domain/gas\.rs:499:27: replace < with <= in mark_cross_midnight_history',
+  # Lot 2 triage (gas.rs:749): `status.stale = age_days > GAZPAR_MAX_AGE_DAYS`
+  # sits inside `if !(1..=GAZPAR_MAX_AGE_DAYS).contains(&age_days)`, so the
+  # line only executes when age_days is outside 1..=3. The only input where
+  # `>` and `>=` differ (age_days == 3) is inside the range and never reaches
+  # the line. Unreachable difference — genuinely equivalent mutant.
+  'src/domain/gas\.rs:749:33: replace > with >= in reconcile_gazpar',
+  # Lot 2 triage (gas.rs:790): `(current - target).abs() > CONVERTER_FACTOR_EPSILON`
+  # mutated to `>=` only differs when |current - target| == fl(0.001) exactly.
+  # target = round_to(factor, 2) > 9.0 and a current within 0.001 of it lies in
+  # the same binade (ulp >= 2^-49); by Sterbenz the subtraction is exact, so
+  # the difference is a multiple of 2^-49. fl(0.001) = 1152921504606847 * 2^-60
+  # has an odd mantissa and is not a multiple of 2^-49 — no f64 pair reaches
+  # the boundary (brute-force verified over factor 9.01..100 and neighbouring
+  # currents). Genuinely equivalent mutant.
+  'src/domain/gas\.rs:790:51: replace > with >= in converter_sync_command',
+  # Lot 2 triage (gas.rs:1057): `kwh > ABSENCE_KWH_THRESHOLD` in the crossing
+  # check only differs at kwh == 20.0, but the function early-returns
+  # `if kwh <= ABSENCE_KWH_THRESHOLD { return None; }` before any crossing
+  # computation — every path reaching the line has kwh > 20.0 strictly.
+  # Unreachable difference — genuinely equivalent mutant.
+  'src/domain/gas\.rs:1057:58: replace > with >= in absence_alert',
+  # Lot 2 triage (gas.rs:1237/1243/1247): these `> 0.0` guards mutated to `>=`
+  # only differ at exactly 0.0, where the admitted arm computes x / 0.0 =
+  # +/-inf or NaN; round_to keeps it non-finite and numeric_sensor publishes
+  # `unknown` — identical to the None arm (no-silent-zeros invariant). The
+  # values feed only those numeric sensors. Genuinely equivalent mutants.
+  'src/domain/gas\.rs:1237:53: replace > with >= in energy_sensors',
+  'src/domain/gas\.rs:1243:53: replace > with >= in energy_sensors',
+  'src/domain/gas\.rs:1247:53: replace > with >= in energy_sensors',
+  # Lot 2 triage (gas.rs:1289): `reconciliation.gazpar_kwh > 0.0` mutated to
+  # `>=` only differs at gazpar_kwh == 0.0, where the percent becomes
+  # (telemetry - 0) / 0 * 100 = +/-inf; finite_format rejects non-finite
+  # values, so the ecart_pourcentage attribute is omitted either way.
+  # Genuinely equivalent mutant.
+  'src/domain/gas\.rs:1289:65: replace > with >= in gazpar_sensors',
+  # Lot 2 triage (gas.rs:1327): `day` is `facts.now_local.day()` — chrono
+  # guarantees day() in 1..=31, so the `day > 0` guard is never false and
+  # `>` vs `>=` never differs (day == 0 is unreachable). Removing the guard
+  # or mutating the operator cannot change any output. Genuinely equivalent
+  # mutants.
+  'src/domain/gas\.rs:1327:32: replace match guard day > 0 with true in month_sensors',
+  'src/domain/gas\.rs:1327:36: replace > with >= in month_sensors',
+  # Lot 2 triage (gas.rs:1453): the m3_today guard `factor > 8.0` — factor
+  # comes from effective_converter_factor, whose three sources all filter
+  # `is_finite() && > 8.0`, so Some(factor) always has factor > 8.0: the guard
+  # never rejects, and `>=` would only differ at factor == 8.0, which is
+  # unreachable through that chain. Genuinely equivalent mutants.
+  'src/domain/gas\.rs:1453:38: replace match guard factor > 8\.0 with true in compatibility_sensors',
+  'src/domain/gas\.rs:1453:45: replace > with >= in compatibility_sensors',
+  # Lot 2 triage (gas.rs:1467): the share_dhw guard `heat + dhw > 0.0` mutated
+  # to `>=` only differs at sum == 0.0, where share_dhw = dhw / 0 * 100 =
+  # +/-inf or NaN and share_heating = 100 - that stays non-finite, so
+  # numeric_sensor publishes `unknown` — identical to the None arm.
+  # Genuinely equivalent mutant.
+  'src/domain/gas\.rs:1467:47: replace > with >= in compatibility_sensors',
+  # Lot 2 triage (thermal.rs:505): `theta[0] - theta[1] * t` mutated to `+`
+  # inside `CURVE_CHECK.iter().any(|t| ... <= 0.0)` never changes the
+  # predicate: CURVE_CHECK is exactly symmetric ([-20.0, 20.0]), so negating
+  # the sign of the c*t term only permutes the two check points —
+  # {h - c*(-20), h - c*(20)} == {h + c*(-20), h + c*(20)} as f64 expressions
+  # (IEEE negation is exact), and `any` is order-independent. The symmetry
+  # itself is pinned by solve_drops_the_curve_parameter_when_the_check_fails_
+  # at_minus_twenty (which kills the CURVE_CHECK minus-sign mutant line 75).
+  # Line-anchored on purpose: if CURVE_CHECK ever becomes asymmetric, this
+  # mutant reappears as missed instead of being silently excluded.
+  'src/domain/thermal\.rs:505:60: replace - with \+ in ThermalFit::solve',
+  # Lot 2 triage (thermal.rs:527): `variance > 0.0` mutated to `>=` in the
+  # t-statistic guard only differs at variance == ±0.0. Reaching that line
+  # requires theta[3] > 0.0 (the line-512 guard drops s otherwise) and
+  # a44 >= SUN_MIN > 0, which implies weight > 0; variance == 0 then means
+  # sigma == 0, and the mutated guard evaluates `theta[3] < SUN_T_MIN *
+  # sqrt(0) = 0`, which is false because theta[3] > 0 — same no-drop outcome.
+  # NaN variance compares false under both operators. Genuinely equivalent.
+  'src/domain/thermal\.rs:527:29: replace > with >= in ThermalFit::solve',
+  # Lot 2 triage (thermal.rs:594): the pivot-search range `(col + 1)..4`
+  # mutated to `(col * 1)..4` = `col..4` only adds row == col to the search,
+  # whose comparison `m[col][col].abs() > m[pivot][col].abs()` with
+  # pivot == col is always false (strict inequality: x > x is false, NaN > x
+  # is false), so the selected pivot never changes. Verified bit-identical on
+  # 3000 random matrices. The `+`->`-` sibling stays tested (usize underflow
+  # at col == 0 panics). Genuinely equivalent mutant.
+  'src/domain/thermal\.rs:594:25: replace \+ with \* in gauss_solve',
+  # Lot 2 triage (thermal.rs:618): the back-substitution range `(col + 1)..4`
+  # mutated to `col..4` adds iteration k == col, which subtracts
+  # m[col][col] * x[col] with x[col] still +0.0 (fresh [0.0; 4], reverse
+  # order). Every caller passes ridge-augmented normal-equation matrices whose
+  # diagonal is strictly positive (sums of squares + RIDGE), so the product is
+  # +0.0 and `sum - +0.0 == sum` bit-identically (even for sum == -0.0).
+  # Only a negative-diagonal matrix fed directly to gauss_solve could
+  # distinguish, which no caller or test produces. Verified bit-identical on
+  # 3000 random SPD matrices. Genuinely equivalent mutant.
+  'src/domain/thermal\.rs:618:23: replace \+ with \* in gauss_solve',
+]

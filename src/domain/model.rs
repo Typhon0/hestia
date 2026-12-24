@@ -1,4 +1,6 @@
+use super::mold;
 use super::thermal::ThermalState;
+use super::trv::{TrvExerciseState, TrvSensorManagerState};
 use super::types::{
     BinaryInterval, Command, Confirmation, DailyEnergy, EcsState, GazparDay, HourlyForecastPoint,
     SensorReading, TempSample, ThermalControlMode, ValveLockState, VicareMode,
@@ -38,6 +40,8 @@ pub struct WorldSnapshot {
 
     pub bedroom_temperature: SensorReading<f64>,
     pub salon_temperature: SensorReading<f64>,
+    pub bedroom_humidity: SensorReading<f64>,
+    pub salon_humidity: SensorReading<f64>,
     pub bedroom_battery: SensorReading<f64>,
     pub salon_battery: SensorReading<f64>,
     pub trv_temperature: SensorReading<f64>,
@@ -158,6 +162,26 @@ pub struct DomainConfig {
     /// Optional `(latitude, longitude)` for NOAA solar elevation in
     /// multi-hour simulations.
     pub location: Option<(f64, f64)>,
+    /// Whether a chambre humidity entity is configured (drives the DIN 4108-2
+    /// mold domain for that room; `false` skips it completely).
+    pub chambre_humidity_configured: bool,
+    /// Whether a salon humidity entity is configured.
+    pub salon_humidity_configured: bool,
+    /// Chambre surface thermal resistance factor `f_Rsi` for the mold model.
+    pub chambre_mold_f_rsi: f64,
+    /// Salon surface thermal resistance factor `f_Rsi` for the mold model.
+    pub salon_mold_f_rsi: f64,
+    /// Force the bedroom TRV onto the external temperature sensor
+    /// (`HESTIA_TRV_FORCE_EXTERNAL`): the sensor manager may then write
+    /// `select.thermostat1_sensor` (priming, fallback, recovery).
+    pub trv_force_external: bool,
+    /// Periodic refresh of `number.thermostat1_external_temperature_input`,
+    /// in minutes (`HESTIA_TRV_EXTERNAL_REFRESH_MIN`); `0` disables it.
+    pub trv_external_refresh_min: u32,
+    /// Weekly TRV valve exercise (`HESTIA_TRV_EXERCISE_ENABLED`): Sunday
+    /// 12:00-20:00 Europe/Paris, at most once per 7 days, non-blocking
+    /// `5 °C → 20 s → 25 °C → 60 s → normal target` sequence.
+    pub trv_exercise_enabled: bool,
 }
 
 impl Default for DomainConfig {
@@ -170,6 +194,13 @@ impl Default for DomainConfig {
             weather_entity_configured: false,
             chambre_stop_time: None,
             location: None,
+            chambre_humidity_configured: false,
+            salon_humidity_configured: false,
+            chambre_mold_f_rsi: mold::DEFAULT_F_RSI,
+            salon_mold_f_rsi: mold::DEFAULT_F_RSI,
+            trv_force_external: false,
+            trv_external_refresh_min: 30,
+            trv_exercise_enabled: false,
         }
     }
 }
@@ -237,6 +268,23 @@ pub struct EngineState {
     /// Self-learned thermal models and preheat trackers (recursive/online).
     #[serde(default)]
     pub thermal: ThermalState,
+    /// DIN 4108-2 mold risk monitoring state (no `f64` stored; legacy
+    /// `kv_state` payloads without this key deserialize to defaults).
+    #[serde(default)]
+    pub mold: mold::MoldState,
+    /// TRV external-sensor manager state (Lot 1: priming, fallback,
+    /// recovery of `select.thermostat1_sensor`). Integers/bools only, so
+    /// `validate_finite` needs no change; legacy payloads without this key
+    /// deserialize to defaults.
+    #[serde(default)]
+    pub trv_sensor_mgr: TrvSensorManagerState,
+    /// Lot 4 weekly valve exercise state (non-blocking `resume_at_ms`
+    /// sequence `5 °C → 20 s → 25 °C → 60 s → normal target`). Integers and
+    /// enums only, so `validate_finite` needs no change; legacy payloads
+    /// without this key deserialize to defaults and a restart mid-sequence
+    /// resumes at the persisted `resume_at_ms`.
+    #[serde(default)]
+    pub trv_exercise: TrvExerciseState,
     /// Commanded heating-mode start timestamps (Lot 3 short-cycle brake).
     /// Populated only on commanded `false -> true` transitions, never on
     /// `Unknown -> Valid(true)` at boot or HA reconnect.
@@ -330,6 +378,9 @@ impl Default for EngineState {
             aeration_last_detection_ms: None,
             temp_samples: Vec::new(),
             thermal: ThermalState::default(),
+            mold: mold::MoldState::default(),
+            trv_sensor_mgr: TrvSensorManagerState::default(),
+            trv_exercise: TrvExerciseState::default(),
             heating_mode_start_times_ms: Vec::new(),
             preheat_latched_return_ms: None,
             preheat_trv_latched_return_ms: None,
@@ -450,6 +501,11 @@ impl EngineState {
             Some(Confirmation::ExternalTemperature(value)) => {
                 self.trv_last_external_sync_ms = Some(now_ms);
                 self.trv_last_external_value = Some(value);
+            }
+            Some(Confirmation::TrvSensor(_)) => {
+                // Both directions (internal <-> external) share one anti-
+                // chatter cooldown on select writes.
+                self.trv_sensor_mgr.last_select_write_ms = Some(now_ms);
             }
             None => {}
         }
@@ -587,6 +643,89 @@ mod tests {
     }
 
     #[test]
+    fn legacy_engine_state_json_without_mold_deserializes_cleanly() {
+        // A pre-mold payload has no `mold` key at all: the field defaults
+        // instead of failing the whole `kv_state` load.
+        let legacy = r#"{"salon_demand": true, "binary_intervals": []}"#;
+        let state: EngineState = serde_json::from_str(legacy).expect("legacy JSON must load");
+        assert!(state.salon_demand);
+        assert_eq!(state.mold, mold::MoldState::default());
+        // Roundtrip preserves a populated mold state.
+        let mut state = EngineState::default();
+        state.mold.chambre.active = true;
+        state.mold.chambre.last_alert_ms = Some(1_700_000_000_000);
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: EngineState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.mold, state.mold);
+    }
+
+    #[test]
+    fn legacy_engine_state_json_without_trv_sensor_mgr_deserializes_cleanly() {
+        // A pre-Lot-1 payload has no `trv_sensor_mgr` key: the field defaults
+        // instead of failing the whole `kv_state` load.
+        let legacy = r#"{"salon_demand": true, "binary_intervals": []}"#;
+        let state: EngineState = serde_json::from_str(legacy).expect("legacy JSON must load");
+        assert_eq!(state.trv_sensor_mgr, TrvSensorManagerState::default());
+        // Roundtrip preserves a populated manager state.
+        let mut state = EngineState::default();
+        state.trv_sensor_mgr.bedroom_valid_since_ms = Some(1_700_000_000_000);
+        state.trv_sensor_mgr.fallback_active = true;
+        state.trv_sensor_mgr.last_select_write_ms = Some(1_700_000_100_000);
+        state.trv_sensor_mgr.last_fallback_alert_ms = Some(1_700_000_200_000);
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: EngineState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.trv_sensor_mgr, state.trv_sensor_mgr);
+    }
+
+    #[test]
+    fn legacy_engine_state_json_without_trv_exercise_deserializes_cleanly() {
+        // A pre-Lot-4 payload has no `trv_exercise` key: the field defaults
+        // instead of failing the whole `kv_state` load.
+        let legacy = r#"{"salon_demand": true, "binary_intervals": []}"#;
+        let state: EngineState = serde_json::from_str(legacy).expect("legacy JSON must load");
+        assert_eq!(state.trv_exercise, TrvExerciseState::default());
+        assert!(!state.trv_exercise.active());
+        // Roundtrip preserves a mid-sequence exercise state (restart
+        // persistence: the persisted `resume_at_ms` drives the resume).
+        let mut state = EngineState::default();
+        state.trv_exercise.phase = crate::domain::trv::TrvExercisePhase::Closing {
+            resume_at_ms: 1_700_000_020_000,
+        };
+        state.trv_exercise.last_done_ms = Some(1_700_000_000_000);
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: EngineState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.trv_exercise, state.trv_exercise);
+        assert!(restored.trv_exercise.active());
+    }
+
+    #[test]
+    fn confirm_trv_sensor_updates_the_select_write_cooldown() {
+        use crate::domain::types::{CommandAction, ControlDomain, TrvSensor};
+        let now_ms = 1_700_000_000_000;
+        let mut state = EngineState::default();
+        let external = Command::new(
+            ControlDomain::Trv,
+            CommandAction::SetTrvSensor(TrvSensor::External),
+            "test",
+        )
+        .with_confirmation(Confirmation::TrvSensor(TrvSensor::External));
+        state.confirm(&external, now_ms);
+        assert_eq!(state.trv_sensor_mgr.last_select_write_ms, Some(now_ms));
+        // Both directions share the same anti-chatter cooldown.
+        let internal = Command::new(
+            ControlDomain::Trv,
+            CommandAction::SetTrvSensor(TrvSensor::Internal),
+            "test",
+        )
+        .with_confirmation(Confirmation::TrvSensor(TrvSensor::Internal));
+        state.confirm(&internal, now_ms + 1_000);
+        assert_eq!(
+            state.trv_sensor_mgr.last_select_write_ms,
+            Some(now_ms + 1_000)
+        );
+    }
+
+    #[test]
     fn engine_state_roundtrip_preserves_thermal_state() {
         let mut state = EngineState::default();
         state.thermal.salon.heat_windows = 9.5;
@@ -697,5 +836,142 @@ mod tests {
         assert_eq!(state.heating_mode_starts_last_hour(now_ms), 3);
         assert_eq!(state.heating_mode_starts_last_hour(now_ms + 60_001), 2);
         assert_eq!(state.heating_mode_starts_last_hour(now_ms + 3_600_001), 0);
+    }
+
+    #[test]
+    fn both_room_sensors_lost_requires_both_rooms_invalid() {
+        // Both valid -> false.
+        let snapshot = WorldSnapshot {
+            bedroom_temperature: SensorReading::Valid(19.0),
+            salon_temperature: SensorReading::Valid(18.0),
+            ..WorldSnapshot::default()
+        };
+        assert!(!snapshot.both_room_sensors_lost());
+        // Exactly one invalid -> false (kills `&&` -> `||` and each deleted `!`).
+        let snapshot = WorldSnapshot {
+            bedroom_temperature: SensorReading::Unknown,
+            salon_temperature: SensorReading::Valid(18.0),
+            ..WorldSnapshot::default()
+        };
+        assert!(!snapshot.both_room_sensors_lost());
+        let snapshot = WorldSnapshot {
+            bedroom_temperature: SensorReading::Valid(19.0),
+            salon_temperature: SensorReading::Unavailable,
+            ..WorldSnapshot::default()
+        };
+        assert!(!snapshot.both_room_sensors_lost());
+        // Both invalid -> true (kills the return-value swaps).
+        let snapshot = WorldSnapshot {
+            bedroom_temperature: SensorReading::Unknown,
+            salon_temperature: SensorReading::ParseError("bad".to_owned()),
+            ..WorldSnapshot::default()
+        };
+        assert!(snapshot.both_room_sensors_lost());
+    }
+
+    #[test]
+    fn any_frost_risk_boundary_is_strictly_below_eight_degrees() {
+        // Exactly 8.0 on either sensor is NOT a frost risk (`<` is strict).
+        let snapshot = WorldSnapshot {
+            bedroom_temperature: SensorReading::Valid(8.0),
+            ..WorldSnapshot::default()
+        };
+        assert!(!snapshot.any_frost_risk());
+        let snapshot = WorldSnapshot {
+            salon_temperature: SensorReading::Valid(8.0),
+            ..WorldSnapshot::default()
+        };
+        assert!(!snapshot.any_frost_risk());
+        // Just below 8.0 on either sensor -> true.
+        let snapshot = WorldSnapshot {
+            bedroom_temperature: SensorReading::Valid(7.999),
+            ..WorldSnapshot::default()
+        };
+        assert!(snapshot.any_frost_risk());
+        let snapshot = WorldSnapshot {
+            bedroom_temperature: SensorReading::Valid(20.0),
+            salon_temperature: SensorReading::Valid(0.0),
+            ..WorldSnapshot::default()
+        };
+        assert!(snapshot.any_frost_risk());
+        // No valid sensor at all -> false.
+        assert!(!WorldSnapshot::default().any_frost_risk());
+    }
+
+    #[test]
+    fn observe_ha_transitions_imports_every_observed_value() {
+        let now_ms = 1_700_000_000_000;
+        let mut state = EngineState::default();
+        let snapshot = WorldSnapshot {
+            vicare_last_mode_change_ms: SensorReading::Valid(now_ms - 5_000),
+            trv_last_set_ms: SensorReading::Valid(now_ms - 4_000),
+            curve_last_shift_change_ms: SensorReading::Valid(now_ms - 3_000),
+            curve_last_slope_change_ms: SensorReading::Valid(now_ms - 2_000),
+            vicare_temperature: SensorReading::Valid(19.5),
+            trv_temperature: SensorReading::Valid(18.5),
+            vicare_mode: SensorReading::Valid(VicareMode::Dhw),
+            trv_external_input: SensorReading::Valid(17.6),
+            ..WorldSnapshot::default()
+        };
+        state.observe_ha_transitions(&snapshot);
+        assert_eq!(state.vicare_last_mode_change_ms, Some(now_ms - 5_000));
+        assert_eq!(state.trv_last_set_ms, Some(now_ms - 4_000));
+        assert_eq!(state.curve_last_shift_change_ms, Some(now_ms - 3_000));
+        assert_eq!(state.curve_last_slope_change_ms, Some(now_ms - 2_000));
+        assert_eq!(state.vicare_last_target_c, Some(19.5));
+        assert_eq!(state.trv_last_target_c, Some(18.5));
+        assert_eq!(state.last_vicare_mode, Some(VicareMode::Dhw));
+        assert_eq!(state.trv_last_external_value, Some(18));
+    }
+
+    #[test]
+    fn observe_ha_transitions_seeds_house_empty_only_on_zero_zone_home() {
+        let now_ms = 1_700_000_000_000;
+        // zone_home == 0 with no prior state: house_empty_since_ms is imported.
+        let mut state = EngineState::default();
+        let snapshot = WorldSnapshot {
+            zone_home: SensorReading::Valid(0),
+            house_empty_since_ms: SensorReading::Valid(now_ms - 60_000),
+            ..WorldSnapshot::default()
+        };
+        state.observe_ha_transitions(&snapshot);
+        assert_eq!(state.house_empty_since_ms, Some(now_ms - 60_000));
+        // zone_home != 0: nothing is imported (kills `==` -> `!=`).
+        let mut state = EngineState::default();
+        let snapshot = WorldSnapshot {
+            zone_home: SensorReading::Valid(2),
+            house_empty_since_ms: SensorReading::Valid(now_ms - 60_000),
+            ..WorldSnapshot::default()
+        };
+        state.observe_ha_transitions(&snapshot);
+        assert_eq!(state.house_empty_since_ms, None);
+        // Prior state blocks the import even at zone_home == 0.
+        let mut state = EngineState {
+            house_empty_since_ms: Some(now_ms - 120_000),
+            ..EngineState::default()
+        };
+        let snapshot = WorldSnapshot {
+            zone_home: SensorReading::Valid(0),
+            house_empty_since_ms: SensorReading::Valid(now_ms - 60_000),
+            ..WorldSnapshot::default()
+        };
+        state.observe_ha_transitions(&snapshot);
+        assert_eq!(state.house_empty_since_ms, Some(now_ms - 120_000));
+    }
+
+    #[test]
+    fn observe_cooldown_takes_the_max_of_cached_and_observed() {
+        // Empty slot -> observed value.
+        let mut slot = None;
+        observe_cooldown(&mut slot, 1_000);
+        assert_eq!(slot, Some(1_000));
+        // Cached newer than observed: keeps the cached value.
+        let mut slot = Some(5_000);
+        observe_cooldown(&mut slot, 3_000);
+        assert_eq!(slot, Some(5_000));
+        // Observed newer than cached: takes the observed value.
+        let mut slot = Some(3_000);
+        observe_cooldown(&mut slot, 5_000);
+        assert_eq!(slot, Some(5_000));
     }
 }

@@ -1880,8 +1880,9 @@ fn salon_signal(snapshot: &WorldSnapshot, aeration_salon_active: bool) -> (Optio
 
 /// Chambre heating signal `u` and disturbance flag, including the TRV logic.
 ///
-/// * Missing `heating_active`/`dhw`, DHW charging, aeration, or a valve lock
-///   state other than `Normal` → disturbed.
+/// * Missing `heating_active`/`dhw`, DHW charging, aeration, a valve lock
+///   state other than `Normal`, or an active Lot 4 weekly valve exercise
+///   → disturbed.
 /// * Missing TRV target or HVAC state → disturbed.
 /// * `trv_temp < 24.0` or HVAC state `off` → valve closed, `u = 0.0`.
 /// * TRV calling: measured temperature (bedroom sensor in `external` mode,
@@ -1892,13 +1893,18 @@ fn chambre_signal(
     snapshot: &WorldSnapshot,
     valve_lock: &ValveLockState,
     aeration_chambre_active: bool,
+    trv_exercising: bool,
 ) -> (Option<f64>, bool) {
     let heating_active = snapshot.heating_active();
     let dhw = snapshot.dhw_charging.valid().copied();
     let (Some(active), Some(dhw)) = (heating_active, dhw) else {
         return (None, true);
     };
-    if dhw || aeration_chambre_active || !matches!(valve_lock, ValveLockState::Normal) {
+    if dhw
+        || aeration_chambre_active
+        || trv_exercising
+        || !matches!(valve_lock, ValveLockState::Normal)
+    {
         return (None, true);
     }
     let (Some(trv_temp), Some(trv_state)) = (
@@ -2213,8 +2219,18 @@ pub fn evaluate(
             disturbed: salon_disturbed || weather_disturbed,
         },
     );
-    let (chambre_u, chambre_disturbed) =
-        chambre_signal(snapshot, &state.valve_lock, aeration.chambre_active);
+    // Lot 4: while the weekly valve exercise drives the chambre TRV, the
+    // heating signal is not the regulation signal — mark the observation
+    // disturbed so the 5 °C / 25 °C steps never pollute the learned
+    // `u_chambre` (the trv pass runs earlier in the engine pass, so the
+    // phase is already up to date for this tick).
+    let trv_exercising = state.trv_exercise.active();
+    let (chambre_u, chambre_disturbed) = chambre_signal(
+        snapshot,
+        &state.valve_lock,
+        aeration.chambre_active,
+        trv_exercising,
+    );
     state.thermal.chambre.observe(
         now_ms,
         RoomObservation {
@@ -2938,27 +2954,27 @@ mod tests {
         let mut snap = base_snapshot();
         snap.trv_temperature = valid(20.0);
         assert_eq!(
-            chambre_signal(&snap, &ValveLockState::Normal, false),
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
             (Some(0.0), false)
         );
         // HVAC state off: valve closed even with a high target.
         let mut snap = base_snapshot();
         snap.trv_hvac_state = valid("off".to_owned());
         assert_eq!(
-            chambre_signal(&snap, &ValveLockState::Normal, false),
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
             (Some(0.0), false)
         );
         // Calling and measured well below target: u = 1 while heating.
         let snap = base_snapshot();
         assert_eq!(
-            chambre_signal(&snap, &ValveLockState::Normal, false),
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
             (Some(1.0), false)
         );
         // Calling but the boiler is off: u = 0.
         let mut snap = base_snapshot();
         snap.vicare_mode = valid(crate::domain::types::VicareMode::ForcedReduced);
         assert_eq!(
-            chambre_signal(&snap, &ValveLockState::Normal, false),
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
             (Some(0.0), false)
         );
         // Partial proportional modulation (measured within 0.5 °C of the
@@ -2966,27 +2982,27 @@ mod tests {
         let mut snap = base_snapshot();
         snap.trv_current_temperature = valid(24.8);
         assert_eq!(
-            chambre_signal(&snap, &ValveLockState::Normal, false),
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
             (None, true)
         );
         // Missing TRV data: disturbed.
         let mut snap = base_snapshot();
         snap.trv_temperature = SensorReading::Unknown;
         assert_eq!(
-            chambre_signal(&snap, &ValveLockState::Normal, false),
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
             (None, true)
         );
         let mut snap = base_snapshot();
         snap.trv_hvac_state = SensorReading::Unknown;
         assert_eq!(
-            chambre_signal(&snap, &ValveLockState::Normal, false),
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
             (None, true)
         );
         // Missing measured temperature: disturbed.
         let mut snap = base_snapshot();
         snap.trv_current_temperature = SensorReading::Unknown;
         assert_eq!(
-            chambre_signal(&snap, &ValveLockState::Normal, false),
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
             (None, true)
         );
         // External sensor mode reads the bedroom temperature instead.
@@ -2995,7 +3011,7 @@ mod tests {
         snap.bedroom_temperature = valid(23.0);
         snap.trv_current_temperature = SensorReading::Unknown;
         assert_eq!(
-            chambre_signal(&snap, &ValveLockState::Normal, false),
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
             (Some(1.0), false)
         );
         // Valve lock other than Normal: disturbed.
@@ -3004,13 +3020,88 @@ mod tests {
             locked_at_ms: 1,
             reason: "test".to_owned(),
         };
-        assert_eq!(chambre_signal(&snap, &locked, false), (None, true));
+        assert_eq!(chambre_signal(&snap, &locked, false, false), (None, true));
         // Aeration: disturbed.
         let snap = base_snapshot();
         assert_eq!(
-            chambre_signal(&snap, &ValveLockState::Normal, true),
+            chambre_signal(&snap, &ValveLockState::Normal, true, false),
             (None, true)
         );
+    }
+
+    #[test]
+    fn chambre_signal_marks_the_weekly_valve_exercise_disturbed() {
+        // Unit level: an active Lot 4 exercise disturbs the signal whatever
+        // the TRV readings say — the valve is driven by the exercise
+        // sequence, not by the heating demand.
+        let snap = base_snapshot();
+        assert_eq!(
+            chambre_signal(&snap, &ValveLockState::Normal, false, true),
+            (None, true)
+        );
+        // Same snapshot without the exercise stays clean.
+        assert_eq!(
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
+            (Some(1.0), false)
+        );
+        // The exercise disturb flag is independent from the valve lock:
+        // exercising with a non-Normal lock is disturbed too (pins the
+        // `trv_exercising` disjunct of the disturbed condition).
+        let locked = ValveLockState::Locked {
+            locked_at_ms: 1,
+            reason: "test".to_owned(),
+        };
+        assert_eq!(chambre_signal(&snap, &locked, false, true), (None, true));
+
+        // Evaluate level: while `trv_exercise.phase != Idle`, the chambre
+        // observation is recorded as not clean, so the in-progress window is
+        // dropped and never ingested into the learned model.
+        let config = DomainConfig::default();
+        let heating = heating_decision();
+        let aeration = AerationDecision {
+            chambre_active: false,
+            salon_active: false,
+            ..AerationDecision::default()
+        };
+        let mut state = EngineState::default();
+        state.trv_exercise.phase = crate::domain::trv::TrvExercisePhase::Opening {
+            resume_at_ms: START_MS + 60_000,
+        };
+        let snap = base_snapshot();
+        let context = build_context(&snap, &state, START_MS, &config);
+        let _ = evaluate(
+            &snap, &mut state, START_MS, &config, &heating, &aeration, &context,
+        );
+        let last = state
+            .thermal
+            .chambre
+            .last_obs
+            .expect("the chambre observation must be recorded");
+        assert!(!last.clean, "exercise active => disturbed observation");
+        assert_eq!(last.u, None, "exercise active => unknown u signal");
+        assert!(
+            state.thermal.chambre.window.start_ms.is_none(),
+            "a disturbed observation never starts a learning window"
+        );
+
+        // Back to Idle: the same snapshot is clean again.
+        state.trv_exercise.phase = crate::domain::trv::TrvExercisePhase::Idle;
+        let context = build_context(&snap, &state, START_MS + 60_000, &config);
+        let _ = evaluate(
+            &snap,
+            &mut state,
+            START_MS + 60_000,
+            &config,
+            &heating,
+            &aeration,
+            &context,
+        );
+        let last = state
+            .thermal
+            .chambre
+            .last_obs
+            .expect("the chambre observation must be recorded");
+        assert!(last.clean, "exercise idle => clean observation");
     }
 
     // --- Weather missing vs temporary outage -----------------------------------
@@ -3912,6 +4003,8 @@ mod tests {
             sensors: Vec::new(),
             // Fresh unlearned state: the heating pass would compute this.
             inertia_decision: Some("not_learned"),
+            reason: crate::domain::heating::HeatingReason::Unknown,
+            blocked_until_ms: None,
         }
     }
 
@@ -4204,5 +4297,2970 @@ mod tests {
                 .and_then(|v| v.as_bool()),
             Some(false)
         );
+    }
+    // PART 1 — blocks A-D: solar pins, q_after, ThermalFit direct, integrate_q/reanchor_q
+
+    // --- Lot 2 triage (batch 5): targeted pins for surviving mutants --------
+
+    /// Absolute/relative tolerance assert for pinned f64 values.
+    fn assert_close(got: f64, expected: f64) {
+        assert!(
+            (got - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+            "got {got:e} expected {expected:e}"
+        );
+    }
+
+    /// Hard-coded forgetting factor (0.5^(1/672)); NOT the private constant.
+    const F_LITERAL: f64 = 0.9989690627626235;
+
+    #[test]
+    fn forget_factor_matches_the_locked_half_life_math() {
+        // 14 days * 24 h * 60 min / 30 min = 672 windows per half-life.
+        assert_close(forget_factor(), F_LITERAL);
+        assert_close(1.0 - forget_factor(), 0.0010309372373764614);
+    }
+
+    #[test]
+    fn condition_cover_trims_and_folds_case() {
+        assert_eq!(condition_cover(" sunny "), Some(0.1));
+        assert_eq!(condition_cover("\tCloudy\n"), Some(0.9));
+        assert_eq!(condition_cover("PARTLYCLOUDY"), Some(0.5));
+        assert_eq!(condition_cover("  "), None);
+    }
+
+    #[test]
+    fn sun_signal_boundaries_and_exact_pins() {
+        // Elevation exactly 0 is night even with no cover information.
+        assert_eq!(sun_signal(0.0, None, None), Some(0.0));
+        assert_eq!(sun_signal(0.0, Some(f64::NAN), None), Some(0.0));
+        // A non-finite cloud coverage falls back to the condition table.
+        assert_eq!(
+            sun_signal(30.0, Some(f64::NAN), Some("cloudy")),
+            Some(0.23790677194631024)
+        );
+        // sin is clamped at 0 for elevations past 180 degrees.
+        assert_eq!(sun_signal(200.0, Some(50.0), None), Some(0.0));
+        // Exact pins (kill arithmetic mutants inside the formula).
+        assert_close(
+            sun_signal(30.0, Some(50.0), None).unwrap(),
+            0.46447539297241247,
+        );
+        assert_close(
+            sun_signal(45.0, Some(0.0), None).unwrap(),
+            0.7071067811865475,
+        );
+        assert_close(
+            sun_signal(10.0, Some(20.0), None).unwrap(),
+            0.17310086754673884,
+        );
+        assert_close(
+            sun_signal(30.0, None, Some("cloudy")).unwrap(),
+            0.23790677194631024,
+        );
+    }
+
+    #[test]
+    fn cloud_factor_and_cover_fraction_exact_pins() {
+        assert_close(cloud_factor(0.5), 0.928950785944825);
+        assert_close(cloud_factor(0.3), 0.9874895327760099);
+        assert_close(cloud_factor(0.9), 0.47581354389262054);
+        assert_close(cover_fraction(37.0), 0.37);
+    }
+
+    #[test]
+    fn noaa_elevation_exact_pins() {
+        let t1 = chrono::DateTime::parse_from_rfc3339("2026-03-20T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let t2 = chrono::DateTime::parse_from_rfc3339("2026-01-15T11:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let t3 = chrono::DateTime::parse_from_rfc3339("2026-07-15T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_close(noaa_elevation_deg(t1, 0.0, 0.0), 87.90757572643605);
+        assert_close(noaa_elevation_deg(t1, 49.0, 6.0), 40.42104502456184);
+        assert_close(noaa_elevation_deg(t2, 49.0, 6.0), 19.01862226164714);
+        assert_close(noaa_elevation_deg(t3, 49.0, 6.0), 62.424628804789826);
+        assert_close(noaa_elevation_deg(t2, -33.9, 151.2), -19.59029259678435);
+    }
+
+    #[test]
+    fn solar_signal_elevation_zero_is_night_not_outage() {
+        // Elevation exactly 0.0: night branch, never disturbed, even when the
+        // weather reading is unavailable (a `<` mutant would fall through to
+        // the outage branch and report disturbed).
+        let mut snap = base_snapshot();
+        snap.sun_elevation_deg = valid(0.0);
+        snap.weather_condition = SensorReading::Unavailable;
+        snap.weather_cloud_coverage = SensorReading::Unavailable;
+        assert_eq!(solar_signal(&snap, &weather_config()), (0.0, false));
+    }
+
+    #[test]
+    fn q_after_exact_pins_and_guards() {
+        // Exact pins kill formula mutants (q_avg was previously only bounded).
+        let (e, a) = q_after(0.0, 1.0, 10.0, 30.0, 90.0);
+        assert_close(e, 0.28346868942621073);
+        assert_close(a, 0.1495939317213678);
+        let (e, a) = q_after(1.0, 0.0, 10.0, 30.0, 90.0);
+        assert_close(e, 0.8948393168143698);
+        assert_close(a, 0.9464461486706719);
+        let (e, a) = q_after(0.2, 0.8, 7.0, 45.0, 90.0);
+        assert_close(e, 0.2864362859526408);
+        assert_close(a, 0.24433816173302292);
+        // Guard mutants: non-positive or NaN minutes return (q, q) unchanged.
+        assert_eq!(q_after(0.3, 1.0, -5.0, 30.0, 90.0), (0.3, 0.3));
+        assert_eq!(q_after(0.3, 1.0, f64::NAN, 30.0, 90.0), (0.3, 0.3));
+        // NaN command: guarded, never NaN propagation.
+        assert_eq!(q_after(0.3, f64::NAN, 5.0, 30.0, 90.0), (0.3, 0.3));
+        // NaN time constant: instant follow, never NaN.
+        assert_eq!(q_after(0.3, 1.0, 5.0, f64::NAN, 90.0), (1.0, 1.0));
+        assert_eq!(q_after(0.3, 0.0, 5.0, 30.0, f64::NAN), (0.0, 0.0));
+    }
+
+    #[test]
+    fn huber_weight_exact_pins() {
+        assert_close(ThermalFit::huber_weight(10.0), 0.25);
+        assert_close(ThermalFit::huber_weight(-10.0), 0.25);
+        assert_close(ThermalFit::huber_weight(5.0), 0.5);
+        assert_eq!(ThermalFit::huber_weight(2.5), 1.0);
+        assert_eq!(ThermalFit::huber_weight(0.0), 1.0);
+        assert!(ThermalFit::huber_weight(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn thermal_fit_add_accumulates_and_decays_exactly() {
+        let mut fit = ThermalFit::new(30.0, 30.0);
+        // First ingestion on a fresh fit: the decay is a no-op.
+        fit.add([1.0, 2.0, 3.0, 4.0], 5.0, 0.5, 2.0);
+        assert_eq!(fit.a11, 0.5);
+        assert_eq!(fit.a12, 1.0);
+        assert_eq!(fit.a13, 1.5);
+        assert_eq!(fit.a14, 2.0);
+        assert_eq!(fit.a22, 2.0);
+        assert_eq!(fit.a23, 3.0);
+        assert_eq!(fit.a24, 4.0);
+        assert_eq!(fit.a33, 4.5);
+        assert_eq!(fit.a34, 6.0);
+        assert_eq!(fit.a44, 8.0);
+        assert_eq!(fit.b1, 2.5);
+        assert_eq!(fit.b2, 5.0);
+        assert_eq!(fit.b3, 7.5);
+        assert_eq!(fit.b4, 10.0);
+        assert_eq!(fit.error, 1.0); // 0.5 * |2.0|
+        assert_eq!(fit.weight, 0.5);
+        assert_eq!(fit.usual, 0.0); // w = 0.5 < 1.0
+        assert_eq!(fit.select_err, 1.0); // min(2.0, cap 1.0), unweighted
+        assert_eq!(fit.select_w, 1.0);
+        assert_eq!(fit.windows, 1);
+
+        // Second ingestion: every decayed sum is multiplied by f first.
+        fit.add([1.0, 0.0, 0.0, 0.0], 1.0, 1.0, 0.5);
+        assert_close(fit.a11, 0.5 * F_LITERAL + 1.0);
+        assert_close(fit.a12, 1.0 * F_LITERAL);
+        assert_close(fit.a22, 2.0 * F_LITERAL);
+        assert_close(fit.b1, 2.5 * F_LITERAL + 1.0);
+        assert_close(fit.b2, 5.0 * F_LITERAL);
+        assert_close(fit.error, 1.0 * F_LITERAL + 0.5);
+        assert_close(fit.weight, 0.5 * F_LITERAL + 1.0);
+        assert_close(fit.usual, 1.0); // w = 1.0 >= 1.0 exactly
+        assert_close(fit.select_err, 1.0 * F_LITERAL + 0.5); // min(0.5, 1.0)
+        assert_close(fit.select_w, 1.0 * F_LITERAL + 1.0);
+        assert_eq!(fit.windows, 2);
+    }
+
+    #[test]
+    fn thermal_fit_matrix_assembles_the_symmetric_normal_equations() {
+        let mut fit = ThermalFit::default();
+        fit.a11 = 1.0;
+        fit.a12 = 2.0;
+        fit.a13 = 3.0;
+        fit.a14 = 4.0;
+        fit.a22 = 5.0;
+        fit.a23 = 6.0;
+        fit.a24 = 7.0;
+        fit.a33 = 8.0;
+        fit.a34 = 9.0;
+        fit.a44 = 10.0;
+        fit.b1 = 11.0;
+        fit.b2 = 12.0;
+        fit.b3 = 13.0;
+        fit.b4 = 14.0;
+        let (a, b) = fit.matrix();
+        assert_eq!(
+            a,
+            [
+                [1.0, 2.0, 3.0, 4.0],
+                [2.0, 5.0, 6.0, 7.0],
+                [3.0, 6.0, 8.0, 9.0],
+                [4.0, 7.0, 9.0, 10.0]
+            ]
+        );
+        assert_eq!(b, [11.0, 12.0, 13.0, 14.0]);
+    }
+
+    #[test]
+    fn drop_parameter_fixates_one_parameter_to_zero() {
+        let mut a = [
+            [1.0, 2.0, 3.0, 4.0],
+            [5.0, 6.0, 7.0, 8.0],
+            [9.0, 10.0, 11.0, 12.0],
+            [13.0, 14.0, 15.0, 16.0],
+        ];
+        let mut b = [1.0, 2.0, 3.0, 4.0];
+        drop_parameter(&mut a, &mut b, 2);
+        assert_eq!(
+            a,
+            [
+                [1.0, 2.0, 0.0, 4.0],
+                [5.0, 6.0, 0.0, 8.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [13.0, 14.0, 0.0, 16.0]
+            ]
+        );
+        assert_eq!(b, [1.0, 2.0, 0.0, 4.0]);
+    }
+
+    #[test]
+    fn gauss_solve_pins_pivoting_singularity_and_the_epsilon_boundary() {
+        // Diagonal system: exact solution.
+        let a = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 4.0, 0.0, 0.0],
+            [0.0, 0.0, 5.0, 0.0],
+            [0.0, 0.0, 0.0, 10.0],
+        ];
+        assert_eq!(
+            gauss_solve(&a, &[2.0, 8.0, 15.0, 30.0]),
+            Some([1.0, 2.0, 3.0, 3.0])
+        );
+        // Partial pivoting must swap rows to avoid a zero pivot.
+        let a = [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 3.0],
+        ];
+        assert_eq!(
+            gauss_solve(&a, &[1.0, 2.0, 4.0, 9.0]),
+            Some([2.0, 1.0, 2.0, 3.0])
+        );
+        // Dense system with a known solution (kills elimination-loop mutants).
+        let a = [
+            [2.0, 1.0, 0.0, 0.0],
+            [1.0, 2.0, 1.0, 0.0],
+            [0.0, 1.0, 2.0, 1.0],
+            [0.0, 0.0, 1.0, 2.0],
+        ];
+        let x = gauss_solve(&a, &[4.0, 8.0, 12.0, 11.0]).expect("non-singular");
+        for (got, want) in x.iter().zip([1.0, 2.0, 3.0, 4.0]) {
+            assert_close(*got, want);
+        }
+        // Singular matrix: None, never a panic or inf.
+        let a = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        assert_eq!(gauss_solve(&a, &[1.0, 0.0, 1.0, 1.0]), None);
+        // Pivot exactly at the 1e-12 epsilon is accepted (strict <).
+        let a = [
+            [1e-12, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        assert_eq!(
+            gauss_solve(&a, &[1e-12, 1.0, 1.0, 1.0]),
+            Some([1.0, 1.0, 1.0, 1.0])
+        );
+    }
+
+    /// Craft a fit whose ridge-augmented solve returns `theta` (diagonal
+    /// normal equations: 0.99 + RIDGE 0.01 = 1.0 exactly; a44 = 1.99 -> 2.0
+    /// so `s` survives the SUN_MIN guard when theta[3] > 0).
+    fn crafted_fit(theta: [f64; 4], tau_min: f64, tau_off_min: f64, q: f64) -> ThermalFit {
+        let mut fit = ThermalFit::new(tau_min, tau_off_min);
+        fit.a11 = 0.99;
+        fit.a22 = 0.99;
+        fit.a33 = 0.99;
+        fit.a44 = 1.99;
+        fit.b1 = theta[0] - 0.01; // RIDGE * PRIOR[0] = 0.01 * 1.0
+        fit.b2 = theta[1];
+        fit.b3 = theta[2];
+        fit.b4 = 2.0 * theta[3];
+        fit.q = q;
+        fit.error = 0.0;
+        fit.weight = 1.0; // sigma = 0 -> t-stat variance 0 -> s kept
+        fit
+    }
+
+    #[test]
+    fn solve_guards_drop_parameters_at_their_exact_boundaries() {
+        // Happy path: all four parameters kept.
+        let fit = crafted_fit([2.0, 0.05, 0.3, 0.5], 45.0, 90.0, 0.0);
+        let theta = fit.solve(2.0).expect("solvable");
+        for (got, want) in theta.iter().zip([2.0, 0.05, 0.3, 0.5]) {
+            assert_close(*got, want);
+        }
+        // h == 0.0 exactly: rejected (a `<` mutant would accept it).
+        let fit = crafted_fit([0.0, 0.05, 0.3, 0.5], 45.0, 90.0, 0.0);
+        assert_eq!(fit.solve(2.0), None);
+        // h < 0: rejected.
+        let fit = crafted_fit([-1.0, 0.05, 0.3, 0.5], 45.0, 90.0, 0.0);
+        assert_eq!(fit.solve(2.0), None);
+        // k < 0: k is dropped and fixed to 0, the rest is kept.
+        let fit = crafted_fit([2.0, 0.05, -0.3, 0.5], 45.0, 90.0, 0.0);
+        let theta = fit.solve(2.0).expect("solvable after dropping k");
+        assert_close(theta[0], 2.0);
+        assert_close(theta[1], 0.05);
+        assert_eq!(theta[2], 0.0);
+        assert_close(theta[3], 0.5);
+        // Outdoor spread below 1.0: c dropped.
+        let fit = crafted_fit([2.0, 0.05, 0.3, 0.5], 45.0, 90.0, 0.0);
+        let theta = fit.solve(0.5).expect("solvable after dropping c");
+        assert_eq!(theta[1], 0.0);
+        assert_close(theta[0], 2.0);
+        // Spread exactly 1.0: c kept (a `<=` mutant would drop it).
+        let fit = crafted_fit([2.0, 0.05, 0.3, 0.5], 45.0, 90.0, 0.0);
+        let theta = fit.solve(1.0).expect("solvable");
+        assert_close(theta[1], 0.05);
+        // h - c * 20 == 0.0 exactly at the curve check: c dropped (strict
+        // `<=`; a `<` mutant would keep c).
+        let fit = crafted_fit([10.0, 0.5, 0.3, 0.5], 45.0, 90.0, 0.0);
+        let theta = fit.solve(2.0).expect("solvable after dropping c");
+        assert_eq!(theta[1], 0.0);
+        assert_close(theta[0], 10.0);
+        // h - c * t > 0 on both curve checks: c kept.
+        let fit = crafted_fit([10.0, 0.02, 0.3, 0.5], 45.0, 90.0, 0.0);
+        let theta = fit.solve(2.0).expect("solvable");
+        assert_close(theta[1], 0.02);
+        // a44 below SUN_MIN (stored value, pre-ridge): s dropped.
+        let mut fit = crafted_fit([2.0, 0.05, 0.3, 0.5], 45.0, 90.0, 0.0);
+        fit.a44 = 0.5;
+        fit.b4 = 0.5;
+        let theta = fit.solve(2.0).expect("solvable after dropping s");
+        assert_eq!(theta[3], 0.0);
+        // a44 exactly at SUN_MIN (1.0 stored): s kept (a `<=` mutant drops).
+        let mut fit = crafted_fit([2.0, 0.05, 0.3, 0.5], 45.0, 90.0, 0.0);
+        fit.a44 = 1.0;
+        fit.b4 = 1.01 * 0.5;
+        let theta = fit.solve(2.0).expect("solvable");
+        assert_close(theta[3], 0.5);
+        // theta[3] < 0: s dropped and fixed to 0.
+        let fit = crafted_fit([2.0, 0.05, 0.3, -0.5], 45.0, 90.0, 0.0);
+        let theta = fit.solve(2.0).expect("solvable after dropping s");
+        assert_eq!(theta[3], 0.0);
+        // t-statistic: large residual scale drops s ...
+        let mut fit = crafted_fit([2.0, 0.05, 0.3, 0.5], 45.0, 90.0, 0.0);
+        fit.error = 10.0;
+        fit.weight = 1.0; // sigma = 10 -> 5 * sqrt(100 * 0.5) ~ 35 > 0.5
+        let theta = fit.solve(2.0).expect("solvable after dropping s");
+        assert_eq!(theta[3], 0.0);
+        // ... while a large s survives it (SUN_T_MIN mutant killer).
+        let mut fit = crafted_fit([2.0, 0.05, 0.3, 40.0], 45.0, 90.0, 0.0);
+        fit.error = 10.0;
+        fit.weight = 1.0;
+        let theta = fit.solve(2.0).expect("solvable");
+        assert_close(theta[3], 40.0);
+        // All three drops needed: the re-solve loop must run 4 iterations.
+        let fit = crafted_fit([2.0, 0.15, -0.3, -0.5], 45.0, 90.0, 0.0);
+        let theta = fit.solve(2.0).expect("solvable after three drops");
+        assert_close(theta[0], 2.0);
+        assert_eq!(theta[1], 0.0);
+        assert_eq!(theta[2], 0.0);
+        assert_eq!(theta[3], 0.0);
+    }
+
+    #[test]
+    fn integrate_q_and_reanchor_q_pin_the_output_state() {
+        let mut fit = ThermalFit::new(10.0, 20.0);
+        fit.q = 1.0;
+        fit.integrate_q(0.0, 10.0, 5.0);
+        // q_after(1, 0, 10, 10, 20) = (0.6065306597126334, 0.7869386805747332)
+        assert_close(fit.q, 0.6065306597126334);
+        assert_close(fit.q_area, 0.7869386805747332 * 10.0);
+        assert_close(fit.q_out_area, 5.0 * 0.7869386805747332 * 10.0);
+        // Re-anchor after a discontinuity: q follows the command, areas reset.
+        fit.reanchor_q(0.25);
+        assert_eq!(fit.q, 0.25);
+        assert_eq!(fit.q_area, 0.0);
+        assert_eq!(fit.q_out_area, 0.0);
+    }
+
+    #[test]
+    fn solve_keeps_s_when_the_residual_weight_is_exactly_zero() {
+        // `self.weight > 0.0` is false at weight == 0.0, so sigma falls back
+        // to 0.0 and the t-stat variance is 0: s is kept. A `>=` mutant would
+        // compute sigma = error / 0.0 = inf, get an infinite variance and
+        // drop s.
+        let mut fit = crafted_fit([2.0, 0.05, 0.3, 0.5], 45.0, 90.0, 0.0);
+        fit.error = 10.0;
+        fit.weight = 0.0;
+        let theta = fit.solve(2.0).expect("solvable");
+        assert_close(theta[3], 0.5);
+    }
+    // PART 2 (revised) — blocks E-H: is_clean, observe flow, close_window, reselect, accessors
+
+    #[test]
+    fn is_clean_requires_every_conjunct() {
+        let clean = RoomObservation {
+            temp_c: Some(19.0),
+            outdoor_c: Some(5.0),
+            sun: 0.0,
+            u: Some(1.0),
+            disturbed: false,
+        };
+        assert!(clean.is_clean());
+        // Each conjunct violated alone must make the observation unclean.
+        assert!(!RoomObservation {
+            disturbed: true,
+            ..clean
+        }
+        .is_clean());
+        assert!(!RoomObservation { u: None, ..clean }.is_clean());
+        assert!(!RoomObservation {
+            temp_c: None,
+            ..clean
+        }
+        .is_clean());
+        assert!(!RoomObservation {
+            temp_c: Some(f64::NAN),
+            ..clean
+        }
+        .is_clean());
+        assert!(!RoomObservation {
+            temp_c: Some(f64::INFINITY),
+            ..clean
+        }
+        .is_clean());
+        assert!(!RoomObservation {
+            outdoor_c: None,
+            ..clean
+        }
+        .is_clean());
+        assert!(!RoomObservation {
+            outdoor_c: Some(f64::NAN),
+            ..clean
+        }
+        .is_clean());
+        assert!(!RoomObservation {
+            sun: f64::NAN,
+            ..clean
+        }
+        .is_clean());
+        assert!(!RoomObservation {
+            sun: f64::INFINITY,
+            ..clean
+        }
+        .is_clean());
+    }
+
+    #[test]
+    fn start_fresh_reanchors_q_to_zero_when_the_command_is_unknown() {
+        let mut learner = RoomThermalLearner::default();
+        learner.observe(
+            START_MS,
+            RoomObservation {
+                temp_c: Some(19.0),
+                outdoor_c: Some(5.0),
+                sun: 0.0,
+                u: None,
+                disturbed: true,
+            },
+        );
+        // unwrap_or(0.0): an unknown command re-anchors q to 0.0, not 1.0.
+        assert_eq!(learner.fits[0].q, 0.0);
+        assert_eq!(learner.fits[21].q, 0.0);
+        assert_eq!(learner.window.start_ms, None);
+        assert!(!learner.last_obs.unwrap().clean);
+        // A clean observation starts a window anchored at its temperature.
+        learner.observe(START_MS + 60_000, clean_obs(19.5, 5.0, 0.0, 1.0));
+        assert_eq!(learner.window.start_ms, Some(START_MS + 60_000));
+        assert_eq!(learner.window.start_temp_c, 19.5);
+        assert_eq!(learner.fits[0].q, 1.0);
+    }
+
+    #[test]
+    fn integrate_interval_uses_trapezoid_areas_and_the_previous_command() {
+        let mut learner = RoomThermalLearner::default();
+        learner.observe(START_MS, clean_obs(19.0, 5.0, 0.25, 1.0));
+        // The command drops to 0 at the second observation, but the interval
+        // integrates the ZOH command of the PREVIOUS observation (u = 1.0).
+        learner.observe(START_MS + 10 * 60_000, clean_obs(21.0, 7.0, 0.75, 0.0));
+        assert_eq!(learner.window.duration_min, 10.0);
+        assert_eq!(learner.window.t_area, 0.5 * (19.0 + 21.0) * 10.0);
+        assert_eq!(learner.window.t_out_area, 0.5 * (5.0 + 7.0) * 10.0);
+        assert_eq!(learner.window.s_area, 0.5 * (0.25 + 0.75) * 10.0);
+        // Candidate 0 (tau = 0) follows the command instantly: q_avg = 1.0.
+        assert_eq!(learner.fits[0].q_area, 1.0 * 10.0);
+        assert_eq!(learner.fits[0].q_out_area, 6.0 * 1.0 * 10.0);
+        assert_eq!(learner.fits[0].q, 1.0);
+    }
+
+    #[test]
+    fn observe_integrates_a_gap_of_exactly_twenty_minutes() {
+        let mut learner = RoomThermalLearner::default();
+        learner.observe(START_MS, clean_obs(19.0, 5.0, 0.0, 1.0));
+        // dt == MAX_GAP_MINUTES (20.0) exactly: integrated, not dropped.
+        learner.observe(START_MS + 20 * 60_000, clean_obs(19.0, 5.0, 0.0, 1.0));
+        assert_eq!(learner.window.duration_min, 20.0);
+        assert!(learner.fits[0].q_area > 0.0);
+        // dt just above 20 minutes: the window is dropped and re-anchored.
+        let mut learner = RoomThermalLearner::default();
+        learner.observe(START_MS, clean_obs(19.0, 5.0, 0.0, 1.0));
+        learner.observe(START_MS + 20 * 60_000 + 1, clean_obs(19.0, 5.0, 0.0, 1.0));
+        assert_eq!(learner.window.duration_min, 0.0);
+        assert_eq!(learner.fits[0].q_area, 0.0);
+    }
+
+    /// Craft an in-progress 30-minute window and close it directly. Every
+    /// candidate gets the same `q_area` so the heat/idle classification (which
+    /// reads the *selected* candidate) is deterministic, and `q_out_area` is
+    /// zeroed so feature 1 is exactly 0.
+    fn close_crafted_window(learner: &mut RoomThermalLearner, q_area: f64, temp_now: f64) {
+        close_crafted_window_full(learner, q_area, 0.0, 570.0, 150.0, temp_now);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn close_crafted_window_full(
+        learner: &mut RoomThermalLearner,
+        q_area: f64,
+        q_out_area: f64,
+        t_area: f64,
+        t_out_area: f64,
+        temp_now: f64,
+    ) {
+        learner.window = WindowAccumulator {
+            start_ms: Some(START_MS),
+            start_temp_c: 19.0,
+            duration_min: 30.0,
+            t_area,
+            t_out_area,
+            s_area: 0.0,
+        };
+        for fit in &mut learner.fits {
+            fit.q_area = q_area;
+            fit.q_out_area = q_out_area;
+        }
+        let obs = clean_obs(temp_now, 5.0, 0.0, 0.0);
+        learner.close_window(START_MS + 30 * 60_000, &obs);
+    }
+
+    #[test]
+    fn close_window_classifies_heat_and_idle_at_the_exact_boundaries() {
+        // q_mean == 0.5 exactly: heat window (>= boundary).
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window(&mut learner, 15.0, 19.0);
+        assert_eq!(learner.heat_windows, 1.0);
+        assert_eq!(learner.idle_windows, 0.0);
+        // q_mean == 0.2 exactly: idle window (<= boundary).
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window(&mut learner, 6.0, 19.0);
+        assert_eq!(learner.heat_windows, 0.0);
+        assert_eq!(learner.idle_windows, 1.0);
+        // Between the thresholds: neither (0.3, 0.45, 0.25).
+        for q_area in [9.0, 13.5, 7.5] {
+            let mut learner = RoomThermalLearner::default();
+            close_crafted_window(&mut learner, q_area, 19.0);
+            assert_eq!(learner.heat_windows, 0.0, "q_area {q_area}");
+            assert_eq!(learner.idle_windows, 0.0, "q_area {q_area}");
+        }
+        // Outside the thresholds on both sides (constant mutant killers).
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window(&mut learner, 16.5, 19.0); // 0.55
+        assert_eq!(learner.heat_windows, 1.0);
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window(&mut learner, 4.5, 19.0); // 0.15
+        assert_eq!(learner.idle_windows, 1.0);
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window(&mut learner, 3.0, 19.0); // 0.1
+        assert_eq!(learner.idle_windows, 1.0);
+    }
+
+    #[test]
+    fn close_window_decays_counters_once_per_ingested_window() {
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window(&mut learner, 15.0, 19.0);
+        close_crafted_window(&mut learner, 15.0, 19.0);
+        // heat = (1.0 * f) + 1.0 after the second ingestion.
+        assert_close(learner.heat_windows, F_LITERAL + 1.0);
+        assert_eq!(learner.windows_ingested, 2);
+    }
+
+    #[test]
+    fn close_window_outdoor_statistics_pin_the_pull_and_the_first_window() {
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window(&mut learner, 15.0, 19.0);
+        // First ingested window initializes min/max directly.
+        assert_eq!(learner.outdoor_min_c, 5.0);
+        assert_eq!(learner.outdoor_max_c, 5.0);
+        assert_eq!(learner.outdoor_sum, 5.0);
+        assert_eq!(learner.outdoor_weight, 1.0);
+        // Second window at outdoor mean 9.0 (t_out_area 270 / 30 min).
+        close_crafted_window_full(&mut learner, 15.0, 0.0, 570.0, 270.0, 19.0);
+        let pull = 1.0 - F_LITERAL;
+        assert_close(learner.outdoor_sum, 5.0 * F_LITERAL + 9.0);
+        assert_close(learner.outdoor_weight, F_LITERAL + 1.0);
+        assert_close(learner.outdoor_min_c, 5.0 + (9.0 - 5.0) * pull);
+        assert_eq!(learner.outdoor_max_c, 9.0);
+    }
+
+    #[test]
+    fn close_window_with_zero_duration_ingests_nothing() {
+        let mut learner = RoomThermalLearner::default();
+        learner.window = WindowAccumulator {
+            start_ms: Some(START_MS),
+            start_temp_c: 19.0,
+            duration_min: 0.0,
+            t_area: 0.0,
+            t_out_area: 0.0,
+            s_area: 0.0,
+        };
+        let obs = clean_obs(19.0, 5.0, 0.0, 0.0);
+        learner.close_window(START_MS, &obs);
+        assert_eq!(learner.windows_ingested, 0);
+        assert_eq!(learner.fits[0].windows, 0);
+        assert_eq!(learner.window.start_ms, None);
+    }
+
+    #[test]
+    fn close_window_applies_huber_only_from_ten_windows_on() {
+        // residual = y - features·theta = 20.0 - 0.0 = 20.0 (> ROBUST_LIMIT).
+        // fits[0].windows == 10 == ROBUST_MIN_WINDOWS: Huber applies, weight
+        // 0.125 < 1.0, so `usual` is NOT incremented.
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[0].windows = 10;
+        close_crafted_window(&mut learner, 0.0, 29.0);
+        assert_eq!(learner.fits[0].usual, 0.0);
+        assert_close(learner.fits[0].weight, 0.125);
+        // fits[0].windows == 9: no Huber yet, weight 1.0, usual incremented.
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[0].windows = 9;
+        close_crafted_window(&mut learner, 0.0, 29.0);
+        assert_eq!(learner.fits[0].usual, 1.0);
+        assert_close(learner.fits[0].weight, 1.0);
+    }
+
+    #[test]
+    fn close_window_ingests_features_residual_and_counts_exactly() {
+        // Constant 30-minute window: temp 19 -> 19 (y = 0), outdoor 5.
+        // Every candidate: q_area = 30 (q_mean = 1.0), q_out_area = 150.
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window_full(&mut learner, 30.0, 150.0, 570.0, 150.0, 19.0);
+        let fit = &learner.fits[0];
+        // features = [1.0, -5.0, -14.0, 0.0]; theta = PRIOR [1,0,0,0] (fresh
+        // sums, spread 0 -> c and s dropped); residual = 0 - 1.0 = -1.0.
+        assert_eq!(fit.windows, 1);
+        assert_close(fit.a11, 1.0);
+        assert_close(fit.a12, -5.0);
+        assert_close(fit.a13, -14.0);
+        assert_close(fit.a14, 0.0);
+        assert_close(fit.a22, 25.0);
+        assert_close(fit.a23, 70.0);
+        assert_close(fit.a33, 196.0);
+        assert_close(fit.a44, 0.0);
+        assert_close(fit.b1, 0.0);
+        assert_close(fit.error, 1.0); // |residual| * weight 1.0
+        assert_close(fit.weight, 1.0);
+        assert_close(fit.usual, 1.0);
+        assert_close(fit.select_err, 1.0); // min(1.0, cap 1.0)
+        assert_close(fit.select_w, 1.0);
+        // The window restarts at the closing observation.
+        assert_eq!(learner.window.start_ms, Some(START_MS + 30 * 60_000));
+        assert_eq!(learner.window.start_temp_c, 19.0);
+        assert_eq!(learner.window.duration_min, 0.0);
+        assert_eq!(learner.fits[0].q_area, 0.0);
+        // Heat classification: q_mean = 30/30 = 1.0 >= 0.5.
+        assert_eq!(learner.heat_windows, 1.0);
+    }
+
+    #[test]
+    fn close_window_computes_y_from_the_temperature_rise() {
+        // Temp rises 19 -> 20 over 30 minutes: y = 1.0 / 0.5 h = 2.0 °C/h.
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window_full(&mut learner, 30.0, 150.0, 585.0, 150.0, 20.0);
+        let fit = &learner.fits[0];
+        // features = [1.0, -5.0, -14.5, 0.0]; residual = 2.0 - 1.0 = 1.0.
+        assert_close(fit.b1, 2.0); // w * x0 * y = 1 * 1 * 2
+        assert_close(fit.b2, -10.0); // 1 * -5 * 2
+        assert_close(fit.b3, -29.0); // 1 * -14.5 * 2
+        assert_close(fit.error, 1.0);
+        assert_close(fit.select_err, 1.0);
+    }
+
+    #[test]
+    fn reselect_picks_the_lowest_capped_mae_with_stable_ties() {
+        // Tie between candidates 2 and 5: the first (lowest index) wins.
+        let mut learner = RoomThermalLearner::default();
+        for index in [2usize, 5] {
+            learner.fits[index].windows = 3;
+            learner.fits[index].select_w = 3.0;
+            learner.fits[index].select_err = 0.9;
+        }
+        learner.reselect();
+        assert_eq!(learner.selected, Some(2));
+        // A strictly better error wins regardless of index order.
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[2].windows = 3;
+        learner.fits[2].select_w = 3.0;
+        learner.fits[2].select_err = 0.9;
+        learner.fits[5].windows = 3;
+        learner.fits[5].select_w = 3.0;
+        learner.fits[5].select_err = 0.6;
+        learner.reselect();
+        assert_eq!(learner.selected, Some(5));
+        // Candidates with fewer windows than the maximum are skipped.
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[2].windows = 3;
+        learner.fits[2].select_w = 3.0;
+        learner.fits[2].select_err = 0.9;
+        learner.fits[5].windows = 2;
+        learner.fits[5].select_w = 2.0;
+        learner.fits[5].select_err = 0.02;
+        learner.reselect();
+        assert_eq!(learner.selected, Some(2));
+        // select_w <= 0 is skipped even with a winning (negative) error.
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[2].windows = 3;
+        learner.fits[2].select_w = 3.0;
+        learner.fits[2].select_err = 0.9;
+        learner.fits[5].windows = 3;
+        learner.fits[5].select_w = 0.0;
+        learner.fits[5].select_err = -100.0;
+        learner.reselect();
+        assert_eq!(learner.selected, Some(2));
+        // An unsolvable candidate (h <= 0) is skipped.
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[2].windows = 3;
+        learner.fits[2].select_w = 3.0;
+        learner.fits[2].select_err = 0.9;
+        learner.fits[5].windows = 3;
+        learner.fits[5].select_w = 3.0;
+        learner.fits[5].select_err = 0.1;
+        learner.fits[5].b1 = -100.0;
+        learner.reselect();
+        assert_eq!(learner.selected, Some(2));
+        // No windows at all: nothing is selected.
+        let mut learner = RoomThermalLearner::default();
+        learner.reselect();
+        assert_eq!(learner.selected, None);
+    }
+
+    #[test]
+    fn learned_and_outdoor_accessors_pin_their_boundaries() {
+        let mut learner = RoomThermalLearner::default();
+        assert!(!learner.learned());
+        learner.heat_windows = 8.0;
+        learner.idle_windows = 8.0;
+        assert!(learner.learned(), ">= 8.0 on both counts");
+        learner.heat_windows = 7.999;
+        assert!(!learner.learned());
+        learner.heat_windows = 8.5;
+        learner.idle_windows = 7.5;
+        assert!(!learner.learned());
+        learner.idle_windows = 8.5;
+        assert!(learner.learned());
+
+        // outdoor_mean_c: None while the weight is exactly 0 (a >= mutant
+        // would divide 0.0 / 0.0 and return Some(NaN)).
+        let mut learner = RoomThermalLearner::default();
+        assert_eq!(learner.outdoor_mean_c(), None);
+        learner.outdoor_sum = 10.0;
+        learner.outdoor_weight = 2.0;
+        assert_eq!(learner.outdoor_mean_c(), Some(5.0));
+        // outdoor_or falls back only when there is no statistic.
+        let mut learner = RoomThermalLearner::default();
+        assert_eq!(learner.outdoor_or(7.5), 7.5);
+        learner.outdoor_sum = 10.0;
+        learner.outdoor_weight = 2.0;
+        assert_eq!(learner.outdoor_or(7.5), 5.0);
+        // outdoor_spread_c clamps at 0 when min > max.
+        let mut learner = RoomThermalLearner::default();
+        learner.outdoor_min_c = 9.0;
+        learner.outdoor_max_c = 5.0;
+        assert_eq!(learner.outdoor_spread_c(), 0.0);
+        learner.outdoor_min_c = 5.0;
+        learner.outdoor_max_c = 9.0;
+        assert_eq!(learner.outdoor_spread_c(), 4.0);
+    }
+
+    /// Craft a learner whose selected fit solves to `theta`.
+    fn crafted_learner(
+        theta: [f64; 4],
+        tau_min: f64,
+        tau_off_min: f64,
+        q: f64,
+        heat: f64,
+        idle: f64,
+    ) -> RoomThermalLearner {
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[0] = crafted_fit(theta, tau_min, tau_off_min, q);
+        learner.selected = Some(0);
+        learner.heat_windows = heat;
+        learner.idle_windows = idle;
+        learner.outdoor_min_c = 0.0;
+        learner.outdoor_max_c = 5.0; // spread 5.0 keeps c
+        learner
+    }
+
+    #[test]
+    fn model_maps_the_solved_parameters_and_fit_state() {
+        let learner = RoomThermalLearner::default();
+        assert_eq!(learner.model(), None, "nothing selected");
+        let mut learner = crafted_learner([10.0, 0.02, 0.4, 0.0], 45.0, 90.0, 0.33, 8.0, 8.0);
+        let model = learner.model().expect("solvable selected fit");
+        assert_close(model.h, 10.0);
+        assert_close(model.c, 0.02);
+        assert_close(model.k, 0.4);
+        assert_eq!(model.s, 0.0);
+        assert_eq!(model.tau_min, 45.0);
+        assert_eq!(model.tau_off_min, 90.0);
+        assert_eq!(model.q_now, 0.33);
+        // An unsolvable selected fit yields no model.
+        learner.fits[0].b1 = -100.0;
+        assert_eq!(learner.model(), None);
+    }
+
+    #[test]
+    fn summary_pins_every_field_and_its_guards() {
+        // Nothing selected: every optional field is None.
+        let mut learner = RoomThermalLearner::default();
+        learner.heat_windows = 3.0;
+        learner.idle_windows = 4.0;
+        learner.windows_ingested = 7;
+        let summary = learner.summary();
+        assert!(!summary.learned);
+        assert_eq!(summary.h, None);
+        assert_eq!(summary.mae_c_h, None);
+        assert_eq!(summary.q_now, None);
+        assert_eq!(summary.model, None);
+        assert_eq!(summary.heat_windows, 3.0);
+        assert_eq!(summary.idle_windows, 4.0);
+        assert_eq!(summary.windows_ingested, 7);
+
+        // Selected and solvable: all fields mapped from the fit.
+        let mut learner = crafted_learner([10.0, 0.02, 0.4, 0.0], 45.0, 90.0, 0.33, 8.0, 8.0);
+        learner.fits[0].error = 3.0;
+        learner.fits[0].weight = 2.0;
+        learner.fits[0].select_err = 1.0;
+        learner.fits[0].select_w = 4.0;
+        let summary = learner.summary();
+        assert!(summary.learned);
+        assert_close(summary.h.unwrap(), 10.0);
+        assert_close(summary.c.unwrap(), 0.02);
+        assert_close(summary.k.unwrap(), 0.4);
+        assert_eq!(summary.s, Some(0.0));
+        assert_eq!(summary.tau_min, Some(45.0));
+        assert_eq!(summary.tau_off_min, Some(90.0));
+        assert_close(summary.mae_c_h.unwrap(), 1.5); // 3.0 / 2.0
+        assert_close(summary.select_mae_c_h.unwrap(), 0.25); // 1.0 / 4.0
+        assert_eq!(summary.q_now, Some(0.33));
+        assert!(summary.model.is_some());
+
+        // weight == 0.0 exactly: mae is None (a >= mutant yields Some(NaN)).
+        let mut learner = crafted_learner([10.0, 0.02, 0.4, 0.0], 45.0, 90.0, 0.33, 8.0, 8.0);
+        learner.fits[0].error = 3.0;
+        learner.fits[0].weight = 0.0;
+        learner.fits[0].select_err = 1.0;
+        learner.fits[0].select_w = 0.0;
+        let summary = learner.summary();
+        assert_eq!(summary.mae_c_h, None);
+        assert_eq!(summary.select_mae_c_h, None);
+
+        // Unsolvable selected fit: solved fields None, fit state still mapped.
+        let mut learner = crafted_learner([10.0, 0.02, 0.4, 0.0], 45.0, 90.0, 0.33, 8.0, 8.0);
+        learner.fits[0].b1 = -100.0;
+        let summary = learner.summary();
+        assert_eq!(summary.h, None);
+        assert_eq!(summary.k, None);
+        assert_eq!(summary.tau_min, Some(45.0));
+        assert_eq!(summary.q_now, Some(0.33));
+        assert_eq!(summary.model, None);
+    }
+    // PART 3 — blocks I-N: recommended_preheat_minutes, simulate/extreme pins,
+    // weather fns, TriggerRoom/shadow, RoomPreheatTracker/PreheatTracker
+
+    #[test]
+    fn recommended_preheat_minutes_pins_clamps_and_simulation_caps() {
+        let outdoor = |_ts: i64| 5.0;
+        let sun = |_ts: i64| 0.0;
+        // Not learned -> None.
+        let learner = RoomThermalLearner::default();
+        assert_eq!(
+            learner.recommended_preheat_minutes(16.0, 19.0, &outdoor, &sun, START_MS),
+            None
+        );
+        // Learned but no selected model -> None.
+        let mut learner = crafted_learner([10.0, 0.02, 0.4, 0.0], 45.0, 90.0, 0.0, 8.0, 8.0);
+        learner.selected = None;
+        assert_eq!(
+            learner.recommended_preheat_minutes(16.0, 19.0, &outdoor, &sun, START_MS),
+            None
+        );
+        // Interior: raw 110.34 min -> ceil 111 + margin 15 = 126.
+        let learner = crafted_learner([10.0, 0.02, 0.4, 0.0], 45.0, 90.0, 0.0, 8.0, 8.0);
+        assert_eq!(
+            learner.recommended_preheat_minutes(16.0, 19.0, &outdoor, &sun, START_MS),
+            Some(126)
+        );
+        // Floor: raw 0.10 min -> ceil 1 + 15 = 16 -> clamped to 30.
+        let learner = crafted_learner([60.0, 0.0, 0.01, 0.0], 0.0, 0.0, 1.0, 8.0, 8.0);
+        assert_eq!(
+            learner.recommended_preheat_minutes(18.9, 19.0, &outdoor, &sun, START_MS),
+            Some(30)
+        );
+        // Ceiling: raw 408.8 min -> 409 + 15 = 424 -> clamped to 360.
+        let learner = crafted_learner([2.0, 0.0, 0.05, 0.0], 45.0, 90.0, 0.0, 8.0, 8.0);
+        assert_eq!(
+            learner.recommended_preheat_minutes(10.0, 19.0, &outdoor, &sun, START_MS),
+            Some(360)
+        );
+        // Simulation horizon down-mutant killer: raw 1269.7 min < 1440 cap ->
+        // Some(360); a 1000-minute cap would return None instead.
+        let learner = crafted_learner([0.85, 0.0, 0.04, 0.0], 45.0, 90.0, 0.0, 8.0, 8.0);
+        assert_eq!(
+            learner.recommended_preheat_minutes(10.0, 19.0, &outdoor, &sun, START_MS),
+            Some(360)
+        );
+        // Horizon up-mutant killer: true reach ~1473 min > 1440 cap -> None;
+        // a 2000-minute cap would reach it and return Some(360).
+        let learner = crafted_learner([0.79, 0.0, 0.04, 0.0], 45.0, 90.0, 0.0, 8.0, 8.0);
+        assert_eq!(
+            learner.recommended_preheat_minutes(10.0, 19.0, &outdoor, &sun, START_MS),
+            None
+        );
+    }
+
+    #[test]
+    fn predict_minutes_pins_steps_interpolation_and_weather_wiring() {
+        let model = test_model();
+        let outdoor = |_ts: i64| 5.0;
+        let sun = |_ts: i64| 0.0;
+        assert_close(
+            model
+                .predict_minutes(16.0, 19.0, &outdoor, &sun, START_MS, 1440.0)
+                .unwrap(),
+            110.34237881135306,
+        );
+        assert_close(
+            model
+                .predict_minutes(18.5, 19.0, &outdoor, &sun, START_MS, 1440.0)
+                .unwrap(),
+            85.96122914649139,
+        );
+        // Fractional horizon: floor(85.5) = 85 steps cannot reach 85.96 min;
+        // a ceil mutant would take 86 steps and reach it.
+        assert_eq!(
+            model.predict_minutes(18.5, 19.0, &outdoor, &sun, START_MS, 85.5),
+            None
+        );
+        assert_close(
+            model
+                .predict_minutes(18.5, 19.0, &outdoor, &sun, START_MS, 86.5)
+                .unwrap(),
+            85.96122914649139,
+        );
+        // Step cap: 2000 requested minutes clamp to 1440 steps, so a model
+        // reaching at ~1473 min returns None (a min->max mutant reaches it).
+        let slow = ThermalModel {
+            h: 0.79,
+            c: 0.0,
+            k: 0.04,
+            s: 0.0,
+            tau_min: 45.0,
+            tau_off_min: 90.0,
+            q_now: 0.0,
+        };
+        assert_eq!(
+            slow.predict_minutes(10.0, 19.0, &outdoor, &sun, START_MS, 2000.0),
+            None
+        );
+        // Time-varying weather is sampled at start_ms + minute * 60_000.
+        let ramp = |ts: i64| 5.0 + (ts - START_MS) as f64 / 60_000.0 * 0.1;
+        assert_close(
+            model
+                .predict_minutes(16.0, 19.0, &ramp, &sun, START_MS, 1440.0)
+                .unwrap(),
+            79.77662611716596,
+        );
+        // Cooling path pin.
+        let hot = ThermalModel {
+            q_now: 1.0,
+            ..test_model()
+        };
+        assert_close(
+            hot.predict_cooling_minutes(21.0, 19.0, &outdoor, &sun, START_MS, 1440.0)
+                .unwrap(),
+            121.5473956184827,
+        );
+    }
+
+    #[test]
+    fn extreme_ahead_pins_horizons_turns_and_the_switch_boundary() {
+        let outdoor = |_ts: i64| 5.0;
+        let sun0 = |_ts: i64| 0.0;
+        let sun1 = |_ts: i64| 1.0;
+        // Stop horizon: tau_off = 20 -> cap min(2*20, 60) = 40 minutes.
+        let stop20 = ThermalModel {
+            h: 10.0,
+            c: 0.02,
+            k: 0.02,
+            s: 0.0,
+            tau_min: 45.0,
+            tau_off_min: 20.0,
+            q_now: 1.0,
+        };
+        assert_close(
+            stop20.extreme_ahead(19.0, 0.0, &outdoor, &sun0, START_MS, 600.0),
+            21.643555444845372,
+        );
+        assert_close(
+            stop20.extreme_ahead(19.0, 0.0, &outdoor, &sun0, START_MS, 40.0),
+            21.643555444845372,
+        );
+        assert!(
+            stop20.extreme_ahead(19.0, 0.0, &outdoor, &sun0, START_MS, 600.0)
+                != stop20.extreme_ahead(19.0, 0.0, &outdoor, &sun0, START_MS, 39.0)
+        );
+        // Start horizon: tau_min = 30 -> cap min(60, 90) = 60; still falling.
+        let start30 = ThermalModel {
+            h: 6.0,
+            c: 0.0,
+            k: 0.5,
+            s: 0.0,
+            tau_min: 30.0,
+            tau_off_min: 90.0,
+            q_now: 0.0,
+        };
+        assert_close(
+            start30.extreme_ahead(19.0, 1.0, &outdoor, &sun0, START_MS, 600.0),
+            16.320258686023077,
+        );
+        assert_close(
+            start30.extreme_ahead(19.0, 1.0, &outdoor, &sun0, START_MS, 60.0),
+            16.320258686023077,
+        );
+        assert!(
+            start30.extreme_ahead(19.0, 1.0, &outdoor, &sun0, START_MS, 600.0)
+                != start30.extreme_ahead(19.0, 1.0, &outdoor, &sun0, START_MS, 59.0)
+        );
+        // Hard caps: tau = 540 -> stop capped at 60 min, start at 90 min.
+        let big = ThermalModel {
+            h: 1.0,
+            c: 0.0,
+            k: 0.1,
+            s: 1.55,
+            tau_min: 540.0,
+            tau_off_min: 540.0,
+            q_now: 0.0,
+        };
+        assert_close(
+            big.extreme_ahead(19.3, 0.0, &outdoor, &sun1, START_MS, 600.0),
+            19.414285678983532,
+        );
+        assert_close(
+            big.extreme_ahead(19.3, 0.0, &outdoor, &sun1, START_MS, 60.0),
+            19.414285678983532,
+        );
+        assert!(
+            big.extreme_ahead(19.3, 0.0, &outdoor, &sun1, START_MS, 600.0)
+                != big.extreme_ahead(19.3, 0.0, &outdoor, &sun1, START_MS, 55.0)
+        );
+        assert_close(
+            big.extreme_ahead(19.3, 1.0, &outdoor, &sun0, START_MS, 600.0),
+            17.419230456463403,
+        );
+        assert_close(
+            big.extreme_ahead(19.3, 1.0, &outdoor, &sun0, START_MS, 90.0),
+            17.419230456463403,
+        );
+        assert!(
+            big.extreme_ahead(19.3, 1.0, &outdoor, &sun0, START_MS, 600.0)
+                != big.extreme_ahead(19.3, 1.0, &outdoor, &sun0, START_MS, 85.0)
+        );
+        // u == 0.5 exactly is a heating switch (>= boundary): the trajectory
+        // rises immediately, the tracked minimum stays at the start value.
+        let half = ThermalModel {
+            h: 10.0,
+            c: 0.02,
+            k: 0.02,
+            s: 0.0,
+            tau_min: 45.0,
+            tau_off_min: 90.0,
+            q_now: 1.0,
+        };
+        assert_eq!(
+            half.extreme_ahead(19.0, 0.5, &outdoor, &sun0, START_MS, 600.0),
+            19.0
+        );
+        // Turn margin: a one-minute dip (~0.026 < 0.05) does not stop the
+        // tracking; the temperature recovers to a new maximum.
+        let turn = ThermalModel {
+            h: 0.0,
+            c: 0.0,
+            k: 0.1,
+            s: 6.0,
+            tau_min: 45.0,
+            tau_off_min: 90.0,
+            q_now: 0.0,
+        };
+        let dip1 = |ts: i64| {
+            let minute = (ts - START_MS) / 60_000;
+            if (1..=10).contains(&minute) || (12..=40).contains(&minute) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        assert_close(
+            turn.extreme_ahead(20.0, 0.0, &outdoor, &dip1, START_MS, 60.0),
+            22.809249206861274,
+        );
+        // A two-minute dip (~0.052 >= 0.05) stops at the previous maximum.
+        let dip2 = |ts: i64| {
+            let minute = (ts - START_MS) / 60_000;
+            if (1..=10).contains(&minute) || (13..=40).contains(&minute) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        assert_close(
+            turn.extreme_ahead(20.0, 0.0, &outdoor, &dip2, START_MS, 60.0),
+            20.74439992722896,
+        );
+    }
+
+    #[test]
+    fn build_weather_fns_pins_condition_cover_fallbacks_and_filters() {
+        use crate::domain::types::HourlyForecastPoint;
+        // Condition-only forecast cover (raw percent derived from condition).
+        let mut snap = base_snapshot();
+        snap.sun_elevation_deg = valid(30.0);
+        snap.hourly_forecast = vec![
+            HourlyForecastPoint {
+                ts_ms: START_MS,
+                temp_c: Some(5.0),
+                cloud_coverage: None,
+                condition: Some("cloudy".to_owned()),
+            },
+            HourlyForecastPoint {
+                ts_ms: START_MS + 3_600_000,
+                temp_c: Some(7.0),
+                cloud_coverage: None,
+                condition: Some("sunny".to_owned()),
+            },
+        ];
+        let (_outdoor_fn, sun_fn) = build_weather_fns(&snap, None, true, 5.0);
+        assert_close(sun_fn(START_MS), 0.23790677194631024); // cloudy -> 90 %
+        assert_close(sun_fn(START_MS + 3_600_000), 0.4998507098110424); // sunny -> 10 %
+        assert_close(sun_fn(START_MS + 1_800_000), 0.46447539297241247); // 50 %
+                                                                         // No location and unknown current elevation: the sun signal is 0.
+        let mut snap = base_snapshot();
+        snap.weather_condition = valid("sunny".to_owned());
+        let (_outdoor_fn, sun_fn) = build_weather_fns(&snap, None, true, 5.0);
+        assert_eq!(sun_fn(START_MS), 0.0);
+        // Location configured but unrepresentable timestamp: NOAA NaN -> 0.
+        let (_outdoor_fn, sun_fn) = build_weather_fns(&snap, Some((49.0, 6.0)), true, 5.0);
+        assert_eq!(sun_fn(i64::MAX), 0.0);
+        // Non-finite forecast temperatures are filtered out of the interpolation.
+        let mut snap = base_snapshot();
+        snap.hourly_forecast = vec![
+            HourlyForecastPoint {
+                ts_ms: START_MS,
+                temp_c: Some(5.0),
+                cloud_coverage: Some(0.0),
+                condition: None,
+            },
+            HourlyForecastPoint {
+                ts_ms: START_MS + 3_600_000,
+                temp_c: Some(f64::NAN),
+                cloud_coverage: Some(0.0),
+                condition: None,
+            },
+            HourlyForecastPoint {
+                ts_ms: START_MS + 7_200_000,
+                temp_c: Some(9.0),
+                cloud_coverage: Some(0.0),
+                condition: None,
+            },
+        ];
+        let (outdoor_fn, _sun_fn) = build_weather_fns(&snap, None, true, 5.0);
+        assert_close(outdoor_fn(START_MS + 3_600_000), 7.0);
+        assert_close(outdoor_fn(START_MS), 5.0);
+    }
+
+    #[test]
+    fn interpolate_pins_clamping_and_the_exact_last_timestamp() {
+        // Empty: fallback.
+        assert_eq!(interpolate(&[], 100, 7.5), 7.5);
+        // Single point: that value everywhere.
+        assert_eq!(interpolate(&[(100, 3.0)], 50, 7.5), 3.0);
+        assert_eq!(interpolate(&[(100, 3.0)], 200, 7.5), 3.0);
+        // Two points: clamped outside, linear inside.
+        let points = [(100, 0.0), (200, 10.0)];
+        assert_eq!(interpolate(&points, 50, 7.5), 0.0);
+        assert_eq!(interpolate(&points, 250, 7.5), 10.0);
+        assert_close(interpolate(&points, 150, 7.5), 5.0);
+        // Exactly at the last timestamp the stored value is returned
+        // verbatim; falling through the loop would compute
+        // 0.7 + (0.1 - 0.7) * 1.0 = 0.09999999999999998, not 0.1.
+        let points = [(100, 0.7), (200, 0.1)];
+        assert_eq!(interpolate(&points, 200, 7.5), 0.1);
+        assert_eq!(interpolate(&points, 100, 7.5), 0.7);
+    }
+
+    #[test]
+    fn trigger_room_as_str_and_shadow_context_are_pinned() {
+        assert_eq!(TriggerRoom::Salon.as_str(), "salon");
+        assert_eq!(TriggerRoom::Chambre.as_str(), "chambre");
+        assert_eq!(TriggerRoom::Both.as_str(), "both");
+        // ThermalContext::shadow(): every field inert, fixed 3 h fallback.
+        let context = ThermalContext::shadow();
+        assert_eq!(context.mode, ThermalControlMode::Shadow);
+        assert_eq!(context.chambre_stop_time, None);
+        assert_eq!(context.boiler_preheat_before_ms, 180 * 60_000);
+        assert_eq!(context.chambre_preheat_ms, None);
+        assert_eq!(context.trigger_room, TriggerRoom::Both);
+        assert!(context.salon_model.is_none());
+        assert!(context.chambre_model.is_none());
+        assert_eq!(context.salon_target_c, None);
+        assert_eq!(context.chambre_target_c, None);
+        assert_eq!((context.outdoor_fn)(START_MS), 0.0);
+        assert_eq!((context.sun_fn)(START_MS), 0.0);
+    }
+
+    /// Tracker with one active episode (not yet reached).
+    fn active_tracker(return_at_ms: i64, target_c: f64) -> RoomPreheatTracker {
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.active = Some(ActivePreheat {
+            return_at_ms,
+            started_at_ms: return_at_ms - 180 * 60_000,
+            target_c,
+            trigger_room: TriggerRoom::Both,
+            reached_at_ms: None,
+        });
+        tracker
+    }
+
+    #[test]
+    fn preheat_status_pins_the_reached_and_late_boundaries() {
+        let return_at = START_MS + 180 * 60_000;
+        // No active episode: idle.
+        assert_eq!(RoomPreheatTracker::default().status(START_MS), "idle");
+        // Reached exactly at the return: early (<= boundary).
+        let mut tracker = active_tracker(return_at, 19.0);
+        tracker.active.as_mut().unwrap().reached_at_ms = Some(return_at);
+        assert_eq!(tracker.status(return_at), "early");
+        // Reached after the return: reached_late.
+        let mut tracker = active_tracker(return_at, 19.0);
+        tracker.active.as_mut().unwrap().reached_at_ms = Some(return_at + 1);
+        assert_eq!(tracker.status(return_at + 1), "reached_late");
+        // Not reached, now exactly at the return: still warming (> boundary).
+        let tracker = active_tracker(return_at, 19.0);
+        assert_eq!(tracker.status(return_at), "warming");
+        // Not reached, now past the return: late.
+        let tracker = active_tracker(return_at, 19.0);
+        assert_eq!(tracker.status(return_at + 1), "late");
+    }
+
+    #[test]
+    fn preheat_update_pins_continue_reach_and_late_boundaries() {
+        let return_at = START_MS + 180 * 60_000;
+        let episode = Some((return_at, 19.0, TriggerRoom::Both));
+        // Same return timestamp: the episode continues (started_at kept).
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.update(START_MS, episode, Some(17.0));
+        tracker.update(START_MS + 60_000, episode, Some(17.5));
+        let active = tracker.active.as_ref().unwrap();
+        assert_eq!(active.started_at_ms, START_MS);
+        assert_eq!(active.target_c, 19.0);
+        // A different return timestamp restarts the episode.
+        tracker.update(
+            START_MS + 120_000,
+            Some((return_at + 60_000, 20.0, TriggerRoom::Salon)),
+            Some(17.5),
+        );
+        let active = tracker.active.as_ref().unwrap();
+        assert_eq!(active.started_at_ms, START_MS + 120_000);
+        assert_eq!(active.target_c, 20.0);
+        assert_eq!(active.trigger_room, TriggerRoom::Salon);
+        // Temperature exactly at the target: reached (>= boundary).
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.update(START_MS, episode, Some(19.0));
+        assert_eq!(
+            tracker.active.as_ref().unwrap().reached_at_ms,
+            Some(START_MS)
+        );
+        assert_eq!(tracker.results.len(), 1);
+        assert_eq!(
+            tracker.results[0].offset_min,
+            Some((START_MS - return_at) as f64 / 60_000.0)
+        );
+        // Non-finite temperature never reaches (is_finite guard).
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.update(START_MS, episode, Some(f64::INFINITY));
+        assert_eq!(tracker.active.as_ref().unwrap().reached_at_ms, None);
+        assert!(tracker.results.is_empty());
+        // late flag: now exactly at the return stays false (> boundary).
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.update(START_MS, episode, Some(17.0));
+        tracker.update(return_at, episode, Some(17.0));
+        assert!(!tracker.late);
+        tracker.update(return_at + 1, episode, Some(17.0));
+        assert!(tracker.late);
+        // Episode end exactly at the return without reaching: recorded missed
+        // (>= boundary); one millisecond earlier: interrupted, nothing recorded.
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.update(START_MS, episode, Some(17.0));
+        tracker.update(return_at, None, Some(17.0));
+        assert_eq!(tracker.results.len(), 1);
+        assert_eq!(tracker.results[0].offset_min, None);
+        assert_eq!(tracker.results[0].reached_at_ms, None);
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.update(START_MS, episode, Some(17.0));
+        tracker.update(return_at - 1, None, Some(17.0));
+        assert!(tracker.results.is_empty());
+        assert!(tracker.active.is_none());
+        assert!(!tracker.late);
+    }
+
+    // PART 3 FIX — corrected preheat_statistics test (replaces the wrong one)
+
+    #[test]
+    fn preheat_statistics_pin_hits_averages_and_counted_results() {
+        let result = |offset_min: Option<f64>, trigger_room: TriggerRoom| PreheatResult {
+            return_at_ms: 0,
+            started_at_ms: 0,
+            target_c: 19.0,
+            reached_at_ms: offset_min.map(|_| 0),
+            offset_min,
+            trigger_room,
+        };
+        // Offset exactly 0.0 counts as a hit (<= boundary); the missed result
+        // counts in the denominator but not in the hits.
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.results = vec![
+            result(None, TriggerRoom::Both),
+            result(Some(-5.0), TriggerRoom::Both),
+            result(Some(0.0), TriggerRoom::Both),
+            result(Some(3.0), TriggerRoom::Both),
+        ];
+        assert_eq!(tracker.hit_rate_pct(TriggerRoom::Both), Some(50.0)); // 2/4
+                                                                         // Average over reached results only: (-5 + 0 + 3) / 3.
+        assert_close(
+            tracker.avg_offset_min(TriggerRoom::Both).unwrap(),
+            -2.0 / 3.0,
+        );
+        // Last offset: the most recent counted result (Some(3.0) here).
+        assert_eq!(tracker.last_offset_min(TriggerRoom::Both), Some(3.0));
+        // When the most recent counted result was missed, the offset is None.
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.results = vec![
+            result(Some(3.0), TriggerRoom::Both),
+            result(None, TriggerRoom::Both),
+        ];
+        assert_eq!(tracker.last_offset_min(TriggerRoom::Both), None);
+        // Empty statistics: None.
+        let tracker = RoomPreheatTracker::default();
+        assert_eq!(tracker.hit_rate_pct(TriggerRoom::Both), None);
+        assert_eq!(tracker.avg_offset_min(TriggerRoom::Both), None);
+        assert_eq!(tracker.last_offset_min(TriggerRoom::Both), None);
+        // Counted results: a chambre-triggered start is excluded from the
+        // salon stats and symmetrically a salon-triggered one from chambre.
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.results = vec![
+            result(Some(-5.0), TriggerRoom::Salon),
+            result(Some(3.0), TriggerRoom::Chambre),
+            result(Some(2.0), TriggerRoom::Salon),
+        ];
+        assert_eq!(tracker.hit_rate_pct(TriggerRoom::Salon), Some(50.0)); // 1/2
+        assert_eq!(tracker.hit_rate_pct(TriggerRoom::Chambre), Some(0.0)); // 0/1
+        assert_close(
+            tracker.hit_rate_pct(TriggerRoom::Both).unwrap(),
+            100.0 / 3.0,
+        ); // 1/3
+        assert_eq!(tracker.last_offset_min(TriggerRoom::Salon), Some(2.0));
+        assert_eq!(tracker.last_offset_min(TriggerRoom::Chambre), Some(3.0));
+        // push_result caps the history at 20, dropping the oldest.
+        let mut tracker = RoomPreheatTracker::default();
+        for index in 0..21 {
+            tracker.push_result(PreheatResult {
+                return_at_ms: index as i64,
+                ..result(Some(0.0), TriggerRoom::Both)
+            });
+        }
+        assert_eq!(tracker.results.len(), 20);
+        assert_eq!(tracker.results[0].return_at_ms, 1);
+    }
+    #[test]
+    fn preheat_tracker_update_gates_the_episode_inputs() {
+        let return_at = START_MS + 180 * 60_000;
+        // Not preheating: no episode even with a return and a target.
+        let mut tracker = PreheatTracker::default();
+        tracker.update(
+            START_MS,
+            Some(AbsenceTier::Present),
+            Some(return_at),
+            Some(17.0),
+            Some(19.0),
+            Some(16.0),
+            Some(17.0),
+            TriggerRoom::Both,
+        );
+        assert!(tracker.salon.active.is_none());
+        assert!(tracker.chambre.active.is_none());
+        // Preheating but no return timestamp: no episode.
+        let mut tracker = PreheatTracker::default();
+        tracker.update(
+            START_MS,
+            Some(AbsenceTier::PreheatingReturn),
+            None,
+            Some(17.0),
+            Some(19.0),
+            Some(16.0),
+            Some(17.0),
+            TriggerRoom::Both,
+        );
+        assert!(tracker.salon.active.is_none());
+        // Preheating with a non-finite target: no episode (is_finite guard).
+        let mut tracker = PreheatTracker::default();
+        tracker.update(
+            START_MS,
+            Some(AbsenceTier::PreheatingReturn),
+            Some(return_at),
+            Some(17.0),
+            Some(f64::NAN),
+            Some(16.0),
+            Some(17.0),
+            TriggerRoom::Both,
+        );
+        assert!(tracker.salon.active.is_none());
+        assert!(tracker.chambre.active.is_some());
+        // Salon and chambre episodes are independent; trigger room passes through.
+        let mut tracker = PreheatTracker::default();
+        tracker.update(
+            START_MS,
+            Some(AbsenceTier::PreheatingReturn),
+            Some(return_at),
+            Some(17.0),
+            None,
+            Some(16.0),
+            Some(17.0),
+            TriggerRoom::Chambre,
+        );
+        assert!(tracker.salon.active.is_none());
+        let active = tracker.chambre.active.as_ref().unwrap();
+        assert_eq!(active.target_c, 17.0);
+        assert_eq!(active.trigger_room, TriggerRoom::Chambre);
+        assert_eq!(tracker.trigger_room, TriggerRoom::Chambre);
+    }
+    // PART 4 — blocks O-W: signals, inertia, sensors, evaluate/build_context, validate_finite
+
+    #[test]
+    fn chambre_signal_pins_the_calling_and_full_heat_boundaries() {
+        // TRV target exactly 24.0 is NOT closed (< boundary): calling.
+        let mut snap = base_snapshot();
+        snap.trv_temperature = valid(24.0);
+        snap.trv_current_temperature = valid(18.0);
+        assert_eq!(
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
+            (Some(1.0), false)
+        );
+        // Just below 24.0: closed.
+        let mut snap = base_snapshot();
+        snap.trv_temperature = valid(23.5);
+        assert_eq!(
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
+            (Some(0.0), false)
+        );
+        // Just above 24.0 with the boiler off: calling but u = 0.
+        let mut snap = base_snapshot();
+        snap.trv_temperature = valid(24.5);
+        snap.vicare_mode = valid(crate::domain::types::VicareMode::ForcedReduced);
+        assert_eq!(
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
+            (Some(0.0), false)
+        );
+        // Measured exactly at target - 0.5: partial modulation (not full heat).
+        let mut snap = base_snapshot();
+        snap.trv_temperature = valid(25.0);
+        snap.trv_current_temperature = valid(24.5);
+        assert_eq!(
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
+            (None, true)
+        );
+        // Just below the margin: full heat.
+        let mut snap = base_snapshot();
+        snap.trv_temperature = valid(25.0);
+        snap.trv_current_temperature = valid(24.45);
+        assert_eq!(
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
+            (Some(1.0), false)
+        );
+        // Just above the margin: partial modulation.
+        let mut snap = base_snapshot();
+        snap.trv_temperature = valid(25.0);
+        snap.trv_current_temperature = valid(24.55);
+        assert_eq!(
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
+            (None, true)
+        );
+        // Unknown sensor selector reads the TRV's own temperature (internal),
+        // not the bedroom sensor.
+        let mut snap = base_snapshot();
+        snap.trv_sensor = SensorReading::Unknown;
+        snap.bedroom_temperature = valid(24.8);
+        snap.trv_current_temperature = valid(18.0);
+        assert_eq!(
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
+            (Some(1.0), false)
+        );
+        // External mode with a missing bedroom temperature: disturbed.
+        let mut snap = base_snapshot();
+        snap.trv_sensor = valid("external".to_owned());
+        snap.bedroom_temperature = SensorReading::Unknown;
+        assert_eq!(
+            chambre_signal(&snap, &ValveLockState::Normal, false, false),
+            (None, true)
+        );
+        // Non-Normal valve lock states other than Locked also disturb.
+        let snap = base_snapshot();
+        let suspecting = ValveLockState::Suspecting {
+            anomaly_since_ms: 1,
+            accumulated_hot_ms: 2,
+            last_hot_boiler_ms: None,
+            last_recovery_ms: None,
+        };
+        assert_eq!(
+            chambre_signal(&snap, &suspecting, false, false),
+            (None, true)
+        );
+        let recovering = ValveLockState::AutoRecovering {
+            resume_at_ms: 1,
+            accumulated_hot_ms: 2,
+            last_hot_boiler_ms: 3,
+        };
+        assert_eq!(
+            chambre_signal(&snap, &recovering, false, false),
+            (None, true)
+        );
+    }
+
+    #[test]
+    fn inertia_decision_pins_the_frost_threshold_boundaries() {
+        let model = inertia_stop_model(0.0);
+        let outdoor = |_ts: i64| 5.0;
+        let sun = |_ts: i64| 0.0;
+        // Exactly 8.0 °C is not frost (< boundary): inside the band [8.0, 8.4).
+        assert_eq!(
+            decide(&model, Some(8.0), Some(8.4), true, 0, &outdoor, &sun),
+            "none"
+        );
+        // Just above 8.0 with a raised threshold mutant (8.1) would block.
+        assert_eq!(
+            decide(&model, Some(8.05), Some(8.45), true, 0, &outdoor, &sun),
+            "none"
+        );
+        // Just below 8.0: frost, outside the band.
+        assert_eq!(
+            decide(&model, Some(7.95), Some(8.35), true, 0, &outdoor, &sun),
+            "outside_band"
+        );
+    }
+
+    #[test]
+    fn with_optional_finite_emits_only_present_finite_values() {
+        let sensor = SensorValue::new("sensor.test", "ok");
+        let with = with_optional_finite(sensor.clone(), "k", Some(1.5));
+        assert_eq!(with.attributes.get("k").and_then(|v| v.as_f64()), Some(1.5));
+        // Non-finite and absent values emit no attribute at all.
+        for value in [
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            None,
+        ] {
+            let sensor = with_optional_finite(sensor.clone(), "k", value);
+            assert!(!sensor.attributes.contains_key("k"), "value {value:?}");
+        }
+    }
+
+    /// Summary with every field populated, for sensor pins.
+    fn full_summary() -> RoomModelSummary {
+        RoomModelSummary {
+            learned: true,
+            h: Some(1.5),
+            c: Some(0.02),
+            k: Some(0.3),
+            s: Some(0.7),
+            tau_min: Some(45.0),
+            tau_off_min: Some(90.0),
+            mae_c_h: Some(0.11),
+            select_mae_c_h: Some(0.22),
+            heat_windows: 9.0,
+            idle_windows: 8.5,
+            q_now: Some(0.4),
+            outdoor_mean_c: Some(6.5),
+            windows_ingested: 42,
+            model: Some(test_model()),
+        }
+    }
+
+    #[test]
+    fn room_model_sensor_pins_states_attributes_and_min_per_deg() {
+        // Available + learned -> ready, with every attribute mapped.
+        let sensor = room_model_sensor(
+            RoomId::Salon,
+            &full_summary(),
+            Some(16.0),
+            Some(5.0),
+            START_MS,
+        );
+        assert_eq!(sensor.entity_id, "sensor.hestia_salon_thermal_model");
+        assert_eq!(sensor.value, "ready");
+        assert_eq!(
+            sensor
+                .attributes
+                .get("heat_windows")
+                .and_then(|v| v.as_f64()),
+            Some(9.0)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("idle_windows")
+                .and_then(|v| v.as_f64()),
+            Some(8.5)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("windows_ingested")
+                .and_then(|v| v.as_u64()),
+            Some(42)
+        );
+        assert_eq!(
+            sensor.attributes.get("h").and_then(|v| v.as_f64()),
+            Some(1.5)
+        );
+        assert_eq!(
+            sensor.attributes.get("c").and_then(|v| v.as_f64()),
+            Some(0.02)
+        );
+        assert_eq!(
+            sensor.attributes.get("k").and_then(|v| v.as_f64()),
+            Some(0.3)
+        );
+        assert_eq!(
+            sensor.attributes.get("s").and_then(|v| v.as_f64()),
+            Some(0.7)
+        );
+        assert_eq!(
+            sensor.attributes.get("tau_min").and_then(|v| v.as_f64()),
+            Some(45.0)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("tau_off_min")
+                .and_then(|v| v.as_f64()),
+            Some(90.0)
+        );
+        assert_eq!(
+            sensor.attributes.get("mae_c_h").and_then(|v| v.as_f64()),
+            Some(0.11)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("select_mae_c_h")
+                .and_then(|v| v.as_f64()),
+            Some(0.22)
+        );
+        assert_eq!(
+            sensor.attributes.get("q_now").and_then(|v| v.as_f64()),
+            Some(0.4)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("outdoor_mean_c")
+                .and_then(|v| v.as_f64()),
+            Some(6.5)
+        );
+        // Minutes per degree at the three reference outdoor temperatures.
+        assert_close(
+            sensor
+                .attributes
+                .get("min_per_deg_0c")
+                .and_then(|v| v.as_f64())
+                .unwrap(),
+            122.57198889128956,
+        );
+        assert_close(
+            sensor
+                .attributes
+                .get("min_per_deg_5c")
+                .and_then(|v| v.as_f64())
+                .unwrap(),
+            75.30274846003321,
+        );
+        assert_close(
+            sensor
+                .attributes
+                .get("min_per_deg_10c")
+                .and_then(|v| v.as_f64())
+                .unwrap(),
+            47.020288802570285,
+        );
+        // Available + not learned -> learning.
+        let mut summary = full_summary();
+        summary.learned = false;
+        let sensor = room_model_sensor(RoomId::Chambre, &summary, Some(16.0), Some(5.0), START_MS);
+        assert_eq!(sensor.entity_id, "sensor.hestia_chambre_thermal_model");
+        assert_eq!(sensor.value, "learning");
+        // Missing room temperature or outdoor reading -> unavailable.
+        let sensor = room_model_sensor(RoomId::Salon, &full_summary(), None, Some(5.0), START_MS);
+        assert_eq!(sensor.value, "unavailable");
+        let sensor = room_model_sensor(RoomId::Salon, &full_summary(), Some(16.0), None, START_MS);
+        assert_eq!(sensor.value, "unavailable");
+        // No solved model: no min_per_deg attributes.
+        let mut summary = full_summary();
+        summary.model = None;
+        let sensor = room_model_sensor(RoomId::Salon, &summary, Some(16.0), Some(5.0), START_MS);
+        assert!(!sensor.attributes.contains_key("min_per_deg_0c"));
+        // Non-finite optional values are omitted, never emitted as NaN.
+        let mut summary = full_summary();
+        summary.h = Some(f64::NAN);
+        summary.mae_c_h = Some(f64::INFINITY);
+        let sensor = room_model_sensor(RoomId::Salon, &summary, Some(16.0), Some(5.0), START_MS);
+        assert!(!sensor.attributes.contains_key("h"));
+        assert!(!sensor.attributes.contains_key("mae_c_h"));
+    }
+
+    #[test]
+    fn preheat_sensor_pins_all_arms_attributes_and_recent_results() {
+        let snap = base_snapshot();
+        let mut config = DomainConfig::default();
+        config.thermal_control_mode = ThermalControlMode::Full;
+        let heating = heating_decision();
+        let mut tracker = PreheatTracker::default();
+        tracker.salon.results = vec![
+            PreheatResult {
+                return_at_ms: 0,
+                started_at_ms: 0,
+                target_c: 19.0,
+                reached_at_ms: Some(0),
+                offset_min: Some(-30.0),
+                trigger_room: TriggerRoom::Both,
+            },
+            PreheatResult {
+                return_at_ms: 0,
+                started_at_ms: 0,
+                target_c: 19.0,
+                reached_at_ms: None,
+                offset_min: None,
+                trigger_room: TriggerRoom::Salon,
+            },
+        ];
+        let summary = full_summary();
+        // Both adaptive: the boiler lead is the max, mode is the config mode.
+        let sensor = preheat_sensor(
+            &snap,
+            &config,
+            &heating,
+            &tracker,
+            &summary,
+            Some(60),
+            Some(90),
+            TriggerRoom::Chambre,
+            "stop",
+            true,
+            false,
+            Some(5.0),
+            START_MS,
+        );
+        assert_eq!(sensor.entity_id, "sensor.hestia_preheat_estimate");
+        assert_eq!(sensor.value, "90");
+        assert_eq!(
+            sensor.attributes.get("mode").and_then(|v| v.as_str()),
+            Some("full")
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("boiler_preheat_min")
+                .and_then(|v| v.as_u64()),
+            Some(90)
+        );
+        assert_eq!(
+            sensor.attributes.get("fixed_min").and_then(|v| v.as_u64()),
+            Some(180)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("safety_margin_min")
+                .and_then(|v| v.as_u64()),
+            Some(15)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("tracker_state")
+                .and_then(|v| v.as_str()),
+            Some("idle")
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("trigger_room")
+                .and_then(|v| v.as_str()),
+            Some("chambre")
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("samples_count")
+                .and_then(|v| v.as_u64()),
+            Some(42)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("salon_optimal_stop_active")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("chambre_optimal_stop_active")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("inertia_shadow_decision")
+                .and_then(|v| v.as_str()),
+            Some("stop")
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("salon_adaptive_min")
+                .and_then(|v| v.as_f64()),
+            Some(60.0)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("chambre_adaptive_min")
+                .and_then(|v| v.as_f64()),
+            Some(90.0)
+        );
+        assert_eq!(
+            sensor.attributes.get("target_c").and_then(|v| v.as_f64()),
+            Some(19.0)
+        );
+        assert_eq!(
+            sensor.attributes.get("outdoor_c").and_then(|v| v.as_f64()),
+            Some(5.0)
+        );
+        // Salon statistics over counted results (the salon-triggered missed
+        // result counts; hit rate 0/1... both results count for TriggerRoom::Salon:
+        // trigger != Chambre -> both count; hits: -30 <= 0 yes, None no -> 1/2).
+        assert_eq!(
+            sensor
+                .attributes
+                .get("hit_rate_pct")
+                .and_then(|v| v.as_f64()),
+            Some(50.0)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("last_offset_min")
+                .and_then(|v| v.as_f64()),
+            None
+        );
+        // recent_results: most recent first, "offset:room" or "missed:room".
+        let recent = sensor
+            .attributes
+            .get("recent_results")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].as_str(), Some("missed:salon"));
+        assert_eq!(recent[1].as_str(), Some("-30.0:both"));
+        // Salon only adaptive: the salon value drives the boiler lead.
+        let sensor = preheat_sensor(
+            &snap,
+            &config,
+            &heating,
+            &tracker,
+            &summary,
+            Some(60),
+            None,
+            TriggerRoom::Salon,
+            "none",
+            false,
+            false,
+            None,
+            START_MS,
+        );
+        assert_eq!(sensor.value, "60");
+        assert!(!sensor.attributes.contains_key("chambre_adaptive_min"));
+        assert!(!sensor.attributes.contains_key("outdoor_c"));
+        // Chambre only adaptive.
+        let sensor = preheat_sensor(
+            &snap,
+            &config,
+            &heating,
+            &tracker,
+            &summary,
+            None,
+            Some(90),
+            TriggerRoom::Both,
+            "none",
+            false,
+            false,
+            None,
+            START_MS,
+        );
+        assert_eq!(sensor.value, "90");
+        assert!(!sensor.attributes.contains_key("salon_adaptive_min"));
+        // Neither adaptive: fixed fallback, mode fixed_fallback.
+        let sensor = preheat_sensor(
+            &snap,
+            &config,
+            &heating,
+            &tracker,
+            &summary,
+            None,
+            None,
+            TriggerRoom::Both,
+            "none",
+            false,
+            false,
+            None,
+            START_MS,
+        );
+        assert_eq!(sensor.value, "180");
+        assert_eq!(
+            sensor.attributes.get("mode").and_then(|v| v.as_str()),
+            Some("fixed_fallback")
+        );
+        // Not estimable (no salon target): state unknown.
+        let mut heating = heating_decision();
+        heating.salon_target = None;
+        let sensor = preheat_sensor(
+            &snap,
+            &config,
+            &heating,
+            &tracker,
+            &summary,
+            Some(60),
+            Some(90),
+            TriggerRoom::Both,
+            "none",
+            false,
+            false,
+            None,
+            START_MS,
+        );
+        assert_eq!(sensor.value, "unknown");
+        assert!(!sensor.attributes.contains_key("target_c"));
+        // Not estimable (salon temperature missing): state unknown.
+        let mut snap = base_snapshot();
+        snap.salon_temperature = SensorReading::Unknown;
+        let sensor = preheat_sensor(
+            &snap,
+            &config,
+            &heating_decision(),
+            &tracker,
+            &summary,
+            Some(60),
+            Some(90),
+            TriggerRoom::Both,
+            "none",
+            false,
+            false,
+            None,
+            START_MS,
+        );
+        assert_eq!(sensor.value, "unknown");
+        // A non-finite salon target is filtered out of the attributes.
+        let mut heating = heating_decision();
+        heating.salon_target = Some(f64::NAN);
+        let sensor = preheat_sensor(
+            &salon_valid_snapshot(),
+            &config,
+            &heating,
+            &tracker,
+            &summary,
+            Some(60),
+            Some(90),
+            TriggerRoom::Both,
+            "none",
+            false,
+            false,
+            None,
+            START_MS,
+        );
+        assert!(!sensor.attributes.contains_key("target_c"));
+        // recent_results keeps only the 5 most recent, most recent first.
+        let mut tracker = PreheatTracker::default();
+        for index in 0..7 {
+            tracker.salon.results.push(PreheatResult {
+                return_at_ms: index,
+                started_at_ms: 0,
+                target_c: 19.0,
+                reached_at_ms: Some(0),
+                offset_min: Some(index as f64),
+                trigger_room: TriggerRoom::Both,
+            });
+        }
+        let sensor = preheat_sensor(
+            &salon_valid_snapshot(),
+            &config,
+            &heating_decision(),
+            &tracker,
+            &summary,
+            None,
+            None,
+            TriggerRoom::Both,
+            "none",
+            false,
+            false,
+            None,
+            START_MS,
+        );
+        let recent = sensor
+            .attributes
+            .get("recent_results")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(recent.len(), 5);
+        assert_eq!(recent[0].as_str(), Some("6.0:both"));
+        assert_eq!(recent[4].as_str(), Some("2.0:both"));
+    }
+
+    /// Snapshot with a valid salon temperature (helper for the sensor tests).
+    fn salon_valid_snapshot() -> WorldSnapshot {
+        base_snapshot()
+    }
+
+    #[test]
+    fn evaluate_wires_context_targets_observations_and_inertia() {
+        let config = DomainConfig::default();
+        let aeration = AerationDecision {
+            chambre_active: false,
+            salon_active: false,
+            ..AerationDecision::default()
+        };
+        // Episode targets come from the context, not from the heating decision.
+        let mut snap = base_snapshot();
+        snap.return_expected_ms = valid(START_MS + 180 * 60_000);
+        let mut state = EngineState::default();
+        let mut heating = heating_decision();
+        heating.absence_tier = Some(AbsenceTier::PreheatingReturn);
+        heating.salon_target = Some(25.0);
+        heating.bedroom_target = Some(26.0);
+        let mut context = ThermalContext::shadow();
+        context.salon_target_c = Some(19.0);
+        context.chambre_target_c = Some(17.0);
+        let _ = evaluate(
+            &snap, &mut state, START_MS, &config, &heating, &aeration, &context,
+        );
+        assert_eq!(
+            state
+                .thermal
+                .preheat
+                .salon
+                .active
+                .as_ref()
+                .unwrap()
+                .target_c,
+            19.0
+        );
+        assert_eq!(
+            state
+                .thermal
+                .preheat
+                .chambre
+                .active
+                .as_ref()
+                .unwrap()
+                .target_c,
+            17.0
+        );
+        // Observations are wired to the right room temperatures.
+        assert_eq!(state.thermal.salon.last_obs.unwrap().temp_c, Some(19.0));
+        assert_eq!(state.thermal.chambre.last_obs.unwrap().temp_c, Some(18.0));
+        // An unknown return expectation starts no episode.
+        let mut snap = base_snapshot();
+        snap.return_expected_ms = SensorReading::Unknown;
+        let mut state = EngineState::default();
+        let _ = evaluate(
+            &snap, &mut state, START_MS, &config, &heating, &aeration, &context,
+        );
+        assert!(state.thermal.preheat.salon.active.is_none());
+        // A missing inertia decision republishes as "none".
+        let mut heating = heating_decision();
+        heating.inertia_decision = None;
+        let mut state = EngineState::default();
+        let snap = base_snapshot();
+        let decision = evaluate(
+            &snap, &mut state, START_MS, &config, &heating, &aeration, &context,
+        );
+        let preheat = decision
+            .sensors
+            .iter()
+            .find(|s| s.entity_id == "sensor.hestia_preheat_estimate")
+            .unwrap();
+        assert_eq!(
+            preheat
+                .attributes
+                .get("inertia_shadow_decision")
+                .and_then(|v| v.as_str()),
+            Some("none")
+        );
+        // A daytime weather outage disturbs both rooms (|| not &&).
+        let mut config = DomainConfig::default();
+        config.weather_entity_configured = true;
+        let mut snap = base_snapshot();
+        snap.sun_elevation_deg = valid(30.0);
+        snap.weather_condition = SensorReading::Unavailable;
+        snap.weather_cloud_coverage = SensorReading::Unavailable;
+        let mut state = EngineState::default();
+        let context = ThermalContext::shadow();
+        let _ = evaluate(
+            &snap,
+            &mut state,
+            START_MS,
+            &config,
+            &heating_decision(),
+            &aeration,
+            &context,
+        );
+        assert!(!state.thermal.salon.last_obs.unwrap().clean);
+        assert!(!state.thermal.chambre.last_obs.unwrap().clean);
+    }
+
+    #[test]
+    fn build_context_pins_fallbacks_passthrough_and_the_boiler_ceiling() {
+        // Fallback outdoor: the salon's learned outdoor mean when the snapshot
+        // reading is missing.
+        let mut snap = context_snapshot();
+        snap.outside_temperature = SensorReading::Unknown;
+        snap.hourly_forecast = Vec::new();
+        let mut state = EngineState::default();
+        state.thermal.salon.outdoor_sum = 15.0;
+        state.thermal.salon.outdoor_weight = 2.0; // mean 7.5
+        let config = DomainConfig::default();
+        let context = build_context(&snap, &state, START_MS, &config);
+        assert_close((context.outdoor_fn)(START_MS), 7.5);
+        // Fresh learner: the literal 0.0 fallback.
+        let state = EngineState::default();
+        let context = build_context(&snap, &state, START_MS, &config);
+        assert_close((context.outdoor_fn)(START_MS), 0.0);
+        // Valid snapshot reading wins over the learner statistic.
+        let mut snap = context_snapshot();
+        snap.outside_temperature = valid(3.0);
+        snap.hourly_forecast = Vec::new();
+        let mut state = EngineState::default();
+        state.thermal.salon.outdoor_sum = 15.0;
+        state.thermal.salon.outdoor_weight = 2.0;
+        let context = build_context(&snap, &state, START_MS, &config);
+        assert_close((context.outdoor_fn)(START_MS), 3.0);
+        // Mode and chambre stop time pass through from the config.
+        let mut config = DomainConfig::default();
+        config.thermal_control_mode = ThermalControlMode::Schedule;
+        config.chambre_stop_time = Some((22, 30));
+        let snap = context_snapshot();
+        let state = EngineState::default();
+        let context = build_context(&snap, &state, START_MS, &config);
+        assert_eq!(context.mode, ThermalControlMode::Schedule);
+        assert_eq!(context.chambre_stop_time, Some((22, 30)));
+        // Boiler ceiling: a learned slow salon clamps the lead to 360 min.
+        let mut snap = context_snapshot();
+        snap.salon_temperature = valid(10.0);
+        let mut state = EngineState::default();
+        state.thermal.salon = crafted_learner([2.0, 0.0, 0.05, 0.0], 45.0, 90.0, 0.0, 8.0, 8.0);
+        let config = DomainConfig::default();
+        let context = build_context(&snap, &state, START_MS, &config);
+        assert_eq!(context.boiler_preheat_before_ms, 360 * 60_000);
+        assert_eq!(context.chambre_preheat_ms, None);
+        assert_eq!(context.trigger_room, TriggerRoom::Salon);
+    }
+
+    /// ThermalFit with one field set to NaN.
+    fn fit_with_nan(set: impl Fn(&mut ThermalFit)) -> ThermalFit {
+        let mut fit = ThermalFit::default();
+        set(&mut fit);
+        fit
+    }
+
+    #[test]
+    fn validate_finite_rejects_each_non_finite_fit_field() {
+        assert!(ThermalFit::default().validate_finite("salon", 0).is_ok());
+        let cases: [fn(&mut ThermalFit); 22] = [
+            |f| f.tau_min = f64::NAN,
+            |f| f.tau_off_min = f64::NAN,
+            |f| f.a11 = f64::NAN,
+            |f| f.a12 = f64::NAN,
+            |f| f.a13 = f64::NAN,
+            |f| f.a14 = f64::NAN,
+            |f| f.a22 = f64::NAN,
+            |f| f.a23 = f64::NAN,
+            |f| f.a24 = f64::NAN,
+            |f| f.a33 = f64::NAN,
+            |f| f.a34 = f64::NAN,
+            |f| f.a44 = f64::NAN,
+            |f| f.b1 = f64::NAN,
+            |f| f.b2 = f64::NAN,
+            |f| f.b3 = f64::NAN,
+            |f| f.b4 = f64::NAN,
+            |f| f.error = f64::NAN,
+            |f| f.weight = f64::NAN,
+            |f| f.usual = f64::NAN,
+            |f| f.select_err = f64::NAN,
+            |f| f.select_w = f64::NAN,
+            |f| f.q = f64::NAN,
+        ];
+        for (index, set) in cases.iter().enumerate() {
+            assert!(
+                fit_with_nan(set).validate_finite("salon", 0).is_err(),
+                "case {index}"
+            );
+        }
+        // Infinite values are rejected too, and the message names the field.
+        assert!(fit_with_nan(|f| f.q_area = f64::INFINITY)
+            .validate_finite("salon", 0)
+            .is_err());
+        assert!(fit_with_nan(|f| f.q_out_area = f64::NAN)
+            .validate_finite("salon", 0)
+            .is_err());
+        assert_eq!(
+            fit_with_nan(|f| f.a11 = f64::NAN)
+                .validate_finite("salon", 3)
+                .unwrap_err(),
+            "thermal.salon.fits[3].a11 must be finite"
+        );
+    }
+
+    #[test]
+    fn validate_finite_rejects_each_non_finite_learner_field() {
+        let learner = RoomThermalLearner::default();
+        assert!(learner.validate_finite("salon").is_ok());
+        // Each scalar field alone.
+        let scalars: [fn(&mut RoomThermalLearner); 11] = [
+            |l| l.heat_windows = f64::NAN,
+            |l| l.idle_windows = f64::NAN,
+            |l| l.outdoor_sum = f64::NAN,
+            |l| l.outdoor_weight = f64::NAN,
+            |l| l.outdoor_min_c = f64::NAN,
+            |l| l.outdoor_max_c = f64::NAN,
+            |l| l.window.start_temp_c = f64::NAN,
+            |l| l.window.duration_min = f64::NAN,
+            |l| l.window.t_area = f64::NAN,
+            |l| l.window.t_out_area = f64::NAN,
+            |l| l.window.s_area = f64::NAN,
+        ];
+        for (index, set) in scalars.iter().enumerate() {
+            let mut learner = RoomThermalLearner::default();
+            set(&mut learner);
+            assert!(learner.validate_finite("salon").is_err(), "scalar {index}");
+        }
+        // A non-finite value inside any candidate fit is rejected.
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[2].b4 = f64::NAN;
+        assert_eq!(
+            learner.validate_finite("salon").unwrap_err(),
+            "thermal.salon.fits[2].b4 must be finite"
+        );
+        // last_obs optional fields and sun.
+        for set in [
+            (|l: &mut RoomThermalLearner| {
+                l.last_obs = Some(LastObservation {
+                    ts_ms: 0,
+                    temp_c: Some(f64::NAN),
+                    outdoor_c: None,
+                    sun: 0.0,
+                    u: None,
+                    clean: false,
+                })
+            }) as fn(&mut RoomThermalLearner),
+            |l| {
+                l.last_obs = Some(LastObservation {
+                    ts_ms: 0,
+                    temp_c: None,
+                    outdoor_c: Some(f64::NAN),
+                    sun: 0.0,
+                    u: None,
+                    clean: false,
+                })
+            },
+            |l| {
+                l.last_obs = Some(LastObservation {
+                    ts_ms: 0,
+                    temp_c: None,
+                    outdoor_c: None,
+                    sun: 0.0,
+                    u: Some(f64::NAN),
+                    clean: false,
+                })
+            },
+            |l| {
+                l.last_obs = Some(LastObservation {
+                    ts_ms: 0,
+                    temp_c: None,
+                    outdoor_c: None,
+                    sun: f64::NAN,
+                    u: None,
+                    clean: false,
+                })
+            },
+        ] {
+            let mut learner = RoomThermalLearner::default();
+            set(&mut learner);
+            assert!(learner.validate_finite("salon").is_err());
+        }
+        // Finite last_obs passes.
+        let mut learner = RoomThermalLearner::default();
+        learner.last_obs = Some(LastObservation {
+            ts_ms: 0,
+            temp_c: Some(19.0),
+            outdoor_c: Some(5.0),
+            sun: 0.0,
+            u: Some(1.0),
+            clean: true,
+        });
+        assert!(learner.validate_finite("salon").is_ok());
+    }
+
+    #[test]
+    fn validate_finite_rejects_non_finite_preheat_fields() {
+        // Active episode target.
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.active = Some(ActivePreheat {
+            return_at_ms: 0,
+            started_at_ms: 0,
+            target_c: f64::NAN,
+            trigger_room: TriggerRoom::Both,
+            reached_at_ms: None,
+        });
+        assert_eq!(
+            tracker.validate_finite("salon").unwrap_err(),
+            "thermal.preheat.salon.active.target_c must be finite"
+        );
+        // Recorded result target and offset.
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.results.push(PreheatResult {
+            return_at_ms: 0,
+            started_at_ms: 0,
+            target_c: 19.0,
+            reached_at_ms: None,
+            offset_min: None,
+            trigger_room: TriggerRoom::Both,
+        });
+        tracker.results.push(PreheatResult {
+            return_at_ms: 0,
+            started_at_ms: 0,
+            target_c: f64::NAN,
+            reached_at_ms: None,
+            offset_min: None,
+            trigger_room: TriggerRoom::Both,
+        });
+        assert_eq!(
+            tracker.validate_finite("chambre").unwrap_err(),
+            "thermal.preheat.chambre.results[1].target_c must be finite"
+        );
+        let mut tracker = RoomPreheatTracker::default();
+        tracker.results.push(PreheatResult {
+            return_at_ms: 0,
+            started_at_ms: 0,
+            target_c: 19.0,
+            reached_at_ms: Some(0),
+            offset_min: Some(f64::INFINITY),
+            trigger_room: TriggerRoom::Both,
+        });
+        assert!(tracker.validate_finite("salon").is_err());
+        // Finite state passes; the tracker delegates both rooms.
+        let tracker = PreheatTracker::default();
+        assert!(tracker.validate_finite().is_ok());
+        let mut tracker = PreheatTracker::default();
+        tracker.chambre.active = Some(ActivePreheat {
+            return_at_ms: 0,
+            started_at_ms: 0,
+            target_c: f64::NAN,
+            trigger_room: TriggerRoom::Both,
+            reached_at_ms: None,
+        });
+        assert_eq!(
+            tracker.validate_finite().unwrap_err(),
+            "thermal.preheat.chambre.active.target_c must be finite"
+        );
+        // ThermalState delegates to both learners and the preheat tracker.
+        let state = ThermalState::default();
+        assert!(state.validate_finite().is_ok());
+        let mut state = ThermalState::default();
+        state.chambre.heat_windows = f64::NAN;
+        assert!(state.validate_finite().is_err());
+    }
+    // PART 5 — gap-covering tests identified from the pass-1 survivor analysis
+
+    #[test]
+    fn build_weather_fns_pins_the_current_condition_cover_path() {
+        // No forecast points: the current condition drives the cover
+        // (condition_cover("cloudy") = 0.9 -> raw 90 %), with a valid frozen
+        // elevation of 30 degrees.
+        let mut snap = base_snapshot();
+        snap.sun_elevation_deg = valid(30.0);
+        snap.weather_condition = valid("cloudy".to_owned());
+        snap.hourly_forecast = Vec::new();
+        let (_outdoor_fn, sun_fn) = build_weather_fns(&snap, None, true, 5.0);
+        // sin(30°) * cloud_factor(0.9) — a `* 100.0` mutant on the condition
+        // path changes the cover and therefore the signal.
+        assert_close(sun_fn(START_MS), 0.23790677194631024);
+        assert_close(sun_fn(START_MS + 3_600_000), 0.23790677194631024);
+    }
+
+    #[test]
+    fn interpolate_pins_a_later_window_with_non_collinear_points() {
+        // Three non-collinear points: only the second window contains 250.
+        // A `&&` -> `||` mutant matches the first window and returns 15.0.
+        let points = [(100, 0.0), (200, 10.0), (300, 50.0)];
+        assert_eq!(interpolate(&points, 250, 7.5), 30.0);
+        assert_eq!(interpolate(&points, 150, 7.5), 5.0);
+        assert_eq!(interpolate(&points, 50, 7.5), 0.0);
+        assert_eq!(interpolate(&points, 350, 7.5), 50.0);
+    }
+
+    #[test]
+    fn observe_pins_the_zero_dt_and_backward_step_branches() {
+        // A repeated timestamp updates the last observation but does NOT
+        // re-anchor q or reset the window (a `<` -> `==`/`<=` mutant on the
+        // backward-clock guard would call start_fresh instead).
+        let mut learner = RoomThermalLearner::default();
+        learner.observe(START_MS, clean_obs(19.0, 5.0, 0.0, 1.0));
+        learner.observe(START_MS + 60_000, clean_obs(19.0, 5.0, 0.0, 1.0));
+        assert_eq!(learner.window.duration_min, 1.0);
+        assert_eq!(learner.fits[0].q_area, 1.0);
+        learner.observe(START_MS + 60_000, clean_obs(19.0, 5.0, 0.0, 0.0));
+        assert_eq!(learner.window.duration_min, 1.0, "dt == 0 keeps the window");
+        assert_eq!(learner.fits[0].q_area, 1.0, "dt == 0 does not re-anchor");
+        assert_eq!(learner.fits[0].q, 1.0);
+        assert_eq!(learner.last_obs.unwrap().u, Some(0.0), "last_obs updated");
+        // A backward step resets cleanly: no negative integration (a `==`
+        // mutant on `dt_min < 0.0` would integrate a negative interval).
+        let mut learner = RoomThermalLearner::default();
+        learner.observe(START_MS, clean_obs(19.0, 5.0, 0.0, 1.0));
+        learner.observe(START_MS + 60_000, clean_obs(19.0, 5.0, 0.0, 1.0));
+        learner.observe(START_MS, clean_obs(19.0, 5.0, 0.0, 1.0));
+        assert_eq!(learner.window.duration_min, 0.0, "backward step resets");
+        assert_eq!(learner.fits[0].q_area, 0.0);
+        assert_eq!(learner.windows_ingested, 0);
+    }
+
+    #[test]
+    fn observe_pins_the_disturbed_interval_guard() {
+        // Clean observation after a disturbed one: the interval is dropped
+        // (a `||` -> `&&` mutant on `!clean || !prev.clean || dt > MAX_GAP`
+        // would integrate across the disturbed stretch).
+        let mut learner = RoomThermalLearner::default();
+        learner.observe(
+            START_MS,
+            RoomObservation {
+                temp_c: Some(19.0),
+                outdoor_c: Some(5.0),
+                sun: 0.0,
+                u: Some(1.0),
+                disturbed: true,
+            },
+        );
+        learner.observe(START_MS + 60_000, clean_obs(19.0, 5.0, 0.0, 1.0));
+        assert_eq!(learner.window.duration_min, 0.0);
+        assert_eq!(learner.window.start_ms, Some(START_MS + 60_000));
+        assert_eq!(learner.fits[0].q_area, 0.0);
+        // Disturbed observation after a clean one: same drop.
+        let mut learner = RoomThermalLearner::default();
+        learner.observe(START_MS, clean_obs(19.0, 5.0, 0.0, 1.0));
+        learner.observe(
+            START_MS + 60_000,
+            RoomObservation {
+                temp_c: Some(19.0),
+                outdoor_c: Some(5.0),
+                sun: 0.0,
+                u: Some(1.0),
+                disturbed: true,
+            },
+        );
+        assert_eq!(learner.window.duration_min, 0.0);
+        assert_eq!(learner.window.start_ms, None);
+        assert_eq!(learner.fits[0].q_area, 0.0);
+    }
+
+    #[test]
+    fn close_window_outdoor_max_tracks_a_colder_third_window() {
+        // Third window colder than the running max: the max decays toward it
+        // (pins the max-line pull mutants that the warmer second window
+        // masks behind the .max() clamp).
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window(&mut learner, 15.0, 19.0); // outdoor mean 5.0
+        close_crafted_window_full(&mut learner, 15.0, 0.0, 570.0, 270.0, 19.0); // 9.0
+        close_crafted_window_full(&mut learner, 15.0, 0.0, 570.0, 90.0, 19.0); // 3.0
+        let pull = 1.0 - F_LITERAL;
+        // min clamps to the new mean 3.0; max decays: 9.0 + (3.0 - 9.0) * pull.
+        assert_eq!(learner.outdoor_min_c, 3.0);
+        assert_close(learner.outdoor_max_c, 9.0 + (3.0 - 9.0) * pull);
+        let sum_w2 = 5.0 * F_LITERAL + 9.0;
+        assert_close(learner.outdoor_sum, sum_w2 * F_LITERAL + 3.0);
+        assert_close(learner.outdoor_weight, (F_LITERAL + 1.0) * F_LITERAL + 1.0);
+    }
+
+    #[test]
+    fn reselect_pins_the_error_division_with_distinct_weights() {
+        // err = select_err / select_w: a `%` mutant flips the ordering here
+        // (7.0/3.0 = 2.33 vs 5.0/3.0 = 1.67, but 7.0%3.0 = 1.0 < 5.0%3.0 = 2.0).
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[2].windows = 3;
+        learner.fits[2].select_w = 3.0;
+        learner.fits[2].select_err = 7.0;
+        learner.fits[5].windows = 3;
+        learner.fits[5].select_w = 3.0;
+        learner.fits[5].select_err = 5.0;
+        learner.reselect();
+        assert_eq!(learner.selected, Some(5));
+        // A `*` mutant flips this ordering (1.0/10.0 = 0.1 vs 2.0/3.0 = 0.67,
+        // but 1.0*10.0 = 10.0 > 2.0*3.0 = 6.0).
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[2].windows = 3;
+        learner.fits[2].select_w = 10.0;
+        learner.fits[2].select_err = 1.0;
+        learner.fits[5].windows = 3;
+        learner.fits[5].select_w = 3.0;
+        learner.fits[5].select_err = 2.0;
+        learner.reselect();
+        assert_eq!(learner.selected, Some(2));
+    }
+
+    #[test]
+    fn push_result_drains_the_excess_when_state_is_overflowed() {
+        // Pre-populated overflow (e.g. deserialized state): one push must
+        // drain down to the limit (a `-` -> `/` mutant on the excess
+        // computation would drain only len/20 instead of len-20).
+        let mut tracker = RoomPreheatTracker::default();
+        for index in 0..25 {
+            tracker.results.push(PreheatResult {
+                return_at_ms: index as i64,
+                started_at_ms: 0,
+                target_c: 19.0,
+                reached_at_ms: Some(0),
+                offset_min: Some(0.0),
+                trigger_room: TriggerRoom::Both,
+            });
+        }
+        tracker.push_result(PreheatResult {
+            return_at_ms: 25,
+            started_at_ms: 0,
+            target_c: 19.0,
+            reached_at_ms: Some(0),
+            offset_min: Some(0.0),
+            trigger_room: TriggerRoom::Both,
+        });
+        assert_eq!(tracker.results.len(), 20);
+        assert_eq!(tracker.results[0].return_at_ms, 6);
+        assert_eq!(tracker.results[19].return_at_ms, 25);
+    }
+
+    #[test]
+    fn inertia_decision_pins_the_projection_horizons_at_decision_level() {
+        let outdoor = |_ts: i64| 5.0;
+        let sun = |_ts: i64| 0.0;
+        // Stop horizon: tau_off = 25 -> min(2*25, 60) = 50 min. The peak at
+        // 50 min (19.1072) crosses the 19.09 target while the peak at the
+        // mutated horizon min(2+25, 60) = 27 min (19.0829) does not.
+        let stop_model = ThermalModel {
+            h: 10.0,
+            c: 0.02,
+            k: 0.02,
+            s: 0.0,
+            tau_min: 45.0,
+            tau_off_min: 25.0,
+            q_now: 0.15,
+        };
+        assert_eq!(
+            decide(
+                &stop_model,
+                Some(18.8),
+                Some(19.09),
+                true,
+                0,
+                &outdoor,
+                &sun
+            ),
+            "stop"
+        );
+        // Start horizon: tau_min = 40 -> min(2*40, 90) = 80 min. The trough at
+        // 80 min (18.58773) crosses target - 0.4 = 18.588 while the trough at
+        // the mutated horizon min(2+40, 90) = 42 min (18.58856) does not.
+        let start_model = ThermalModel {
+            h: 1.0,
+            c: 0.0,
+            k: 0.05,
+            s: 0.0,
+            tau_min: 40.0,
+            tau_off_min: 90.0,
+            q_now: 0.0,
+        };
+        assert_eq!(
+            decide(
+                &start_model,
+                Some(18.8),
+                Some(18.988),
+                false,
+                0,
+                &outdoor,
+                &sun
+            ),
+            "start"
+        );
+    }
+
+    #[test]
+    fn extreme_ahead_pins_the_heating_branch_turn() {
+        // u = 1 (heating branch tracks the minimum): the temperature falls,
+        // recovers by only ~0.025 (< TURN_MARGIN 0.05) at minute 11, then
+        // falls again — the tracking must continue to the horizon cap.
+        let model = ThermalModel {
+            h: 0.0,
+            c: 0.0,
+            k: 0.1,
+            s: 6.0,
+            tau_min: 45.0,
+            tau_off_min: 90.0,
+            q_now: 1.0,
+        };
+        let outdoor = |_ts: i64| 5.0;
+        let pulse = |ts: i64| {
+            let minute = (ts - START_MS) / 60_000;
+            if minute == 11 {
+                0.5
+            } else {
+                0.0
+            }
+        };
+        // Original: no break at the sub-margin recovery, extreme = t at the
+        // 90-minute cap. A `<` mutant on the turn guard breaks at minute 11
+        // and returns the first minimum (19.7519) instead.
+        assert_close(
+            model.extreme_ahead(20.0, 1.0, &outdoor, &pulse, START_MS, 600.0),
+            17.9528309680975,
+        );
+        assert_close(
+            model.extreme_ahead(20.0, 1.0, &outdoor, &pulse, START_MS, 90.0),
+            17.9528309680975,
+        );
+    }
+
+    // --- Lot 2 pass 3: targeted kills for the remaining pass-2 survivors -----
+
+    #[test]
+    fn noaa_elevation_pins_sub_hour_timestamps() {
+        // The minute/second terms of `hour_utc` are invisible to whole-hour
+        // pins: every operator mutant on that line moves the result by >= 4e-2
+        // degrees here, far outside the assert_close tolerance.
+        let t1 = chrono::DateTime::parse_from_rfc3339("2026-03-20T12:30:30Z")
+            .unwrap()
+            .timestamp_millis();
+        let t2 = chrono::DateTime::parse_from_rfc3339("2026-07-15T08:45:15Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_close(noaa_elevation_deg(t1, 49.0, 6.0), 39.546913317238804);
+        assert_close(noaa_elevation_deg(t2, -33.9, 151.2), -20.74397211474438);
+    }
+
+    #[test]
+    fn thermal_fit_add_decays_solar_and_outdoor_sums_exactly() {
+        // a44/b3/b4 stayed 0 in every pre-existing scenario, so their decay
+        // was unpinned. Two ingestions with nonzero x[2], x[3] and y.
+        let mut fit = ThermalFit::new(30.0, 30.0);
+        fit.add([1.0, 2.0, 3.0, 4.0], 5.0, 0.5, 2.0);
+        fit.add([0.0, 0.0, 1.0, 1.0], 2.0, 1.0, 0.25);
+        assert_close(fit.a44, 8.0 * F_LITERAL + 1.0);
+        assert_close(fit.b3, 7.5 * F_LITERAL + 2.0);
+        assert_close(fit.b4, 10.0 * F_LITERAL + 2.0);
+    }
+
+    #[test]
+    fn solve_drops_the_curve_parameter_when_the_check_fails_at_minus_twenty() {
+        // h = 2, c = -2: h - c*(-20) = -38 <= 0 drops c, while the symmetric
+        // [20, 20] check produced by deleting CURVE_CHECK's minus sign keeps
+        // it. Diagonal normal equations: 0.99 + RIDGE = 1.0 and
+        // 1.99 + RIDGE = 2.0 exactly, b1 + RIDGE*PRIOR[0] = 2.0 exactly.
+        let fit = ThermalFit {
+            a11: 0.99,
+            a22: 0.99,
+            a33: 0.99,
+            a44: 1.99,
+            b1: 1.99,
+            b2: -2.0,
+            b3: 0.5,
+            b4: 4.0,
+            error: 0.0,
+            weight: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(fit.solve(5.0), Some([2.0, 0.0, 0.5, 2.0]));
+    }
+
+    #[test]
+    fn solve_keeps_k_at_exactly_zero_without_dropping_it() {
+        // theta[2] == +0.0 exactly with column 2 coupled to column 3
+        // (a34 = 0.3): `< 0.0` keeps k, while a `<= 0.0` mutant drops it and
+        // the re-solve shifts theta[3] by one ulp (2.5000000000000004 -> 2.5).
+        let fit = ThermalFit {
+            a11: 0.99,
+            a22: 0.99,
+            a33: 0.99,
+            a34: 0.3,
+            a44: 1.99,
+            b1: 1.99,
+            b2: 0.0,
+            b3: 0.7500000000000001,
+            b4: 5.0,
+            error: 0.0,
+            weight: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(fit.solve(5.0), Some([2.0, 0.0, 0.0, 2.5000000000000004]));
+    }
+
+    #[test]
+    fn solve_keeps_s_at_the_exact_t_statistic_boundary() {
+        // theta[3] == SUN_T_MIN * sqrt(variance) exactly (variance > 0):
+        // `<` keeps s, a `<=` mutant drops it and re-solves theta[3] to 0.
+        // sqrt is IEEE correctly rounded, so the pin is platform-stable.
+        let fit = ThermalFit {
+            a11: 0.99,
+            a22: 0.99,
+            a33: 0.99,
+            a44: 1.99,
+            b1: 1.99,
+            b2: 0.0,
+            b3: 0.5,
+            b4: 0.35355339059327134,
+            error: 0.049999999999999656,
+            weight: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(fit.solve(5.0), Some([2.0, 0.0, 0.5, 0.17677669529663567]));
+    }
+
+    #[test]
+    fn gauss_solve_keeps_the_first_row_on_an_exact_pivot_tie() {
+        // |m[1][0]| == |m[0][0]| exactly: strict `>` keeps row 0 as pivot,
+        // while `>=` swaps in row 1 and the elimination path shifts x[0] by
+        // one ulp (9.999999999999986 -> 9.999999999999984).
+        let a = [
+            [0.1, 0.2, 0.0, 0.0],
+            [0.1, 0.3, 0.1, 0.0],
+            [0.0, 0.1, 0.2, 0.1],
+            [0.0, 0.0, 0.1, 0.3],
+        ];
+        assert_eq!(
+            gauss_solve(&a, &[1.0, 2.0, 3.0, 4.0]),
+            Some([
+                9.999999999999986,
+                6.661338147750939e-15,
+                9.999999999999995,
+                10.000000000000002
+            ])
+        );
+    }
+
+    #[test]
+    fn simulate_minutes_rejects_invalid_entries_before_consulting_weather() {
+        use std::cell::Cell;
+        let model = test_model();
+        let outdoor_calls = Cell::new(0);
+        let sun_calls = Cell::new(0);
+        let outdoor = |_ts: i64| {
+            outdoor_calls.set(outdoor_calls.get() + 1);
+            5.0
+        };
+        let sun = |_ts: i64| {
+            sun_calls.set(sun_calls.get() + 1);
+            0.0
+        };
+        // Non-finite current temperature: early None, weather never sampled
+        // (a `&&` mutant on the first disjunct proceeds and samples).
+        assert_eq!(
+            model.predict_minutes(f64::NAN, 19.0, &outdoor, &sun, START_MS, 10.0),
+            None
+        );
+        assert_eq!(outdoor_calls.get(), 0);
+        assert_eq!(sun_calls.get(), 0);
+        // Non-finite target: same early abort (kills both `||`->`&&` mutants).
+        assert_eq!(
+            model.predict_minutes(16.0, f64::NAN, &outdoor, &sun, START_MS, 10.0),
+            None
+        );
+        assert_eq!(outdoor_calls.get(), 0);
+        assert_eq!(sun_calls.get(), 0);
+        // Non-positive horizon: same early abort.
+        assert_eq!(
+            model.predict_minutes(16.0, 19.0, &outdoor, &sun, START_MS, 0.0),
+            None
+        );
+        assert_eq!(outdoor_calls.get(), 0);
+        assert_eq!(sun_calls.get(), 0);
+    }
+
+    #[test]
+    fn simulate_minutes_aborts_on_the_first_non_finite_weather_sample() {
+        use std::cell::Cell;
+        let model = test_model();
+        // Sun non-finite: original returns None after exactly one sample of
+        // each weather fn; a `&&` mutant keeps simulating NaN deltas for all
+        // 10 steps (0.0 * NaN is still NaN, so the result stays None).
+        let outdoor_calls = Cell::new(0);
+        let sun_calls = Cell::new(0);
+        let outdoor = |_ts: i64| {
+            outdoor_calls.set(outdoor_calls.get() + 1);
+            5.0
+        };
+        let sun_nan = |_ts: i64| {
+            sun_calls.set(sun_calls.get() + 1);
+            f64::NAN
+        };
+        assert_eq!(
+            model.predict_minutes(16.0, 19.0, &outdoor, &sun_nan, START_MS, 10.0),
+            None
+        );
+        assert_eq!(outdoor_calls.get(), 1);
+        assert_eq!(sun_calls.get(), 1);
+        // Outdoor non-finite, sun finite: same early abort.
+        let outdoor_calls = Cell::new(0);
+        let sun_calls = Cell::new(0);
+        let outdoor_nan = |_ts: i64| {
+            outdoor_calls.set(outdoor_calls.get() + 1);
+            f64::NAN
+        };
+        let sun = |_ts: i64| {
+            sun_calls.set(sun_calls.get() + 1);
+            0.0
+        };
+        assert_eq!(
+            model.predict_minutes(16.0, 19.0, &outdoor_nan, &sun, START_MS, 10.0),
+            None
+        );
+        assert_eq!(outdoor_calls.get(), 1);
+        assert_eq!(sun_calls.get(), 1);
+    }
+
+    #[test]
+    fn predict_minutes_pins_the_solar_gain_term() {
+        // s != 0 and sun != 0 make the `+ self.s * sun` delta term observable:
+        // `+`->`-` and `*`->`+` mutants both move the result by minutes.
+        let model = ThermalModel {
+            h: 10.0,
+            c: 0.02,
+            k: 0.4,
+            s: 2.0,
+            tau_min: 45.0,
+            tau_off_min: 90.0,
+            q_now: 0.0,
+        };
+        let outdoor = |_ts: i64| 5.0;
+        let sun = |_ts: i64| 0.5;
+        assert_close(
+            model
+                .predict_minutes(16.0, 19.0, &outdoor, &sun, START_MS, 1440.0)
+                .unwrap(),
+            90.68243604291884,
+        );
+    }
+
+    #[test]
+    fn simulate_minutes_treats_an_epsilon_span_as_instant_reach() {
+        // delta == fl(1e-12) exactly at minute 1 (h = 6e-11, q_avg = 1 because
+        // q == u, then /60): span.abs() == 1e-12 is not > 1e-12, so the
+        // interpolation branch is skipped and the reach counts as a full
+        // minute; a `>=` mutant interpolates the half-minute fraction instead.
+        // q_after's exp() is multiplied by (q - u) == 0, so the pin is exact.
+        let model = ThermalModel {
+            h: 6e-11,
+            c: 0.0,
+            k: 0.0,
+            s: 0.0,
+            tau_min: 45.0,
+            tau_off_min: 90.0,
+            q_now: 1.0,
+        };
+        let zero = |_ts: i64| 0.0;
+        assert_eq!(
+            model.predict_minutes(0.0, 5e-13, &zero, &zero, START_MS, 10.0),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn extreme_ahead_stops_sampling_weather_at_the_first_non_finite_value() {
+        use std::cell::Cell;
+        // Slow model (per-minute move << TURN_MARGIN): no turn break before
+        // minute 3. Sun turns non-finite at minute 3 — the original breaks
+        // there after 3 samples of each weather fn; a `&&` mutant keeps
+        // simulating NaN deltas to the 60-minute horizon cap. q == u == 0 makes
+        // q_after's exp() irrelevant, so the extreme pin is exact.
+        let model = ThermalModel {
+            h: 0.5,
+            c: 0.0,
+            k: 0.01,
+            s: 0.0,
+            tau_min: 45.0,
+            tau_off_min: 90.0,
+            q_now: 0.0,
+        };
+        let outdoor_calls = Cell::new(0);
+        let sun_calls = Cell::new(0);
+        let outdoor = |_ts: i64| {
+            outdoor_calls.set(outdoor_calls.get() + 1);
+            5.0
+        };
+        let sun = |ts: i64| {
+            sun_calls.set(sun_calls.get() + 1);
+            if (ts - START_MS) / 60_000 >= 3 {
+                f64::NAN
+            } else {
+                0.0
+            }
+        };
+        assert_eq!(
+            model.extreme_ahead(21.0, 0.0, &outdoor, &sun, START_MS, 600.0),
+            21.0
+        );
+        assert_eq!(outdoor_calls.get(), 3);
+        assert_eq!(sun_calls.get(), 3);
+    }
+
+    #[test]
+    fn close_window_decays_idle_counters_once_per_ingested_window() {
+        // Idle twin of close_window_decays_counters_once_per_ingested_window:
+        // q_mean == 0.2 == IDLE_WINDOW_Q exactly, ingested twice, so
+        // idle_windows = 1.0 * f + 1.0 (a `/=` mutant gives 1.0 / f + 1.0).
+        let mut learner = RoomThermalLearner::default();
+        close_crafted_window(&mut learner, 6.0, 19.0);
+        close_crafted_window(&mut learner, 6.0, 19.0);
+        assert_close(learner.idle_windows, F_LITERAL + 1.0);
+        assert_eq!(learner.heat_windows, 0.0);
+        assert_eq!(learner.windows_ingested, 2);
     }
 }

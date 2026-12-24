@@ -58,6 +58,16 @@ flowchart LR
   (nouvel état + commandes + alertes + capteurs + shadow_diffs). Aucune
   entrée/sortie réseau ou disque pendant l'évaluation → tests 100 %
   déterministes avec `FakeClock`.
+  Lot 3 : `heating::evaluate_with_thermal` calcule `HeatingDecision.reason`
+  (`HeatingReason`) et `blocked_until_ms` dans la **même passe** que
+  `desired_mode`/`commands` — le `CooldownStatus` partagé conditionne à
+  la fois la commande et l'attribut `blocked_until_ms` publié, donc
+  affichage et actionnement ne peuvent pas diverger. Le capteur
+  `sensor.hestia_heating_decision` (état = raison `snake_case`, attrs
+  `label` FR, `blocked_until_ms`, cibles, `absence_tier`,
+  `inertia_decision`, flags optimal-stop, `preheat_start` ISO-8601
+  Europe/Paris) est émis par `heating` et enregistré dans
+  `canonical_definitions` (`runtime/mod.rs`).
 - **Modèle thermique** (`domain/thermal.rs`, Lots 1-3) : apprenant 4×4
   WLS en ligne par pièce (22 candidats `τ`/`τ_off`, oubli 14 j **par fenêtre
   valide uniquement**), modèle solaire (`sun.sun` + `weather.*` optionnelle +
@@ -74,6 +84,51 @@ flowchart LR
   Prévisions `weather.get_forecasts` rafraîchies toutes
   30 min hors boucle domaine (tâche tokio dédiée, cache injecté dans
   `WorldSnapshot.hourly_forecast`, expiration 90 min).
+- **Risque de moisissure** (`domain/mold.rs`, DIN 4108-2 / EN ISO 13788) :
+  module pur appelé **après** `thermal::evaluate` ; estime `T_mur` /
+  `RH_mur` du point froid de chaque pièce configurée
+  (`WorldSnapshot.bedroom_humidity` / `salon_humidity`, entity_ids lus
+  depuis `HESTIA_*_HUMIDITY_ENTITY` et acceptés **dynamiquement** par le
+  filtre WS et le resync), machine à états persistée dans
+  `EngineState.mold` (alerte `≥ 80 %` pendant 60 min, hystérésis `< 75 %`,
+  trou > 20 min = reset du timer, anti-spam 24 h tolerant aux reculs
+  d'horloge). N'émet **aucune commande** ; publie 2 capteurs MQTT par
+  pièce configurée (`sensor.hestia_<pièce>_surface_humidity`,
+  `binary_sensor.hestia_<pièce>_mold_risk` — payload `None` = `unknown`
+  HA sur le capteur de surface et le binary sensor sans risque actif lors
+  d'une sonde morte), enregistrés dans `canonical_definitions(cfg)`
+  uniquement pour les pièces configurées.
+- **Gestionnaire de sonde TRV** (`domain/trv.rs`, Lot 1) : actif uniquement
+  si `HESTIA_TRV_FORCE_EXTERNAL=true` (défaut `false`) ; pilote
+  `select.thermostat1_sensor` pour réguler le TRV chambre sur `thermo_1` :
+  amorçage de la valeur externe puis bascule sur `external`, repli sur
+  `internal` après **30 min** de perte du capteur chambre (alerte
+  `trv_sensor_fallback_internal`, `Warning`, anti-spam 24 h), retour sur
+  `external` après **10 min** de validité continue, **≥ 30 min** entre deux
+  écritures de select. État persisté dans `EngineState.trv_sensor_mgr`
+  (entier/booléens uniquement, `#[serde(default)]`, aucune migration SQLite) ;
+  la valeur observée du select est la source de vérité et une proposition
+  n'avance jamais un cooldown (seul `EngineState::confirm` le fait, après
+  une écriture réussie — en shadow les confirmations n'arrivent jamais,
+  l'anti-spam d'alerte est donc horodaté à la proposition). Rafraîchissement
+  périodique de la valeur externe via `HESTIA_TRV_EXTERNAL_REFRESH_MIN`
+  (défaut 30 min, `0` = désactivé).
+- **Exercice hebdomadaire de vanne** (`domain/trv.rs`, Lot 4) : actif
+  uniquement si `HESTIA_TRV_EXERCISE_ENABLED=true` (défaut `false`) ;
+  séquence non bloquante `5 °C → 20 s → 25 °C → 60 s → cible normale`
+  (même patron `resume_at_ms` que `AutoRecovering`, zéro `sleep`) le
+  dimanche 12 h–20 h Europe/Paris, au plus une fois par 7 jours, avec
+  report jusqu'à 20 h puis saut de la semaine. Interrompue immédiatement
+  par gel / demande de chauffe / verrou de vanne / aération chambre /
+  lectures TRV invalides / flag désactivé (retour à `Idle` sans
+  `last_done_ms`, contrôle normal reprend la main). État persisté dans
+  `EngineState.trv_exercise` (entiers/enums uniquement,
+  `#[serde(default)]`, aucune migration SQLite ; un redémarrage en cours
+  de séquence reprend au `resume_at_ms` persisté). Écritures Zigbee
+  locales domaine `trv`, `vicare_cost = 0`, muettes en shadow ; pendant
+  l'exercice la fenêtre d'apprentissage thermique chambre est marquée
+  `disturbed` dans `thermal::evaluate` (appelé après `trv` dans la passe
+  moteur, donc la phase est déjà à jour).
 - **Lectures strictes** : `SensorReading<T>` =
   `Valid(T) | Unavailable | Unknown | NullAttribute | ParseError`. Toute
   donnée HA manquante, `null` ou non numeric est **explicite** ; le code
@@ -201,3 +256,16 @@ obligatoires : `ts`, `level`, `module`, `active_domains`, `tick_id`,
 `decision`, `reason`, `vicare_writes_today`, `latency_ms`. **Masquage garanti**
 de `HA_TOKEN`, `MQTT_PASS`, `DISCORD_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN` par
 implémentation `Debug` personnalisée dans `config.rs`. Filtre via `RUST_LOG`.
+
+## Intégration continue et mutation testing
+
+- **CI** (`.github/workflows/ci.yml`, push/PR sur `main`) : `fmt --check`,
+  `clippy --all-targets --all-features -D warnings`, `test --all-features` sur
+  toolchain stable avec cache cargo.
+- **Mutation testing** (`.github/workflows/mutation.yml`, hebdo + manuel) :
+  `cargo-mutants` sur le seul périmètre `src/domain/**` (config
+  `.cargo/mutants.toml`) — le moteur pur et ses tests unitaires déterministes
+  sont la garantie comportementale. Score ≥ 80 % par fichier et global, avec
+  cliquet (jamais bloquant pour les PR). Commandes locales
+  (`scripts/mutants.sh`) : [operations.md](operations.md) §13 ; score, exclusions
+  et journal de triage : [mutation-baseline.md](mutation-baseline.md).

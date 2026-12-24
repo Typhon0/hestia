@@ -48,6 +48,8 @@ pub fn base_snapshot() -> WorldSnapshot {
         frost_protection: valid(false),
         bedroom_temperature: valid(19.0),
         salon_temperature: valid(19.0),
+        bedroom_humidity: SensorReading::Unknown,
+        salon_humidity: SensorReading::Unknown,
         bedroom_battery: valid(100.0),
         salon_battery: valid(100.0),
         trv_temperature: valid(25.0),

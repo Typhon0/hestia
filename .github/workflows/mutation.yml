@@ -1,0 +1,198 @@
+name: mutation
+
+on:
+  schedule:
+    # Saturday 22:23 UTC (weekly, outside working hours).
+    - cron: "23 22 * * 6"
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "Optional space-separated list of Rust files to mutate (default: all of src/domain/** per .cargo/mutants.toml)"
+        required: false
+        default: ""
+      shards:
+        description: "Number of parallel shards (1-32, default 8)"
+        required: false
+        default: "8"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Shard plan
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          REQUESTED_SHARDS: ${{ inputs.shards }}
+        run: |
+          set -euo pipefail
+          shards="${REQUESTED_SHARDS:-8}"
+          case "${shards}" in
+            ''|*[!0-9]*)
+              echo "error: shards must be a positive integer, got: ${shards}" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${shards}" -lt 1 ] || [ "${shards}" -gt 32 ]; then
+            echo "error: shards must be between 1 and 32, got: ${shards}" >&2
+            exit 1
+          fi
+          matrix=$(python3 -c 'import json,sys; print(json.dumps({"shard": list(range(int(sys.argv[1])))}))' "${shards}")
+          {
+            echo "shards=${shards}"
+            echo "matrix=${matrix}"
+          } >> "${GITHUB_OUTPUT}"
+
+  mutate:
+    name: Mutate shard ${{ matrix.shard }}/${{ needs.plan.outputs.shards }}
+    needs: plan
+    runs-on: ubuntu-latest
+    # A shard exits non-zero when mutants survive (exit 2) or time out (exit 3):
+    # that is the normal triage signal, not a workflow failure. The report job
+    # decides pass/fail from the merged score.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@cargo-mutants
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo-mutants
+        env:
+          MUTANT_FILES: ${{ inputs.files }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARDS_TOTAL: ${{ needs.plan.outputs.shards }}
+        run: |
+          set -euo pipefail
+          cfg=.cargo/mutants.toml
+          if [ -n "${MUTANT_FILES}" ]; then
+            # cargo-mutants unions CLI -f with the config's examine_globs, so -f
+            # cannot narrow the scope; rewrite examine_globs in a temporary config
+            # copy instead (same mechanism as scripts/mutants.sh).
+            globs=""
+            for f in ${MUTANT_FILES}; do
+              globs="${globs}${globs:+, }\"${f}\""
+            done
+            cfg=$(mktemp /tmp/mutants-config.XXXXXX.toml)
+            sed "s|^examine_globs = .*|examine_globs = [${globs}]|" .cargo/mutants.toml > "${cfg}"
+            grep -qF "examine_globs = [${globs}]" "${cfg}"
+            echo "Scope: ${MUTANT_FILES}"
+          fi
+          # --output DIR writes results into DIR/mutants.out/.
+          cargo mutants --config "${cfg}" \
+            --shard "${SHARD_INDEX}/${SHARDS_TOTAL}" \
+            -j 2 \
+            --output "mutants.out-${SHARD_INDEX}"
+
+      - name: Upload shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants.out-${{ matrix.shard }}
+          path: mutants.out-${{ matrix.shard }}
+          if-no-files-found: warn
+          retention-days: 90
+
+  report:
+    name: Mutation score report
+    needs: [plan, mutate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download shard artifacts
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mutants.out-*
+          path: mutation-shards
+
+      - name: Merge shard results
+        run: |
+          set -euo pipefail
+          mkdir -p mutants.out
+          found=0
+          for c in caught missed timeout unviable; do
+            : > "mutants.out/${c}.txt"
+            while IFS= read -r f; do
+              cat "${f}" >> "mutants.out/${c}.txt"
+              found=$(( found + 1 ))
+            done < <(find mutation-shards -name "${c}.txt" 2>/dev/null)
+          done
+          if [ "${found}" -eq 0 ]; then
+            echo "error: no shard result files found — did every mutate shard fail?" >&2
+            exit 1
+          fi
+          wc -l mutants.out/*.txt
+
+      - name: Score against ratchet threshold
+        id: score
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          # Ratchet threshold lives in docs/mutation-baseline.md (machine-readable
+          # marker); floor is 80%, the cliquet never goes below it.
+          threshold=$(sed -n 's/<!-- mutation-ratchet: \([0-9.]*\) -->/\1/p' docs/mutation-baseline.md | head -n 1)
+          threshold="${threshold:-80}"
+          if awk -v t="${threshold}" 'BEGIN { exit !(t < 80) }'; then
+            echo "warning: ratchet threshold ${threshold} is below the 80% floor — clamping to 80"
+            threshold=80
+          fi
+          echo "threshold=${threshold}" >> "${GITHUB_OUTPUT}"
+          bash scripts/mutants.sh score mutants.out "${threshold}" | tee mutation-score.md
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "## Mutation testing report"
+            echo
+            echo "- Shards: ${{ needs.plan.outputs.shards }}"
+            echo "- Ratchet threshold: **${{ steps.score.outputs.threshold || '80' }}%** (floor 80%, cliquet — see docs/mutation-baseline.md)"
+            echo
+            if [ -f mutation-score.md ]; then
+              cat mutation-score.md
+            else
+              echo "> No score produced — see the merge/score step logs."
+            fi
+            echo
+            if [ "${{ steps.score.outcome }}" = "success" ]; then
+              echo "**Result: PASS** — global score meets the ratchet threshold."
+            else
+              echo "**Result: FAIL** — global score is below the ratchet threshold (or scoring failed)."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload merged report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-report
+          path: mutants.out
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Enforce ratchet
+        if: always()
+        run: |
+          if [ "${{ steps.score.outcome }}" != "success" ]; then
+            echo "Mutation score below the ratchet threshold — see the job summary." >&2
+            exit 1
+          fi

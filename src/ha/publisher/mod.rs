@@ -1304,6 +1304,64 @@ mod tests {
     }
 
     #[test]
+    fn ha_none_payload_reaches_the_broker_verbatim_on_binary_sensors() {
+        // HA matches binary_sensor state payloads against payload_on/payload_off
+        // and drops anything else ("No matching payload found", stale state
+        // kept). The literal payload `None` is HA's PAYLOAD_NONE sentinel: it
+        // sets the entity state to `unknown`. It must therefore reach the
+        // broker untouched by the on/off normalization — this is the payload
+        // the mold domain publishes for a dead probe (zero HA mismatch).
+        assert_eq!(normalize_binary_state("None"), "None");
+        assert_eq!(normalize_binary_state("on"), "on");
+        assert_eq!(normalize_binary_state("ON"), "on");
+        assert_eq!(normalize_binary_state("off"), "off");
+
+        let definition = definition(
+            "binary_sensor.hestia_chambre_mold_risk",
+            "hestia_chambre_mold_risk",
+        );
+        let latest = vec![SensorValue::new(
+            "binary_sensor.hestia_chambre_mold_risk",
+            "None",
+        )];
+        let plan = republish_plan(&[definition], &latest);
+        let discovery = payload_json(&plan[1]);
+        assert_eq!(discovery["payload_on"], "on");
+        assert_eq!(discovery["payload_off"], "off");
+        // State topic carries the sentinel verbatim; HA maps it to `unknown`.
+        assert_eq!(plan[2].topic, "hestia/state/hestia_chambre_mold_risk");
+        assert_eq!(plan[2].payload, "None");
+    }
+
+    #[test]
+    fn ha_none_payload_reaches_the_broker_verbatim_on_numeric_sensors() {
+        // A numeric HA sensor rejects the literal `unknown` with ValueError
+        // when unit/device_class/state_class are set. The mold surface sensor
+        // must therefore carry HA's `None` sentinel untouched to the broker.
+        let definition = definition(
+            "sensor.hestia_chambre_surface_humidity",
+            "hestia_chambre_surface_humidity",
+        )
+        .with_unit("%")
+        .with_device_class("humidity")
+        .with_state_class("measurement");
+        let latest = vec![SensorValue::new(
+            "sensor.hestia_chambre_surface_humidity",
+            "None",
+        )];
+        let plan = republish_plan(&[definition], &latest);
+        let discovery = payload_json(&plan[1]);
+        assert_eq!(discovery["unit_of_measurement"], "%");
+        assert_eq!(discovery["device_class"], "humidity");
+        assert_eq!(discovery["state_class"], "measurement");
+        assert_eq!(
+            plan[2].topic,
+            "hestia/state/hestia_chambre_surface_humidity"
+        );
+        assert_eq!(plan[2].payload, "None");
+    }
+
+    #[test]
     fn shadow_names_keep_the_full_shadow_entity_id() {
         let shadow = definition("sensor.hestia_shadow_alpha", "hestia_shadow_alpha");
         let plan = republish_plan(&[shadow], &[]);

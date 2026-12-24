@@ -47,6 +47,20 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
   tant que `t < 15 min` et départ > 50 °C.
 - **Sync sonde externe TRV** migrée dans `hestiad` (évite une écriture
   Zigbee silencieuse oubliée) — voir §2.
+- **Décision explicable (Lot 3)** : `HeatingDecision.reason: HeatingReason`
+  calculé dans la **même passe** que `desired_mode` et `commands` (zéro
+  dérive). Précedence verrouillée : `frost` > `sensors_lost` >
+  `cooldown_blocked` (changement de mode souhaité et bloqué) >
+  `preheating_return` > `away` (tier away et ne chauffe pas) >
+  `demand_both`/`demand_salon`/`demand_chambre` > `inertia_stop` (mode
+  `full` uniquement, inertie a coupé le salon sans demande chambre) >
+  `optimal_stop` (arrêt anticipé actif, aucune demande) > `idle` >
+  `unknown`. Publié sur `sensor.hestia_heating_decision` (état =
+  `snake_case` stable, attribut `label` = libellé FR). `blocked_until_ms`
+  = `since_ms + required_ms` exact quand le cooldown bloque, calculé par
+  le même `CooldownStatus` qui conditionne la commande — affichage et
+  actionnement ne peuvent pas diverger. Détail du capteur en
+  [ha-contract.md](ha-contract.md) §5.
 
 ## 2. Robinet thermostatique chambre — TRV (`trv.rs`)
 
@@ -77,12 +91,102 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
   - **réarmement bloqué en absence** (pas de réarmement temporisé sauvage) ;
     réarmement immédiat si corps > 18,0 °C / chambre > 16,5 °C / piles >
     30 % ; **rappel mobile au retour**.
+  - > [!CAUTION]
+    > **Mode `external` et détection de vanne bloquée** : le détecteur
+    > (`anomaly_input` / `physical_rearm`) utilise
+    > `climate.thermostat1.current_temperature` comme proxy du **corps de
+    > chauffe**. Si, en mode `external`, le climate affiche la valeur
+    > externe au lieu de la sonde interne, ce détecteur devient **aveugle**
+    > (ou déclenche à tort). Ne pas activer `HESTIA_TRV_FORCE_EXTERNAL=true`
+    > avant d'avoir exécuté le protocole de test manuel
+    > (docs/operations.md) et validé le Lot 5 (détection v2) si le climate
+    > suit la valeur externe.
 - **Surveillance matériel** : piles **< 2 350 mV**, défaut de calibration
   (délai 15 min), alarme de vanne ; anti-répétition d'alerte 24 h.
 - **Sync sonde externe** (`number.thermostat1_external_temperature_input`,
-  entier 0..55) si `select.thermostat1_sensor == external` : hystérésis
-  **±0,7 °C** autour du dernier entier envoyé + cooldown **15 min**
-  (anti-drain des piles Aqara E1 autour de 18,49 ↔ 18,51 °C).
+  entier **0..55**) : la valeur observée de l'input **prime** sur l'état
+  persisté `trv_last_external_value` (qui ne sert plus que de miroir de
+  diagnostic) :
+
+  | Entrée observée | Écriture ? |
+  | --- | --- |
+  | `Unavailable`, `ParseError`, `Valid` non fini | **non** (conservateur) |
+  | `Unknown` / `NullAttribute` | **oui** (cooldown 15 min) — corrige le bug « on croit avoir écrit 18 » |
+  | `Valid(v)` | oui si `round(T) ≠ round(v)` **et** `\|T − v\| ≥ 0,7 °C` (cooldown 15 min) |
+  | `Valid(v)` + rafraîchissement dû | **oui même inchangé** |
+
+  - **Précondition select** : écriture si le select observé est `external`
+    (comportement historique), **ou** en phase d'**amorçage** —
+    `HESTIA_TRV_FORCE_EXTERNAL=true`, select observé `internal` et chambre
+    valide **en continu ≥ 10 min**. Select observé `Unknown` → aucune
+    écriture (jamais d'écriture aveugle). Jamais d'écriture si la température
+    chambre n'est pas finie.
+  - **Rafraîchissement** (`HESTIA_TRV_EXTERNAL_REFRESH_MIN`, défaut **30**,
+    `0` = désactivé) : réécriture périodique même inchangée, uniquement si
+    select observé `external` + chambre valide + `now − dernier_sync ≥`
+    refresh_min (ou jamais synchronisé). Le cooldown **15 min** s'applique
+    aussi aux rafraîchissements : une valeur `< 15` est efficacement **15**.
+  - Hystérésis **±0,7 °C** autour de la valeur **observée** + cooldown
+    **15 min** (anti-drain des piles Aqara E1 autour de 18,49 ↔ 18,51 °C).
+- **Gestionnaire de sonde TRV** (`trv_sensor_mgr`, actif seulement si
+  `HESTIA_TRV_FORCE_EXTERNAL=true` ; sinon zéro commande select, zéro alerte,
+  état intact) :
+  - **Amorçage puis bascule** : chambre valide en continu **≥ 10 min** →
+    la valeur externe est écrite **même si le select est encore `internal`** ;
+    puis, une fois l'input observé `Valid(v)` avec
+    `\|v − round(chambre)\| < 1,0 °C` (le TRV a notre valeur) et le cooldown
+    select écoulé, commande `SetTrvSensor(External)`
+    (`select.select_option` sur `select.thermostat1_sensor`).
+  - **Repli** : chambre invalide en continu **≥ 30 min** alors que le select
+    est observé `external` → `SetTrvSensor(Internal)` + alerte
+    **`trv_sensor_fallback_internal`** (`Warning`, anti-spam **24 h**,
+    tolérant aux reculs d'horloge, horodatée à la proposition).
+  - **Retour sur `external`** dès que la chambre est valide **en continu
+    ≥ 10 min** (même chemin que l'amorçage, y compris après un repli).
+  - **≥ 30 min entre deux écritures de select**, dans les deux sens
+    (anti-battement) ; un recul d'horloge bloque prudemment l'écriture.
+  - **Bascule manuelle** d'un utilisateur vers `internal` alors que le flag
+    est actif et la chambre saine : **re-corrigée** par le chemin
+    Amorçage→External après le cooldown (comportement documenté, comme
+    `window_detection`).
+  - Select observé `Unknown`/`Unavailable` : aucune commande select (pas
+    d'écriture aveugle), trackers de validité mis à jour quand même.
+  - L'état observé du select est la **source de vérité** ; `fallback_active`
+    n'est qu'un drapeau de diagnostic posé à la proposition.
+- **Exercice hebdomadaire de vanne** (`trv_exercise`, Lot 4, actif seulement
+  si `HESTIA_TRV_EXERCISE_ENABLED=true`, défaut **false**) — évite le
+  grippage de la vanne pendant les longs arrêts estivaux :
+  - **Séquence non bloquante** (même patron `resume_at_ms` que
+    l'auto-rattrapage, **zéro `sleep`**) : `5 °C` (`Closing`, **20 s**) →
+    `25 °C` (`Opening`, **60 s**) → **retour à la cible normale** ;
+    `last_done_ms` n'est enregistré qu'à la fin du `Opening`.
+  - **Déclencheur** (toutes conditions requises) : dimanche **12 h–20 h**
+    Europe/Paris (fenêtre `[12, 20)` — reportée à chaque tick tant que la
+    fenêtre est ouverte, **sautée pour la semaine** après 20 h), **≥ 7 jours**
+    depuis le dernier exercice terminé (ou jamais fait), `valve_lock ==
+    Normal` **et** pas de verrou sécurité observé, **pas de gel**
+    (aucune pièce `< 8 °C`), pas d'aération chambre, chauffage **inactif**
+    (`heating_active == Some(false)`) **et aucune demande de chauffe
+    chambre** (bit persisté ou chambre `<` consigne), lectures TRV valides,
+    et **anti-battement 20 min respecté** avant le démarrage.
+  - **Pendant la séquence**, les pas de 20 s / 60 s **bypassent
+    l'anti-battement** (sinon la séquence ne pourrait jamais se terminer) ;
+    le retour à la cible normale **bypasse** aussi l'anti-battement laissé
+    par les écritures de l'exercice.
+  - **Interruption immédiate** (retour à `Idle`, **sans** `last_done_ms` —
+    réessayable dans la fenêtre ou la semaine suivante) si une condition de
+    sûreté/priorité casse : flag désactivé, gel, `valve_lock != Normal` ou
+    verrou sécurité observé, `heating_active != Some(false)`, demande de
+    chauffe chambre, aération chambre, lectures TRV invalides. Le contrôle
+    normal reprend immédiatement la main.
+  - **Redémarrage** en cours de séquence : l'état persisté (`Closing` /
+    `Opening` + `resume_at_ms`) dans `kv_state` reprise proprement
+    (`#[serde(default)]`, entiers/enums uniquement, **aucune migration
+    SQLite**).
+  - Écritures **Zigbee locales** (`ControlDomain::Trv`, `vicare_cost = 0`,
+    `Confirmation::TrvTarget`) — **muettes en shadow** (le domaine `trv`
+    n'est pas activé) ; pendant l'exercice, la fenêtre d'apprentissage
+    thermique **chambre** est marquée `disturbed` (§8).
 
 ## 3. Loi d'eau (`curve.rs`)
 
@@ -138,6 +242,12 @@ Machine à états : `Off (10 °C)`, `EveningCharge (50 °C)`,
   `≤ now − 360 s` (+ tous les échantillons suivants) : finit les faux
   négatifs après une période stable avant l'ouverture de la fenêtre.
   **Sans ancre, pas de gradient** (minimum 3 échantillons).
+- **Ancre périmée = absente** : une ancre plus vieille que
+  **360 s + 15 min** (`ANCHOR_MAX_AGE_MS`) par rapport à `now` est traitée
+  comme absente — pas de fenêtre, pas de gradient, `sample_count = 0`
+  (même règle « pas d'ancre, pas de gradient » qu'au boot). Après une
+  longue coupure de données, un échantillon d'avant-coupure ne doit pas
+  être intégré à un gradient contre des échantillons frais.
 - **Gradients seuils** : chambre **−0,0050 °C/s**, salon **−0,0017 °C/s**.
 - **Double garde** (bug legacy corrigé) : la détection **et** la pause ne
   s'appliquent que dans **[08h00 ; 21h00[ Europe/Paris**, avec le planning
@@ -253,7 +363,11 @@ par inertie dans la bande d'hystérésis. Le mode est choisi par
 - **Perturbations** (fenêtre jetée, `q` ré-ancré sur la commande courante) :
   aération active, `dhw_charging`, lectures invalides, `u` inconnu, trou
   `> 20 min`, pas d'horloge arrière intégré, `valve_lock != Normal`,
-  **coupure météo de jour** si `HESTIA_WEATHER_ENTITY` configurée
+  **exercice hebdomadaire de vanne actif** (Lot 4 : `trv_exercise.phase !=
+  Idle` — pendant les pas 5 °C / 25 °C le TRV n'est pas piloté par la
+  demande de chauffe, la fenêtre chambre est jetée pour ne pas polluer
+  `u_chambre`), **coupure météo de jour** si `HESTIA_WEATHER_ENTITY`
+  configurée
   (`sun_elevation > 0` + météo invalide) ; la nuit (`elevation ≤ 0`),
   `S = 0` est valide et non perturbé ; météo **non configurée** → `S = 0`
   sans perturbation (`a44 < SUN_MIN` donc `s = 0`).
@@ -390,3 +504,62 @@ par inertie dans la bande d'hystérésis. Le mode est choisi par
   `hestiad report-thermal --replay` (proxy hors-ligne : fusion des
   intervalles brûleur séparés de `≤ 8 min`, hors ECS ; labelled
   approximation).
+
+## 9. Risque de moisissure DIN 4108-2 (`mold.rs`)
+
+Surveillance **shadow pure** du point froid des murs pierre (chambre,
+salon) selon DIN 4108-2 / EN ISO 13788, port de `mold.py` de
+Smart-Heating-Control. **Zéro commande** chaudière/TRV, zéro migration
+SQLite, zéro dépendance Cargo.
+
+- **Modèle physique** (Magnus `17,62 / 243,12`) :
+  `T_mur = min(T_pièce, T_ext + f_Rsi·(T_pièce − T_ext))` (jamais plus
+  chaud que la pièce → en été `T_mur = T_pièce` et `RH_mur = RH_pièce`) ;
+  `p_sat(T) = 6,112·exp(17,62·T/(243,12+T))` ;
+  `RH_mur = clamp(RH_pièce·p_sat(T_pièce)/p_sat(T_mur), 0, 100)`.
+  Référence verrouillée par tests : `T_pièce=16 °C, RH=65 %, T_ext=0 °C` →
+  `T_rosee=9,4195 °C` ; `f=0,70` → `11,20 °C / 88,8021 %` ;
+  `f=0,65` → `10,40 °C / 93,6498 %` ; `f=0,62` → `9,92 °C / 96,7002 %`.
+  Toute entrée non finie, `RH` hors `[0,100]`, `f_Rsi` hors `(0,1]` ou
+  `T ≤ −243,12 °C` → `None` (jamais de panic, jamais de `NaN` publié).
+- **Activation** : `RH_mur ≥ 80 %` **continu pendant 60 min**
+  (`MOLD_DELAY_MS`) → `active = true` + alerte `Severity::Warning`
+  `mold_risk_chambre` / `mold_risk_salon` sur le front montant uniquement.
+- **Acquittement** : `RH_mur < 75 %` → `active = false`. Bande
+  d'hystérésis `75..80 %` : si `active`, reste actif ; sinon
+  `above_since_ms = None` (le timer exige 60 min continues `≥ 80 %`).
+- **Continuité des lectures** : si `last_valid_ts_ms` est absent, si
+  l'horloge recule (`now < prev`) ou si le trou dépasse **20 min**
+  (`MOLD_MAX_GAP_MS`), `above_since_ms = None` — une coupure de 55 min
+  suivie d'un retour à 80,5 % ne déclenche **jamais** d'alerte instantanée.
+  En revanche `active` n'est **jamais** modifié par une lecture invalide :
+  une perte Zigbee temporaire ne masque pas une alerte déjà active.
+- **Anti-spam 24 h** (`MOLD_ALERT_COOLDOWN_MS`) sur `last_alert_ms` ;
+  un **recul d'horloge** (`now < last_alert_ms`) compte comme cooldown
+  écoulé (une correction NTP ne doit jamais réduire les alertes au silence).
+- **Sonde morte jamais rassurante** : lecture absente/invalide →
+  `sensor.hestia_<pièce>_surface_humidity` publie **`None`** (payload
+  `PAYLOAD_NONE` de HA → état `unknown` ; attributs manquants ou non finis
+  **ommis**, jamais `null`/`NaN`). Le
+  `binary_sensor.hestia_<pièce>_mold_risk` publie aussi `None` tant que
+  `last_valid_ts_ms` est absent ou en perte > 20 min avec `!active` —
+  **jamais `off`** ; si `active`, il publie `on` même pendant la coupure.
+  Le littéral `unknown` n'est publié sur aucun des deux : HA le rejette sur
+  un `binary_sensor` (« No matching payload found », état périmé conservé)
+  et lève `ValueError` sur un capteur numérique avec unité/device_class/
+  state_class.
+- **Configuration** : `HESTIA_CHAMBRE_HUMIDITY_ENTITY` /
+  `HESTIA_SALON_HUMIDITY_ENTITY` — **absente = activée** avec le défaut
+  (`sensor.thermo_1_humidity` / `sensor.thermo_2_humidity`), **vide `""` =
+  pièce désactivée** (aucun capteur, aucune alerte, aucune entité MQTT
+  Discovery enregistrée) ; `HESTIA_MOLD_F_RSI` (défaut `0,65`, fini dans
+  `(0,1]`) avec surcharges par pièce `HESTIA_CHAMBRE_MOLD_F_RSI` /
+  `HESTIA_SALON_MOLD_F_RSI` (repli sur la valeur globale).
+- **Entrées** : `WorldSnapshot.bedroom_humidity` / `salon_humidity`
+  décodées **uniquement** depuis les entity_ids configurés (jamais
+  hardcodés dans `is_input_entity`) ; le filtre WS `state_changed` et le
+  resync initial les acceptent **dynamiquement**.
+- **État persisté** : `EngineState.mold` (`MoldState` → `RoomMoldState`
+  par pièce : `above_since_ms`, `last_valid_ts_ms`, `active`,
+  `last_alert_ms`) — aucun `f64` stocké, rétrocompatible avec les
+  `kv_state` legacy (champ absent → défaut).

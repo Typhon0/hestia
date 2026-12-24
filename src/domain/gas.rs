@@ -3029,4 +3029,987 @@ mod tests {
         assert_eq!(decision.dju, Some(12.0));
         assert_eq!(decision.ratio, Some(0.0));
     }
+
+    // ---- Lot 2 mutation triage (gas.rs) ----
+
+    fn find_sensor<'a>(sensors: &'a [SensorValue], entity_id: &str) -> &'a SensorValue {
+        match sensors.iter().find(|s| s.entity_id == entity_id) {
+            Some(sensor) => sensor,
+            None => panic!("missing sensor {entity_id}"),
+        }
+    }
+
+    fn insert_register(state: &mut EngineState, date: &str, estimated_kwh: f64) {
+        let mut register = DailyEnergy::empty(date, 0);
+        register.estimated_kwh = estimated_kwh;
+        state.daily_energy.insert(date.to_owned(), register);
+    }
+
+    fn day_facts_fixture() -> DayFacts {
+        DayFacts {
+            now_local: local("2026-01-15", "12:00:00"),
+            today_str: "2026-01-15".to_owned(),
+            fraction: 0.4,
+            mean24h: None,
+            mean_sample_count: 0,
+            dju: None,
+            ref_kwh: None,
+            target_kwh: None,
+            energy_valid: true,
+            has_telemetry_daily: false,
+            register: None,
+            today_kwh: None,
+            day_start_ms: None,
+            ratio: None,
+            prorated_target: None,
+            prorated_ref: None,
+            target_delta: None,
+            saving_today: None,
+            saving_today_pct: None,
+            dhw_h: None,
+            cold_start_guard: false,
+        }
+    }
+
+    fn has_evening_alert(decision: &GasDecision) -> bool {
+        decision
+            .alerts
+            .iter()
+            .any(|alert| alert.key == "gas_evening_overconsumption")
+    }
+
+    fn has_absence_alert(decision: &GasDecision) -> bool {
+        decision
+            .alerts
+            .iter()
+            .any(|alert| alert.key == "gas_absence_overconsumption")
+    }
+
+    #[test]
+    fn lot2_window_sample_count_boundaries() {
+        // Hard literals: 24 h = 86_400_000 ms. A sample exactly at the window
+        // start is excluded from the count, one exactly at now is included.
+        let now_ms = paris_ms("2026-01-15", "12:00:00");
+        let mut state = EngineState::default();
+        state.record_temp_sample(TempSample::new("outside", now_ms - 86_400_000, 7.0));
+        state.record_temp_sample(TempSample::new("outside", now_ms - 43_200_000, 8.0));
+        let snapshot = base_snapshot(); // valid outside 5.0 records a sample at now
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        let mean = sensor(&decision, SENSOR_OUTSIDE_MEAN_24H);
+        assert_eq!(
+            mean.attributes.get("window_hours").and_then(Value::as_u64),
+            Some(24)
+        );
+        assert_eq!(
+            mean.attributes.get("samples").and_then(Value::as_u64),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn lot2_ratio_delta_and_saving_values_are_pinned() {
+        // DJU 12 (mean 6 °C), 12:00 -> fraction 0.4, target 86.4, reference 102.0.
+        let now_ms = paris_ms("2026-01-15", "12:00:00");
+        let mut state = EngineState::default();
+        seed_constant_outside(&mut state, now_ms, 6.0);
+        seed_register(&mut state, "2026-01-15", 34.66);
+        let snapshot = base_snapshot();
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        assert_eq!(decision.dju, Some(12.0));
+        assert_eq!(decision.ratio, Some(100.3));
+        assert_eq!(sensor_value(&decision, SENSOR_RATIO), "100.3");
+        assert_eq!(sensor_value(&decision, SENSOR_TARGET_DELTA), "0.1");
+        assert_eq!(sensor_value(&decision, SENSOR_SAVING_TODAY), "6.1");
+        assert_eq!(sensor_value(&decision, SENSOR_SAVING_TODAY_PCT), "15.0");
+    }
+
+    #[test]
+    fn lot2_energy_and_compatibility_sensor_values_are_pinned() {
+        let now_ms = paris_ms("2026-01-15", "12:00:00");
+        let mut state = EngineState::default();
+        seed_constant_outside(&mut state, now_ms, 6.0); // DJU 12
+        seed_register(&mut state, "2026-01-15", 8.0);
+        {
+            let register = state
+                .daily_energy
+                .get_mut("2026-01-15")
+                .expect("today register");
+            register.estimated_heat_kwh = 6.0;
+            register.estimated_dhw_kwh = 2.0;
+        }
+        insert_register(&mut state, "2026-01-14", 50.0);
+        insert_register(&mut state, "2026-01-13", 40.0);
+        insert_register(&mut state, "2026-01-12", 30.0);
+        insert_register(&mut state, "2026-01-10", 100.0);
+        let mut official = DailyEnergy::empty("2026-01-11", 0);
+        official.estimated_kwh = 50.0;
+        official.gazpar_kwh = Some(60.0);
+        state.daily_energy.insert("2026-01-11".to_owned(), official);
+
+        let mut snapshot = base_snapshot();
+        snapshot.gaz_converter_factor = valid(10.0);
+        snapshot.gaz_kwh_mois = valid(150.0);
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+
+        assert_eq!(sensor_value(&decision, SENSOR_KWH_HEAT), "6.00");
+        assert_eq!(sensor_value(&decision, SENSOR_KWH_DHW), "2.00");
+        assert_eq!(sensor_value(&decision, SENSOR_SHARE_DHW), "25.0");
+        assert_eq!(sensor_value(&decision, SENSOR_INTENSITY), "0.67");
+        assert_eq!(sensor_value(&decision, SENSOR_KWH_PER_DJ_HEAT), "0.50");
+        assert_eq!(sensor_value(&decision, SENSOR_KWH_PER_DJ_TOTAL), "0.67");
+        assert_eq!(sensor_value(&decision, SENSOR_M3_TODAY), "0.80");
+        assert_eq!(sensor_value(&decision, SENSOR_COST_TODAY), "0.81");
+        assert_eq!(sensor_value(&decision, SENSOR_COST_DHW), "0.20");
+        assert_eq!(sensor_value(&decision, SENSOR_COST_HEATING), "0.61");
+        assert_eq!(sensor_value(&decision, SENSOR_SHARE_HEATING), "75.0");
+        assert_eq!(sensor_value(&decision, SENSOR_KWH_YESTERDAY), "50.0");
+        assert_eq!(sensor_value(&decision, SENSOR_KWH_BEFORE_YESTERDAY), "40.0");
+        assert_eq!(sensor_value(&decision, SENSOR_KWH_J3), "30.0");
+        assert_eq!(sensor_value(&decision, SENSOR_COST_YESTERDAY), "5.07");
+        // year actual = 8 + 50 + 40 + 30 + 100 + 60 (gazpar wins) = 288 kWh.
+        assert_eq!(sensor_value(&decision, SENSOR_COST_YEAR), "29.17");
+        assert_eq!(sensor_value(&decision, SENSOR_PROJECTION_MONTH), "304.4");
+        assert_eq!(sensor_value(&decision, SENSOR_PROJECTION_COST), "30.84");
+        let yesterday = sensor(&decision, SENSOR_KWH_YESTERDAY);
+        assert_eq!(
+            yesterday.attributes.get("date").and_then(Value::as_str),
+            Some("2026-01-14")
+        );
+        assert_eq!(
+            yesterday.attributes.get("source").and_then(Value::as_str),
+            Some("exact_paris_date_register")
+        );
+    }
+
+    #[test]
+    fn lot2_negative_persisted_dju_never_publishes_ratio_or_intensity() {
+        // Defensive contract: EngineState is a serde-persisted external
+        // boundary. A corrupted negative last_dju must not open the ratio
+        // guard (12 + 6.20 * -1.93 rounds to exactly +0.0) nor publish a
+        // finite intensity (division by a negative DJU).
+        let mut state = EngineState::default();
+        state.last_dju = Some(-1.93);
+        seed_register(&mut state, "2026-01-15", 8.0);
+        {
+            let register = state
+                .daily_energy
+                .get_mut("2026-01-15")
+                .expect("today register");
+            register.estimated_heat_kwh = 6.0;
+            register.estimated_dhw_kwh = 2.0;
+        }
+        let mut snapshot = base_snapshot();
+        snapshot.outside_temperature = SensorReading::Unavailable;
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        assert_eq!(decision.dju, Some(-1.93));
+        assert_eq!(decision.ratio, None);
+        assert_eq!(sensor_value(&decision, SENSOR_RATIO), "unknown");
+        assert_eq!(sensor_value(&decision, SENSOR_INTENSITY), "unknown");
+        assert_eq!(sensor_value(&decision, SENSOR_KWH_PER_DJ_HEAT), "unknown");
+        assert_eq!(sensor_value(&decision, SENSOR_KWH_PER_DJ_TOTAL), "unknown");
+    }
+
+    #[test]
+    fn lot2_non_positive_reference_never_publishes_saving_pct_or_status() {
+        // 15 + 7.25 * -2.07 rounds to exactly -0.0: the saving-percent guard
+        // must stay closed and the status must remain unknown.
+        let mut state = EngineState::default();
+        state.last_dju = Some(-2.07);
+        seed_register(&mut state, "2026-01-15", 10.0);
+        let mut snapshot = base_snapshot();
+        snapshot.outside_temperature = SensorReading::Unavailable;
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        assert_eq!(decision.dju, Some(-2.07));
+        assert_eq!(decision.ratio, None);
+        assert_eq!(sensor_value(&decision, SENSOR_SAVING_TODAY_PCT), "unknown");
+        assert_eq!(sensor_value(&decision, SENSOR_SAVING_STATUS), "unknown");
+    }
+
+    #[test]
+    fn lot2_evening_alert_ratio_and_dhw_thresholds_are_strict() {
+        let now_ms = paris_ms("2026-01-15", "22:15:00");
+        let snapshot = base_snapshot();
+        // Ratio exactly 130.0 % must not fire (strict >), 130.1 % must.
+        let mut state = EngineState::default();
+        seed_constant_outside(&mut state, now_ms, 6.0); // DJU 12 -> target 86.4
+        seed_register(&mut state, "2026-01-15", 109.42776); // ratio exactly 130.0
+        let decision = run(&snapshot, &mut state, "2026-01-15", "22:15:00");
+        assert_eq!(decision.ratio, Some(130.0));
+        assert!(!has_evening_alert(&decision), "ratio 130.0 must not fire");
+
+        let mut state = EngineState::default();
+        seed_constant_outside(&mut state, now_ms, 6.0);
+        seed_register(&mut state, "2026-01-15", 109.5); // ratio 130.1
+        let decision = run(&snapshot, &mut state, "2026-01-15", "22:15:00");
+        assert_eq!(decision.ratio, Some(130.1));
+        assert!(has_evening_alert(&decision), "ratio 130.1 must fire");
+
+        // DHW exactly 1.4 h must not fire, 1.41 h must (ratio kept at 0).
+        let mut state = EngineState::default();
+        seed_constant_outside(&mut state, now_ms, 6.0);
+        seed_register(&mut state, "2026-01-15", 0.0);
+        let decision = evaluate(
+            &snapshot,
+            &mut state,
+            now_ms,
+            &telemetry_with(Some(1.4)),
+            Some(19.0),
+            Some(17.0),
+        );
+        assert!(!has_evening_alert(&decision), "dhw 1.4 h must not fire");
+
+        let mut state = EngineState::default();
+        seed_constant_outside(&mut state, now_ms, 6.0);
+        seed_register(&mut state, "2026-01-15", 0.0);
+        let decision = evaluate(
+            &snapshot,
+            &mut state,
+            now_ms,
+            &telemetry_with(Some(1.41)),
+            Some(19.0),
+            Some(17.0),
+        );
+        assert!(has_evening_alert(&decision), "dhw 1.41 h must fire");
+    }
+
+    #[test]
+    fn lot2_absence_alert_guards_and_crossing_arithmetic() {
+        // since == 0 must not count as empty long enough (strict since > 0).
+        let mut state = EngineState::default();
+        seed_register(&mut state, "2026-01-15", 24.1);
+        state.binary_intervals.push(burner_interval(
+            paris_ms("2026-01-15", "00:00:00"),
+            Some(paris_ms("2026-01-15", "03:00:00")),
+        ));
+        state.last_evaluation_ms = Some(paris_ms("2026-01-15", "17:55:00"));
+        let mut snapshot = base_snapshot();
+        snapshot.zone_home = valid(0);
+        snapshot.house_empty_since_ms = valid(0);
+        let decision = run(&snapshot, &mut state, "2026-01-15", "18:05:00");
+        assert!(!has_absence_alert(&decision), "since == 0 must not fire");
+        assert_eq!(state.last_gas_absence_alert_ms, None);
+
+        // previous_kwh = kwh - energy = 22.0 > 20 -> no crossing; a division
+        // mutant would give 11.5 <= 20 and fire.
+        let mut state = EngineState::default();
+        seed_register(&mut state, "2026-01-15", 24.1);
+        state.binary_intervals.push(burner_interval(
+            paris_ms("2026-01-15", "10:00:00"),
+            Some(paris_ms("2026-01-15", "10:15:00")),
+        ));
+        state.last_evaluation_ms = Some(paris_ms("2026-01-15", "09:00:00"));
+        let mut forced = base_snapshot();
+        forced.absence_forced = valid(true);
+        let decision = run(&forced, &mut state, "2026-01-15", "11:00:00");
+        assert!(
+            !has_absence_alert(&decision),
+            "previous 22.0 kWh must not cross"
+        );
+
+        // an alert timestamp equal to now suppresses re-firing (now <= last).
+        let mut state = EngineState::default();
+        seed_register(&mut state, "2026-01-15", 24.1);
+        state.binary_intervals.push(burner_interval(
+            paris_ms("2026-01-15", "00:00:00"),
+            Some(paris_ms("2026-01-15", "03:00:00")),
+        ));
+        state.last_gas_absence_alert_ms = Some(paris_ms("2026-01-15", "11:00:00"));
+        let decision = run(&forced, &mut state, "2026-01-15", "11:00:00");
+        assert!(
+            !has_absence_alert(&decision),
+            "now == last alert must suppress"
+        );
+    }
+
+    #[test]
+    fn lot2_crossed_local_hm_branch_boundaries() {
+        let d = "2026-01-15";
+        // now exactly at the threshold still counts as crossed.
+        assert!(crossed_local_hm(
+            Some(paris_ms(d, "17:00:00")),
+            paris_ms(d, "18:00:00"),
+            18,
+            0
+        ));
+        // previous day -> crossed (downtime spanning the moment counts).
+        assert!(crossed_local_hm(
+            Some(paris_ms("2026-01-14", "23:00:00")),
+            paris_ms(d, "12:00:00"),
+            11,
+            0
+        ));
+        // same day, previous already past the threshold -> not crossed again.
+        assert!(!crossed_local_hm(
+            Some(paris_ms(d, "19:00:00")),
+            paris_ms(d, "20:00:00"),
+            18,
+            0
+        ));
+        // previous exactly at the threshold -> not crossed.
+        assert!(!crossed_local_hm(
+            Some(paris_ms(d, "18:00:00")),
+            paris_ms(d, "19:00:00"),
+            18,
+            0
+        ));
+        // first evaluation after a restart -> no crossing.
+        assert!(!crossed_local_hm(None, paris_ms(d, "19:00:00"), 18, 0));
+        // now before the threshold -> no crossing.
+        assert!(!crossed_local_hm(
+            Some(paris_ms(d, "17:00:00")),
+            paris_ms(d, "17:59:00"),
+            18,
+            0
+        ));
+        // clock skew: previous evaluation in the future -> no crossing.
+        assert!(!crossed_local_hm(
+            Some(paris_ms("2026-01-16", "09:00:00")),
+            paris_ms(d, "19:00:00"),
+            18,
+            0
+        ));
+        // unparseable timestamps -> no crossing, no panic.
+        assert!(!crossed_local_hm(
+            Some(i64::MAX),
+            paris_ms(d, "19:00:00"),
+            18,
+            0
+        ));
+        assert!(!crossed_local_hm(
+            Some(paris_ms(d, "17:00:00")),
+            i64::MAX,
+            18,
+            0
+        ));
+    }
+
+    #[test]
+    fn lot2_has_today_history_condition_boundaries() {
+        let now_ms = paris_ms("2026-01-15", "12:00:00");
+        let day_start_ms = paris_ms("2026-01-15", "00:00:00");
+        let today = "2026-01-15";
+
+        // zero_history_date backs the register.
+        let mut state = EngineState::default();
+        state.zero_history_date = Some(today.to_owned());
+        assert!(has_today_history(
+            &state,
+            None,
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+
+        // a burner interval overlapping the day start backs it; a DHW
+        // interval does not.
+        let mut state = EngineState::default();
+        state.binary_intervals.push(burner_interval(
+            paris_ms("2026-01-14", "23:00:00"),
+            Some(paris_ms("2026-01-15", "01:00:00")),
+        ));
+        assert!(has_today_history(
+            &state,
+            None,
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+        let mut state = EngineState::default();
+        state.binary_intervals.push(dhw_interval(
+            paris_ms("2026-01-14", "23:00:00"),
+            Some(paris_ms("2026-01-15", "01:00:00")),
+        ));
+        assert!(!has_today_history(
+            &state,
+            None,
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+
+        // interval started after now -> no history.
+        let mut state = EngineState::default();
+        state.binary_intervals.push(burner_interval(
+            paris_ms("2026-01-15", "13:00:00"),
+            Some(paris_ms("2026-01-15", "14:00:00")),
+        ));
+        assert!(!has_today_history(
+            &state,
+            None,
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+
+        // interval ended before, or exactly at, the day start -> no history.
+        let mut state = EngineState::default();
+        state.binary_intervals.push(burner_interval(
+            paris_ms("2026-01-14", "22:00:00"),
+            Some(paris_ms("2026-01-14", "23:00:00")),
+        ));
+        assert!(!has_today_history(
+            &state,
+            None,
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+        let mut state = EngineState::default();
+        state.binary_intervals.push(burner_interval(
+            paris_ms("2026-01-14", "23:00:00"),
+            Some(day_start_ms),
+        ));
+        assert!(!has_today_history(
+            &state,
+            None,
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+
+        // open interval started exactly at now -> history (end defaults to now).
+        let mut state = EngineState::default();
+        state.binary_intervals.push(burner_interval(now_ms, None));
+        assert!(has_today_history(
+            &state,
+            None,
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+
+        // each register condition alone backs the zero register.
+        let state = EngineState::default();
+        let mut day = DailyEnergy::empty(today, 0);
+        day.total_burner_s = 5.0;
+        assert!(has_today_history(
+            &state,
+            Some(&day),
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+        let mut day = DailyEnergy::empty(today, 0);
+        day.burner_starts = 1;
+        assert!(has_today_history(
+            &state,
+            Some(&day),
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+        let mut day = DailyEnergy::empty(today, 0);
+        day.estimated_kwh = 5.0;
+        assert!(has_today_history(
+            &state,
+            Some(&day),
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+        let day = DailyEnergy::empty(today, now_ms - 1_000);
+        assert!(has_today_history(
+            &state,
+            Some(&day),
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+
+        // boundaries reject: all-zero register, future or current updated_at.
+        let day = DailyEnergy::empty(today, 0);
+        assert!(!has_today_history(
+            &state,
+            Some(&day),
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+        let day = DailyEnergy::empty(today, now_ms + 1_000);
+        assert!(!has_today_history(
+            &state,
+            Some(&day),
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+        let day = DailyEnergy::empty(today, now_ms);
+        assert!(!has_today_history(
+            &state,
+            Some(&day),
+            today,
+            Some(day_start_ms),
+            now_ms
+        ));
+    }
+
+    #[test]
+    fn lot2_cross_midnight_observation_window_boundaries() {
+        // Hard literals: the observation window is 5 min = 300_000 ms.
+        let day_start_ms = paris_ms("2026-01-15", "00:00:00");
+        let today = "2026-01-15";
+        let yesterday = "2026-01-14";
+
+        // previous evaluation exactly 5 min before midnight -> marked.
+        let mut state = EngineState::default();
+        insert_register(&mut state, yesterday, 1.0);
+        state.last_evaluation_ms = Some(day_start_ms - 300_000);
+        mark_cross_midnight_history(&mut state, today, Some(yesterday), Some(day_start_ms));
+        assert_eq!(state.zero_history_date.as_deref(), Some(today));
+
+        // 5 min + 1 ms before midnight -> cold boot, not marked.
+        let mut state = EngineState::default();
+        insert_register(&mut state, yesterday, 1.0);
+        state.last_evaluation_ms = Some(day_start_ms - 300_001);
+        mark_cross_midnight_history(&mut state, today, Some(yesterday), Some(day_start_ms));
+        assert_eq!(state.zero_history_date, None);
+
+        // no previous-day register -> not marked.
+        let mut state = EngineState::default();
+        state.last_evaluation_ms = Some(day_start_ms - 300_000);
+        mark_cross_midnight_history(&mut state, today, Some(yesterday), Some(day_start_ms));
+        assert_eq!(state.zero_history_date, None);
+
+        // missing yesterday / day_start -> no-op, no panic.
+        let mut state = EngineState::default();
+        state.last_evaluation_ms = Some(day_start_ms - 300_000);
+        mark_cross_midnight_history(&mut state, today, None, Some(day_start_ms));
+        mark_cross_midnight_history(&mut state, today, Some(yesterday), None);
+        assert_eq!(state.zero_history_date, None);
+    }
+
+    #[test]
+    fn lot2_energy_between_start_counting_boundaries() {
+        // a start exactly at from_ms is NOT counted (strict from < started).
+        let mut state = EngineState::default();
+        let from_ms = paris_ms("2026-01-15", "10:00:00");
+        state.binary_intervals.push(burner_interval(
+            from_ms,
+            Some(paris_ms("2026-01-15", "11:00:00")),
+        ));
+        let delta = energy_between(&state, from_ms, paris_ms("2026-01-15", "12:00:00"));
+        assert_approx(delta, 8.0, 1e-9, "1 h heat, no start counted");
+
+        // a start after now is not counted.
+        let mut state = EngineState::default();
+        state.binary_intervals.push(burner_interval(
+            paris_ms("2026-01-15", "13:00:00"),
+            Some(paris_ms("2026-01-15", "14:00:00")),
+        ));
+        let delta = energy_between(
+            &state,
+            paris_ms("2026-01-15", "09:00:00"),
+            paris_ms("2026-01-15", "12:00:00"),
+        );
+        assert_approx(delta, 0.0, 1e-9, "no overlap, no start");
+
+        // an open burner interval runs until now: 2 h heat + 1 start.
+        let mut state = EngineState::default();
+        state
+            .binary_intervals
+            .push(burner_interval(paris_ms("2026-01-15", "10:00:00"), None));
+        let delta = energy_between(
+            &state,
+            paris_ms("2026-01-15", "09:00:00"),
+            paris_ms("2026-01-15", "12:00:00"),
+        );
+        assert_approx(delta, 16.1, 1e-9, "2 h heat + 1 start");
+
+        // DHW-only intervals contribute nothing on their own.
+        let mut state = EngineState::default();
+        state.binary_intervals.push(dhw_interval(
+            paris_ms("2026-01-15", "10:00:00"),
+            Some(paris_ms("2026-01-15", "11:00:00")),
+        ));
+        let delta = energy_between(
+            &state,
+            paris_ms("2026-01-15", "09:00:00"),
+            paris_ms("2026-01-15", "12:00:00"),
+        );
+        assert_approx(delta, 0.0, 1e-9, "dhw-only intervals are not burner time");
+    }
+
+    #[test]
+    fn lot2_outside_sample_recording_and_filtering() {
+        // the evaluate pass records the current valid outside sample...
+        let mut state = EngineState::default();
+        let snapshot = base_snapshot();
+        let _ = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        assert_eq!(state.temp_samples.len(), 1);
+        assert_eq!(state.temp_samples[0].temp_c, 5.0);
+
+        // ...and a later pass integrates it even when the live feed drops.
+        let mut dropout = base_snapshot();
+        dropout.outside_temperature = SensorReading::Unavailable;
+        let decision = run(&dropout, &mut state, "2026-01-15", "12:05:00");
+        assert_eq!(decision.dju, Some(13.0));
+        assert_eq!(
+            sensor(&decision, SENSOR_DJU)
+                .attributes
+                .get("source")
+                .and_then(Value::as_str),
+            Some("mean_24h")
+        );
+
+        // invalid or non-finite readings never enter the feed.
+        let mut state = EngineState::default();
+        let mut blind = base_snapshot();
+        blind.outside_temperature = SensorReading::Unavailable;
+        let _ = run(&blind, &mut state, "2026-01-15", "12:00:00");
+        assert!(state.temp_samples.is_empty());
+        let mut nan = base_snapshot();
+        nan.outside_temperature = valid(f64::NAN);
+        let _ = run(&nan, &mut state, "2026-01-15", "12:05:00");
+        assert!(state.temp_samples.is_empty());
+
+        // outside_samples keeps only finite samples of the outside key.
+        let mut state = EngineState::default();
+        state.record_temp_sample(TempSample::new("outside", 1_000, 3.0));
+        state.record_temp_sample(TempSample::new("other", 2_000, 5.0));
+        state.record_temp_sample(TempSample::new("outside", 3_000, f64::NAN));
+        assert_eq!(outside_samples(&state), vec![(1_000, 3.0)]);
+    }
+
+    #[test]
+    fn lot2_diurnal_fraction_seconds_and_clamp_boundaries() {
+        assert_approx(
+            diurnal_fraction(&local("2026-01-15", "12:00:30")),
+            0.400425,
+            1e-9,
+            "seconds term",
+        );
+        assert_approx(
+            diurnal_fraction(&local("2026-01-15", "02:30:00")),
+            0.052,
+            1e-9,
+            "early morning interpolation",
+        );
+        assert_approx(
+            diurnal_fraction(&local("2026-01-15", "01:00:00")),
+            0.05,
+            1e-9,
+            "floor clamp",
+        );
+        assert_approx(
+            diurnal_fraction(&local("2026-01-15", "22:15:00")),
+            0.97425,
+            1e-9,
+            "evening point",
+        );
+    }
+
+    #[test]
+    fn lot2_format_opt_and_product_guard_boundaries() {
+        assert_eq!(format_opt(Some(1.5), 1), "1.5");
+        assert_eq!(format_opt(Some(f64::NAN), 1), "n/a");
+        assert_eq!(format_opt(Some(f64::INFINITY), 2), "n/a");
+        assert_eq!(format_opt(None, 1), "n/a");
+
+        assert_eq!(product(Some(2.0), Some(3.0)), Some(6.0));
+        assert_eq!(product(Some(f64::NAN), Some(3.0)), None);
+        assert_eq!(product(Some(2.0), Some(f64::INFINITY)), None);
+        assert_eq!(product(None, Some(3.0)), None);
+        assert_eq!(product(Some(2.0), None), None);
+    }
+
+    #[test]
+    fn lot2_legacy_monthly_saving_requires_positive_day() {
+        assert_eq!(legacy_monthly_saving_kwh(Some(60.0), Some(135.0), 0), None);
+        assert_eq!(legacy_monthly_saving_kwh(None, Some(135.0), 2), None);
+        assert_eq!(legacy_monthly_saving_kwh(Some(60.0), None, 2), None);
+        assert_eq!(
+            legacy_monthly_saving_kwh(Some(60.0), Some(135.0), 2),
+            Some(-15.0)
+        );
+    }
+
+    #[test]
+    fn lot2_setpoint_gaps_reject_non_finite_pairs() {
+        let mut snapshot = base_snapshot();
+        snapshot.bedroom_temperature = valid(f64::NAN);
+        snapshot.salon_temperature = valid(20.0);
+        let gaps = setpoint_gaps(&snapshot, Some(19.0), Some(17.0));
+        assert_eq!(gaps.chambre, None);
+        assert_eq!(gaps.salon, Some(1.0));
+        assert_eq!(gaps.mean, Some(1.0));
+
+        snapshot.bedroom_temperature = valid(18.0);
+        snapshot.salon_temperature = valid(f64::NAN);
+        let gaps = setpoint_gaps(&snapshot, Some(19.0), Some(17.0));
+        assert_eq!(gaps.chambre, Some(1.0));
+        assert_eq!(gaps.salon, None);
+        assert_eq!(gaps.mean, Some(1.0));
+
+        // a non-finite target also rejects the pair.
+        snapshot.salon_temperature = valid(20.0);
+        let gaps = setpoint_gaps(&snapshot, Some(f64::NAN), Some(17.0));
+        assert_eq!(gaps.salon, None);
+        assert_eq!(gaps.chambre, Some(1.0));
+    }
+
+    #[test]
+    fn lot2_effective_converter_factor_chain_and_boundaries() {
+        let mut snapshot = base_snapshot();
+        let state = EngineState::default();
+        let gazpar = GazparStatus::default();
+
+        snapshot.gaz_converter_factor = valid(10.0);
+        assert_eq!(
+            effective_converter_factor(&snapshot, &state, &gazpar),
+            Some(10.0)
+        );
+        // the 8.0 kWh/m3 floor is strict on every source.
+        snapshot.gaz_converter_factor = valid(8.0);
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+        snapshot.gaz_converter_factor = valid(7.0);
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+        snapshot.gaz_converter_factor = valid(f64::INFINITY);
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+        snapshot.gaz_converter_factor = valid(f64::NAN);
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+
+        // gazpar source.
+        snapshot.gaz_converter_factor = SensorReading::Unknown;
+        let gazpar = GazparStatus {
+            latest_converter_factor: Some(10.9),
+            ..GazparStatus::default()
+        };
+        assert_eq!(
+            effective_converter_factor(&snapshot, &state, &gazpar),
+            Some(10.9)
+        );
+        let gazpar = GazparStatus {
+            latest_converter_factor: Some(8.0),
+            ..GazparStatus::default()
+        };
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+        let gazpar = GazparStatus {
+            latest_converter_factor: Some(7.0),
+            ..GazparStatus::default()
+        };
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+        let gazpar = GazparStatus {
+            latest_converter_factor: Some(f64::INFINITY),
+            ..GazparStatus::default()
+        };
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+
+        // persisted state source.
+        let gazpar = GazparStatus::default();
+        let mut state = EngineState::default();
+        state.last_gas_converter_factor = Some(10.7);
+        assert_eq!(
+            effective_converter_factor(&snapshot, &state, &gazpar),
+            Some(10.7)
+        );
+        state.last_gas_converter_factor = Some(8.0);
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+        state.last_gas_converter_factor = Some(7.0);
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+        state.last_gas_converter_factor = Some(f64::INFINITY);
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+        state.last_gas_converter_factor = None;
+        assert_eq!(effective_converter_factor(&snapshot, &state, &gazpar), None);
+    }
+
+    #[test]
+    fn lot2_condensing_ratio_scale_boundaries() {
+        let mut snapshot = base_snapshot();
+        snapshot.burner = valid(true);
+        snapshot.dhw_charging = valid(false);
+        snapshot.supply_temperature = valid(60.0);
+        assert_eq!(condensing_ratio(&snapshot, true), Some(92.0));
+        snapshot.supply_temperature = valid(54.0);
+        assert_eq!(condensing_ratio(&snapshot, true), Some(98.0));
+        snapshot.supply_temperature = valid(54.1);
+        assert_eq!(condensing_ratio(&snapshot, true), Some(92.0));
+        snapshot.supply_temperature = valid(60.1);
+        assert_eq!(condensing_ratio(&snapshot, true), Some(88.0));
+        // boiler probe fallback when the supply probe is unavailable.
+        snapshot.supply_temperature = SensorReading::Unknown;
+        snapshot.boiler_temperature = valid(55.0);
+        assert_eq!(condensing_ratio(&snapshot, true), Some(92.0));
+        snapshot.burner = valid(false);
+        assert_eq!(condensing_ratio(&snapshot, true), Some(100.0));
+        snapshot.burner = valid(true);
+        snapshot.dhw_charging = valid(true);
+        assert_eq!(condensing_ratio(&snapshot, true), Some(85.0));
+        snapshot.burner = SensorReading::Unavailable;
+        assert_eq!(condensing_ratio(&snapshot, true), None);
+        // legacy 45/50/55 scale in raw shadow mode.
+        snapshot.burner = valid(true);
+        snapshot.dhw_charging = valid(false);
+        snapshot.supply_temperature = valid(50.0);
+        assert_eq!(condensing_ratio(&snapshot, false), Some(94.0));
+    }
+
+    #[test]
+    fn lot2_month_sensors_values_and_guards() {
+        let facts = day_facts_fixture();
+        let sensors = month_sensors(&facts, Some(25.0), Some(135.0), Some(0.1013));
+        assert_eq!(find_sensor(&sensors, SENSOR_SAVING_MONTH).value, "25.0");
+        assert_eq!(find_sensor(&sensors, SENSOR_SAVING_MONTH_EUR).value, "2.53");
+        assert_eq!(find_sensor(&sensors, SENSOR_MONTH_AVG).value, "9.0");
+
+        let sensors = month_sensors(&facts, None, None, None);
+        assert_eq!(find_sensor(&sensors, SENSOR_SAVING_MONTH).value, "unknown");
+        assert_eq!(
+            find_sensor(&sensors, SENSOR_SAVING_MONTH_EUR).value,
+            "unknown"
+        );
+        assert_eq!(find_sensor(&sensors, SENSOR_MONTH_AVG).value, "unknown");
+    }
+
+    #[test]
+    fn lot2_gazpar_reconciliation_attributes_and_alignment() {
+        // full attribute set on the delta sensor + m3 sensor + J-1 alignment.
+        let mut state = EngineState::default();
+        insert_register(&mut state, "2026-01-14", 55.0);
+        let mut snapshot = base_snapshot();
+        snapshot.gaz_converter_factor = valid(10.95);
+        snapshot.gazpar_daily = valid(vec![GazparDay {
+            paris_date: "2026-01-14".to_owned(),
+            energy_kwh: 50.0,
+            volume_m3: 4.5,
+            converter_factor: Some(10.95),
+        }]);
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        assert_eq!(sensor_value(&decision, SENSOR_GAZPAR_M3), "4.50");
+        let delta = sensor(&decision, SENSOR_GAZPAR_DELTA);
+        assert_eq!(delta.value, "5.0");
+        assert_eq!(
+            delta
+                .attributes
+                .get("date_officielle")
+                .and_then(Value::as_str),
+            Some("2026-01-14")
+        );
+        assert_eq!(
+            delta
+                .attributes
+                .get("statut_reconciliation")
+                .and_then(Value::as_str),
+            Some("J-1")
+        );
+        assert_eq!(
+            delta.attributes.get("kwh_gazpar").and_then(Value::as_str),
+            Some("50.0")
+        );
+        assert_eq!(
+            delta
+                .attributes
+                .get("kwh_telemetrie")
+                .and_then(Value::as_str),
+            Some("55.0")
+        );
+        assert_eq!(
+            delta
+                .attributes
+                .get("ecart_pourcentage")
+                .and_then(Value::as_str),
+            Some("10.0 %")
+        );
+        assert_eq!(
+            sensor_value(&decision, SENSOR_GAZPAR_ALIGNMENT),
+            "J-1 (Hier)"
+        );
+
+        // zero telemetry kWh: no ecart_pourcentage attribute (strict > 0).
+        let mut state = EngineState::default();
+        insert_register(&mut state, "2026-01-14", 0.0);
+        let mut snapshot = base_snapshot();
+        snapshot.gazpar_daily = valid(vec![GazparDay {
+            paris_date: "2026-01-14".to_owned(),
+            energy_kwh: 50.0,
+            volume_m3: 4.5,
+            converter_factor: None,
+        }]);
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        let delta = sensor(&decision, SENSOR_GAZPAR_DELTA);
+        assert_eq!(delta.value, "-50.0");
+        assert_eq!(
+            delta
+                .attributes
+                .get("kwh_telemetrie")
+                .and_then(Value::as_str),
+            Some("0.0")
+        );
+        assert!(!delta.attributes.contains_key("ecart_pourcentage"));
+
+        // the gazpar converter factor feeds m3 today when HA has no value.
+        let mut state = EngineState::default();
+        seed_register(&mut state, "2026-01-15", 8.0);
+        let mut snapshot = base_snapshot();
+        snapshot.gaz_converter_factor = SensorReading::Unavailable;
+        snapshot.gazpar_daily = valid(vec![GazparDay {
+            paris_date: "2026-01-14".to_owned(),
+            energy_kwh: 50.0,
+            volume_m3: 4.5,
+            converter_factor: Some(10.9),
+        }]);
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        assert_eq!(sensor_value(&decision, SENSOR_M3_TODAY), "0.73");
+
+        // J-2 / J-3 alignment labels.
+        for (date, expected) in [
+            ("2026-01-13", "J-2 (Avant-hier)"),
+            ("2026-01-12", "J-3 (Délai GRDF normal)"),
+        ] {
+            let mut state = EngineState::default();
+            let mut snapshot = base_snapshot();
+            snapshot.gazpar_daily = valid(vec![GazparDay {
+                paris_date: date.to_owned(),
+                energy_kwh: 50.0,
+                volume_m3: 4.5,
+                converter_factor: None,
+            }]);
+            let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+            assert_eq!(sensor_value(&decision, SENSOR_GAZPAR_ALIGNMENT), expected);
+        }
+    }
+
+    #[test]
+    fn lot2_share_guards_stay_closed_for_non_positive_totals() {
+        // Defensive contract on persisted registers: a non-positive heat+dhw
+        // total must not publish a share (both guards are strict > 0).
+        let now_ms = paris_ms("2026-01-15", "12:00:00");
+        let mut state = EngineState::default();
+        seed_constant_outside(&mut state, now_ms, 6.0);
+        seed_register(&mut state, "2026-01-15", 8.0);
+        {
+            let register = state
+                .daily_energy
+                .get_mut("2026-01-15")
+                .expect("today register");
+            register.estimated_heat_kwh = 1.0;
+            register.estimated_dhw_kwh = -2.0;
+        }
+        let snapshot = base_snapshot();
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        assert_eq!(sensor_value(&decision, SENSOR_SHARE_DHW), "unknown");
+        assert_eq!(sensor_value(&decision, SENSOR_SHARE_HEATING), "unknown");
+    }
+
+    #[test]
+    fn lot2_share_guards_use_the_sum_not_the_product() {
+        // heat + dhw > 0 while heat * dhw < 0: both share guards must see the
+        // sum. A `+` -> `*` mutant in either guard would close it and publish
+        // `unknown` instead of the computed shares.
+        let now_ms = paris_ms("2026-01-15", "12:00:00");
+        let mut state = EngineState::default();
+        seed_constant_outside(&mut state, now_ms, 6.0);
+        seed_register(&mut state, "2026-01-15", 8.0);
+        {
+            let register = state
+                .daily_energy
+                .get_mut("2026-01-15")
+                .expect("today register");
+            register.estimated_heat_kwh = 6.0;
+            register.estimated_dhw_kwh = -2.0;
+        }
+        let snapshot = base_snapshot();
+        let decision = run(&snapshot, &mut state, "2026-01-15", "12:00:00");
+        assert_eq!(sensor_value(&decision, SENSOR_SHARE_DHW), "-50.0");
+        assert_eq!(sensor_value(&decision, SENSOR_SHARE_HEATING), "150.0");
+    }
 }

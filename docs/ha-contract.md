@@ -32,6 +32,7 @@ appel effectué par les tests locaux.
 | **Helpers UI** | `input_number.heating_chambre_sleep/eco/away`, `input_number.heating_salon_day/evening/night/away/away_short`, `input_number.gaz_price_kwh`, `input_number.dju_base_temperature`, `input_number.gaz_converter_factor_kwh_m3`, `input_boolean.chauffage_mode_absence_forcee` (lecture seule), `input_boolean.ecs_coupure_weekend_absent`, `input_boolean.heating_curve_autotuning_enabled`, `input_boolean.ecs_rattrapage_legionelle`, `input_boolean.ecs_rattrapage_matinal_requis`, `input_datetime.thermostat1_last_set`, `input_datetime.heating_curve_last_shift_change`, `input_datetime.heating_curve_last_slope_change` |
 | **Watchdog / miroirs** | `input_boolean.hestia_degraded_mode`, `input_boolean.hestia_watchdog_active`, `input_boolean.securite_vanne_chambre_bloquee` (repli legacy : `input_boolean.security_valve_locked`), `input_datetime.vicare_last_mode_change` |
 | **Solaire & météo (Lot 1)** | `sun.sun` (attr `elevation`), entité `weather.*` configurée par `HESTIA_WEATHER_ENTITY` (state → condition, attr `cloud_coverage` ; pourcentages normalisés à l'usage). Le domaine `weather.*` est accepté en entrée WS (lecture seule, jamais auto-publié) mais seul l'entity_id configuré est décodé |
+| **Humidité pièces (DIN 4108-2, optionnel)** | Entités configurées par `HESTIA_CHAMBRE_HUMIDITY_ENTITY` (défaut `sensor.thermo_1_humidity`) et `HESTIA_SALON_HUMIDITY_ENTITY` (défaut `sensor.thermo_2_humidity`) ; variable **absente = activée** avec le défaut, **vide `""` = pièce désactivée**. Les entity_ids configurés passent le filtre WS `state_changed` et le resync **dynamiquement** (jamais hardcodés dans la whitelist) ; une entité absente de HA reste `Unknown` sans erreur |
 | **Read-backs techniques** | `sensor.vitrocrossal_bruleur_temps_ecs_jour` (secours si le registre interne est absent), `binary_sensor.chute_temperature_chambre` attr `sample_count` (témoin de reboot HA conservé dans le snapshot mais ignoré par le moteur), `sensor.consigne_chauffage_salon` et `sensor.consigne_chauffage_chambre` (comparaisons shadow uniquement) |
 
 **Sources ou cibles HA uniquement, non lues par le décodeur** :
@@ -60,6 +61,7 @@ zéro ou en valeur par défaut silencieuse.
 | `number.set_value` | `number.vitrocrossal_300_cu3a_heating_curve_slope` | 20h30, `T_ext ≤ -1,0 °C`, anti-rebond **20 h**, plage [1,1 ; 1,3], `in_flight_writes` | 1 |
 | **1 service unique**, piloté par le même réglage : `number.set_value` si `number` (défaut), sinon `water_heater.set_temperature` si `entity` | `number.vitrocrossal_300_cu3a_dhw_temperature` ou `water_heater.vitrocrossal_300_cu3a_domestic_hot_water` | transitions ECS (19h, 20h30, 22h, `first_charge_done`, 06h, boost, retour, absence) + `in_flight_writes` ; jamais les deux cibles | 1 (jamais 2) |
 | `climate.set_temperature` / `climate.set_hvac_mode` / `switch.turn_off` / `number.set_value` | `climate.thermostat1` et entités Zigbee | **local Zigbee** ; anti-battement **20 min** (hors urgence), `abs(Δ) > 0,2 °C`, auto-rattrapage max 1×/h ; sync sonde externe hystérésis **±0,7 °C** / cooldown **15 min** | 0 |
+| `select.select_option` | `select.thermostat1_sensor` (options `internal` / `external` — **les chaînes d'options exactes doivent être validées contre l'entité HA réelle**) | uniquement si `HESTIA_TRV_FORCE_EXTERNAL=true` (défaut `false`) ; amorçage puis bascule, repli après **30 min** d'invalidité thermo_1, retour après **10 min** de validité continue, **≥ 30 min** entre deux écritures ; select observé `unknown` → jamais d'écriture aveugle ; domaine `trv`, muet en shadow, `in_flight_writes` | 0 |
 | `input_number.set_value` | `input_number.gaz_converter_factor_kwh_m3` | seulement si facteur GRDF `> 9,0` et différent (domaine `gas_factor`) | 0 |
 | `input_datetime.set_datetime` | `input_datetime.hestia_heartbeat` | **toutes les 60 s via WS** (même canal que les commandes → anti-split-brain) | 0 |
 | `input_boolean.turn_on` / `input_boolean.turn_off` | `input_boolean.ecs_rattrapage_legionelle`, `input_boolean.ecs_rattrapage_matinal_requis` | flags de rattrapage ECS persistés et relus pour resynchronisation (domaine `ecs`) | 0 |
@@ -73,6 +75,30 @@ zéro ou en valeur par défaut silencieuse.
 produit **aucune commande** : ni écriture ViCare, ni miroir Phase 3 de
 `vicare_last_mode_change`, même lorsqu'un cooldown confirmé plus récent existe.
 Le domaine `mirror` ne contourne jamais cette garde zéro-écriture.
+
+**TRV mode externe (Lot 1)** : deux variables d'environnement
+supplémentaires — `HESTIA_TRV_FORCE_EXTERNAL` (booléen, défaut `false` :
+autorise le gestionnaire de sonde à écrire `select.thermostat1_sensor`) et
+`HESTIA_TRV_EXTERNAL_REFRESH_MIN` (entier ≥ 0, défaut `30`, `0` = désactivé :
+rafraîchissement périodique de `number.thermostat1_external_temperature_input`,
+cooldown 15 min toujours appliqué). Nouvelle alerte
+**`trv_sensor_fallback_internal`** (`Warning`, domaine `trv`, anti-spam 24 h)
+lors du repli sur la sonde interne après 30 min de perte de `thermo_1`.
+Protocole de test manuel obligatoire avant activation : voir
+[operations.md](operations.md) et le caution de
+[domain-rules.md](domain-rules.md) §2 (risque sur la détection de vanne
+bloquée).
+
+**Exercice hebdomadaire de vanne (Lot 4)** : variable d'environnement
+`HESTIA_TRV_EXERCISE_ENABLED` (booléen, défaut `false`). Une fois activé,
+une séquence non bloquante `5 °C → 20 s → 25 °C → 60 s → cible normale`
+est déclenchée le **dimanche entre 12 h et 20 h Europe/Paris**, au plus
+**une fois par 7 jours**, via les mêmes services Zigbee locaux que la
+régulation TRV (`climate.set_temperature` sur `climate.thermostat1`,
+domaine `trv`, **coût quota ViCare 0**, muet en shadow). Déclencheur et
+interruptions détaillés dans [domain-rules.md](domain-rules.md) §2 ;
+pendant l'exercice la fenêtre d'apprentissage thermique chambre est
+marquée `disturbed` (§8).
 
 `input_boolean.chauffage_mode_absence_forcee` est **lu mais jamais écrit** par
 `hestiad` ; sa remise à zéro reste côté HA. `input_boolean.hestia_takeover_active`
@@ -117,7 +143,11 @@ trait `StatePublisher` (`MqttDiscoveryPublisher` en production,
   - `availability_topic: hestia/availability` partagé ;
   - pour les `binary_sensor`, **`payload_on: "on"`** et
     **`payload_off: "off"`** explicites ; les états publiés sont normalisés en
-    minuscules `on`/`off`.
+    minuscules `on`/`off`. Tout autre payload serait rejeté par HA
+    (« No matching payload found », état périmé conservé) : l'état
+    **inconnu** d'un `binary_sensor` est donc publié avec le payload
+    littéral **`None`** (sentinelle `PAYLOAD_NONE` de HA → état `unknown`),
+    jamais avec le littéral `unknown`.
 - **LWT** : à la connexion, `hestia/availability` est enregistré avec le
   payload **`offline`** (Last Will & Testament) → tous les capteurs passent
   `unavailable` instantanément si le démon meurt brutalement.
@@ -201,6 +231,7 @@ divergences sont journalisées dans `shadow_diff_log`.
   le heartbeat de sécurité est sur WS, §6), `sensor.hestia_mode`
   (`shadow`/`active`), `sensor.hestia_uptime_seconds`,
   `sensor.hestia_vicare_writes_today`, `sensor.hestia_last_decision`,
+  `sensor.hestia_heating_decision` (Lot 3 — voir ci-dessous),
   `binary_sensor.hestia_ecs_boost_active`.
 - **Modèle thermique (Lot 1, lecture seule)** :
   `sensor.hestia_salon_thermal_model` et
@@ -223,6 +254,48 @@ divergences sont journalisées dans `shadow_diff_log`.
   observation en `shadow`/`schedule`). Tout attribut
   optionnel non fini ou absent est
   **omis** (jamais `NaN`/`inf`/`null`).
+- **Décision de chauffage explicable (Lot 3)** :
+  `sensor.hestia_heating_decision` (icône `mdi:head-question-outline`) —
+  état = raison `snake_case` stable parmi `frost`, `sensors_lost`,
+  `preheating_return`, `away`, `demand_salon`, `demand_chambre`,
+  `demand_both`, `inertia_stop`, `optimal_stop`, `cooldown_blocked`,
+  `idle`, `unknown`. Attributs :
+  - `label` : libellé français lisible (ex. `"Hors-gel prioritaire (< 8 °C)"`) ;
+  - `blocked_until_ms` : timestamp epoch ms exact (`since_ms + required_ms`)
+    quand `cooldown_blocked` bloque un changement de mode souhaité — calculé
+    par le **même** `CooldownStatus` qui conditionne la commande, donc
+    affichage et actionnement ne peuvent pas diverger ; omis sinon ;
+  - `salon_target` / `bedroom_target` : cibles calculées (°C, finis) ; omis
+    si absentes ou non finies ;
+  - `absence_tier` : `present|short_outing|medium_away|long_away|forced_away|preheating_return` ; omis si absent ;
+  - `inertia_decision` : chaîne de décision d'inertie unifiée (identique à
+    `inertia_shadow_decision` de `sensor.hestia_preheat_estimate`) ; omis si absente ;
+  - `salon_optimal_stop_active` / `chambre_optimal_stop_active` : booléens
+    (toujours présents) ;
+  - `preheat_start` : ISO-8601 Europe/Paris (ex. `2026-12-23T15:00:00+01:00`)
+    = `return_expected_ms - boiler_preheat_before_ms` ; omis si le retour
+    est inconnu ou le timestamp non représentable.
+  La raison est calculée dans la **même passe** que `desired_mode` et
+  `commands` (zéro dérive). Précedence : `frost` > `sensors_lost` >
+  `cooldown_blocked` > `preheating_return` > `away` (absent et ne chauffe
+  pas) > `demand_*` > `inertia_stop` (mode `full` uniquement) >
+  `optimal_stop` > `idle` > `unknown`. `sensor.hestia_last_decision` et
+  `sensor.hestia_preheat_estimate` sont **inchangés**.
+- **Risque de moisissure DIN 4108-2 (optionnel, par pièce configurée)** :
+  pour chaque pièce dont l'entité d'humidité est configurée
+  (`HESTIA_*_HUMIDITY_ENTITY` non vide) — et **uniquement** pour elle —
+  `sensor.hestia_<pièce>_surface_humidity` (unité `%`,
+  `device_class: humidity`, `state_class: measurement`, icône
+  `mdi:water-percent` ; payload = `RH_mur` à 2 décimales ou **`None`**
+  (état HA `unknown`, évitant le `ValueError` du littéral `unknown` sur un
+  capteur numérique) ; attrs `wall_temp_c`, `dew_point_c`, `room_temp_c`, `room_rh_pct`,
+  `outdoor_c`, `f_rsi`, `risk_active`, `above_minutes` — tout attribut
+  absent ou non fini est **omis**) et
+  `binary_sensor.hestia_<pièce>_mold_risk` (`device_class: moisture`,
+  icône `mdi:mushroom-outline` ; `on`/`off`, ou **`None`** — payload
+  `PAYLOAD_NONE` HA → `unknown` — quand la sonde est absente ou en perte
+  > 20 min avec `!active`, jamais un faux `off` rassurant). Une pièce
+  désactivée (`""`) n'enregistre **aucune** de ces deux entités.
 - **Compatibilité Alexa conservée** (republiées sous les mêmes IDs) :
   `sensor.temperature_exterieure_moyenne_24h`,
   `binary_sensor.chute_temperature_chambre`,

@@ -2351,4 +2351,466 @@ mod tests {
         );
         assert_eq!(health, HealthState::GasOverconsumption);
     }
+
+    // --- Lot 2 batch 3 triage (pass 2) -------------------------------------
+
+    #[test]
+    fn lot2b_short_cycle_antirepeat_window_boundaries() {
+        let t0 = t(10, 0, 0);
+        let make_state = |now: i64, last_alert: i64| {
+            let mut state = state_with(Some(false), Some(false));
+            let offsets: Vec<i64> = (0..7).map(|index| 600 - index * 80).collect();
+            seed_burner_starts(&mut state, now, &offsets);
+            state.short_cycle_since_ms = Some(now - 20 * 60_000);
+            state.last_short_cycle_alert_ms = Some(last_alert);
+            state
+        };
+        // 90 min after the last alert: still inside the 2 h antirepeat window.
+        let now = t0 + 90 * 60_000;
+        let mut state = make_state(now, t0);
+        let decision = evaluate(&snapshot(valid(false), valid(false)), &mut state, now);
+        assert!(
+            decision.alerts.is_empty(),
+            "90 min < 2 h antirepeat must suppress the alert"
+        );
+        assert_eq!(state.last_short_cycle_alert_ms, Some(t0));
+        // Exactly 2 h after the last alert: the antirepeat has elapsed.
+        let now = t0 + 2 * 3_600_000;
+        let mut state = make_state(now, t0);
+        let decision = evaluate(&snapshot(valid(false), valid(false)), &mut state, now);
+        assert_eq!(decision.alerts.len(), 1, "exactly 2 h must fire again");
+        assert_eq!(decision.alerts[0].key, "burner_short_cycles");
+        assert_eq!(state.last_short_cycle_alert_ms, Some(now));
+    }
+
+    #[test]
+    fn lot2b_dangling_open_interval_is_closed_at_observation() {
+        let now = t(10, 0, 0);
+        // Persisted state violating the tracking invariant: open intervals
+        // while the tracked levels say OFF / unknown.
+        let mut state = state_with(Some(false), None);
+        state
+            .binary_intervals
+            .push(BinaryInterval::new(IntervalKind::Burner, now - 600_000));
+        state.binary_intervals.push(BinaryInterval::new(
+            IntervalKind::DhwCharging,
+            now - 300_000,
+        ));
+
+        let _ = evaluate(
+            &snapshot(valid(false), SensorReading::Unknown),
+            &mut state,
+            now,
+        );
+
+        assert_eq!(state.binary_intervals.len(), 2);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(now));
+        assert_eq!(state.binary_intervals[1].ended_at_ms, Some(now));
+        // Positive control: levels ON keep their open intervals open.
+        let mut state = state_with(Some(true), Some(true));
+        state
+            .binary_intervals
+            .push(BinaryInterval::new(IntervalKind::Burner, now - 600_000));
+        state.binary_intervals.push(BinaryInterval::new(
+            IntervalKind::DhwCharging,
+            now - 300_000,
+        ));
+        let _ = evaluate(&snapshot(valid(true), valid(true)), &mut state, now);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, None);
+        assert_eq!(state.binary_intervals[1].ended_at_ms, None);
+    }
+
+    #[test]
+    fn lot2b_is_observed_each_disjunct_alone_marks_observed() {
+        let now = t(10, 0, 0);
+        let today = "2026-01-15";
+        // (a) Only the burner level is known.
+        let mut state = state_with(Some(false), None);
+        let decision = evaluate(
+            &snapshot(valid(false), SensorReading::Unknown),
+            &mut state,
+            now,
+        );
+        assert!(
+            decision.daily.is_some(),
+            "burner level alone must mark observed"
+        );
+        assert!(state.daily_energy.contains_key(today));
+        // (b) Only the DHW level is known.
+        let mut state = state_with(None, Some(false));
+        let decision = evaluate(
+            &snapshot(SensorReading::Unknown, valid(false)),
+            &mut state,
+            now,
+        );
+        assert!(
+            decision.daily.is_some(),
+            "dhw level alone must mark observed"
+        );
+        // (c) Only intervals are present, both levels unknown.
+        let mut state = EngineState::default();
+        let mut interval = BinaryInterval::new(IntervalKind::Burner, now - 600_000);
+        interval.end(now - 60_000);
+        state.binary_intervals.push(interval);
+        let decision = evaluate(
+            &snapshot(SensorReading::Unknown, SensorReading::Unknown),
+            &mut state,
+            now,
+        );
+        assert!(
+            decision.daily.is_some(),
+            "intervals alone must mark observed"
+        );
+        // (d) Negative control: nothing observed at all.
+        let mut state = EngineState::default();
+        let decision = evaluate(
+            &snapshot(SensorReading::Unknown, SensorReading::Unknown),
+            &mut state,
+            now,
+        );
+        assert!(decision.daily.is_none());
+    }
+
+    #[test]
+    fn lot2b_prune_drops_intervals_ended_at_or_before_yesterday_cutoff() {
+        let now = paris_ms(NEXT_DAY.0, NEXT_DAY.1, NEXT_DAY.2, 12, 0, 0);
+        let cutoff = paris_ms(DAY.0, DAY.1, DAY.2, 0, 0, 0);
+        let mut state = state_with(Some(false), Some(false));
+        // Ended exactly at the cutoff (start of yesterday): pruned (strict >).
+        let mut at_cutoff = BinaryInterval::new(IntervalKind::Burner, cutoff - 3_600_000);
+        at_cutoff.end(cutoff);
+        state.binary_intervals.push(at_cutoff);
+        // Ended 1 ms after the cutoff: kept.
+        let mut just_after = BinaryInterval::new(IntervalKind::Burner, cutoff - 3_600_000);
+        just_after.end(cutoff + 1);
+        state.binary_intervals.push(just_after);
+        // Ended two days before the cutoff: pruned.
+        let mut old = BinaryInterval::new(IntervalKind::Burner, cutoff - 3 * 86_400_000);
+        old.end(cutoff - 2 * 86_400_000);
+        state.binary_intervals.push(old);
+
+        let _ = evaluate(&snapshot(valid(false), valid(false)), &mut state, now);
+
+        let ends: Vec<Option<i64>> = state
+            .binary_intervals
+            .iter()
+            .map(|interval| interval.ended_at_ms)
+            .collect();
+        assert_eq!(
+            ends,
+            vec![Some(cutoff + 1)],
+            "only the post-cutoff interval survives: {ends:?}"
+        );
+    }
+
+    #[test]
+    fn lot2b_starts_last_hour_window_boundaries_are_exact() {
+        let now = t(12, 0, 0);
+        let mut state = state_with(Some(false), Some(false));
+        // Start exactly at now - 1 h: excluded (strict >).
+        let mut at_window_start = BinaryInterval::new(IntervalKind::Burner, now - 3_600_000);
+        at_window_start.end(now - 3_600_000 + 60_000);
+        state.binary_intervals.push(at_window_start);
+        // Start 1 ms inside the window: included.
+        let mut just_inside = BinaryInterval::new(IntervalKind::Burner, now - 3_600_000 + 1);
+        just_inside.end(now - 3_600_000 + 60_001);
+        state.binary_intervals.push(just_inside);
+        // Start exactly at now: included (<= now).
+        let mut at_now = BinaryInterval::new(IntervalKind::Burner, now);
+        at_now.end(now);
+        state.binary_intervals.push(at_now);
+        // Start after now: excluded defensively.
+        let mut in_future = BinaryInterval::new(IntervalKind::Burner, now + 1);
+        in_future.end(now + 60_001);
+        state.binary_intervals.push(in_future);
+
+        assert_eq!(count_starts_last_hour(&state, now), 2);
+    }
+
+    #[test]
+    fn lot2b_burner_coverage_merges_overlaps_and_pins_boundaries() {
+        // Overlapping DHW windows merge into their union (no double counting).
+        let (dhw, heat) = burner_coverage(0, 1_000_000, &[(100_000, 500_000), (300_000, 700_000)]);
+        assert_eq!(dhw, vec![(100_000, 700_000)]);
+        assert_eq!(heat, vec![(0, 100_000), (700_000, 1_000_000)]);
+        // Disjoint DHW windows stay separate; the gap is heat.
+        let (dhw, heat) = burner_coverage(0, 1_000_000, &[(100_000, 200_000), (600_000, 700_000)]);
+        assert_eq!(dhw, vec![(100_000, 200_000), (600_000, 700_000)]);
+        assert_eq!(
+            heat,
+            vec![(0, 100_000), (200_000, 600_000), (700_000, 1_000_000)]
+        );
+        // Unsorted input is sorted by window start.
+        let (dhw, heat) = burner_coverage(0, 1_000_000, &[(600_000, 700_000), (100_000, 200_000)]);
+        assert_eq!(dhw, vec![(100_000, 200_000), (600_000, 700_000)]);
+        assert_eq!(
+            heat,
+            vec![(0, 100_000), (200_000, 600_000), (700_000, 1_000_000)]
+        );
+        // A DHW window touching the burner start edge clips to nothing:
+        // no zero-length portion may appear.
+        let (dhw, heat) = burner_coverage(0, 1_000_000, &[(-100_000, 0)]);
+        assert!(dhw.is_empty(), "touching edge must clip away: {dhw:?}");
+        assert_eq!(heat, vec![(0, 1_000_000)]);
+        // A DHW window starting exactly at the burner start leaves no
+        // zero-length heat gap before it.
+        let (dhw, heat) = burner_coverage(0, 1_000_000, &[(0, 500_000)]);
+        assert_eq!(dhw, vec![(0, 500_000)]);
+        assert_eq!(heat, vec![(500_000, 1_000_000)]);
+        // DHW coverage reaching exactly the burner end leaves no
+        // zero-length heat tail.
+        let (dhw, heat) = burner_coverage(0, 1_000_000, &[(0, 1_000_000)]);
+        assert_eq!(dhw, vec![(0, 1_000_000)]);
+        assert!(heat.is_empty(), "no zero-length tail: {heat:?}");
+        // A DHW window extending past the burner end is clipped to it.
+        let (dhw, heat) = burner_coverage(0, 1_000_000, &[(500_000, 2_000_000)]);
+        assert_eq!(dhw, vec![(500_000, 1_000_000)]);
+        assert_eq!(heat, vec![(0, 500_000)]);
+    }
+
+    #[test]
+    fn lot2b_avg_cycle_minutes_guard_boundaries_and_formula() {
+        let mut day = DailyEnergy::empty("2026-01-15", 0);
+        assert_eq!(avg_cycle_minutes(None), None);
+        // No start today: None even with a positive total.
+        day.burner_starts = 0;
+        day.total_burner_s = 600.0;
+        assert_eq!(avg_cycle_minutes(Some(&day)), None);
+        // Total exactly 0.0 with starts > 0: None (<= boundary).
+        day.burner_starts = 2;
+        day.total_burner_s = 0.0;
+        assert_eq!(avg_cycle_minutes(Some(&day)), None);
+        // Negative total: None.
+        day.total_burner_s = -5.0;
+        assert_eq!(avg_cycle_minutes(Some(&day)), None);
+        // Formula: 1200 s / 2 starts / 60 = 10.0 min exactly.
+        day.total_burner_s = 1_200.0;
+        assert_eq!(avg_cycle_minutes(Some(&day)), Some(10.0));
+        assert_eq!(avg_cycle_sensor(Some(&day)).value, "10.0");
+        // Non-integer average.
+        day.burner_starts = 3;
+        day.total_burner_s = 1_000.0;
+        assert_close(
+            avg_cycle_minutes(Some(&day)).unwrap_or(f64::NAN),
+            1_000.0 / 3.0 / 60.0,
+        );
+    }
+
+    #[test]
+    fn lot2b_condensation_legacy_scale_boundaries() {
+        // Legacy (raw shadow) scale: 45 / 55 °C boundaries, exact values.
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(40.0), false),
+            Some(CondensationBand::Maximal)
+        );
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(45.0), false),
+            Some(CondensationBand::Maximal)
+        );
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(45.1), false),
+            Some(CondensationBand::Partial)
+        );
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(55.0), false),
+            Some(CondensationBand::Partial)
+        );
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(55.1), false),
+            Some(CondensationBand::OutOfRange)
+        );
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(56.0), false),
+            Some(CondensationBand::OutOfRange)
+        );
+        // Corrected scale is unaffected by the legacy arms.
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(70.0), true),
+            Some(CondensationBand::OutOfRange)
+        );
+        // Non-finite supply is rejected on both scales.
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(f64::INFINITY), true),
+            None
+        );
+        assert_eq!(
+            condensation_band_with_policy(true, false, Some(f64::INFINITY), false),
+            None
+        );
+        // Legacy point estimates at the exact 45 / 50 / 55 °C boundaries.
+        assert_eq!(legacy_condensation_point_pct(45.0), Some(98.0));
+        assert_eq!(legacy_condensation_point_pct(45.1), Some(94.0));
+        assert_eq!(legacy_condensation_point_pct(50.0), Some(94.0));
+        assert_eq!(legacy_condensation_point_pct(50.1), Some(90.0));
+        assert_eq!(legacy_condensation_point_pct(55.0), Some(90.0));
+        assert_eq!(legacy_condensation_point_pct(55.1), Some(80.0));
+        assert_eq!(legacy_condensation_point_pct(f64::NAN), None);
+        assert_eq!(legacy_condensation_point_pct(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn lot2b_gas_ratio_rejects_non_positive_and_non_finite_targets() {
+        let now = paris_ms(DAY.0, DAY.1, DAY.2, 12, 0, 0);
+        let mut day = DailyEnergy::empty("2026-01-15", 0);
+        day.estimated_kwh = 10.0;
+        // No target at all.
+        assert_eq!(gas_ratio_pct(Some(&day), now), None);
+        // Zero target: None, never a division by zero.
+        day.target_kwh = Some(0.0);
+        assert_eq!(gas_ratio_pct(Some(&day), now), None);
+        // Negative target: None.
+        day.target_kwh = Some(-5.0);
+        assert_eq!(gas_ratio_pct(Some(&day), now), None);
+        // NaN target: None.
+        day.target_kwh = Some(f64::NAN);
+        assert_eq!(gas_ratio_pct(Some(&day), now), None);
+        // No day at all.
+        assert_eq!(gas_ratio_pct(None, now), None);
+        // Positive target: finite positive ratio.
+        day.target_kwh = Some(100.0);
+        let ratio = gas_ratio_pct(Some(&day), now).unwrap_or(f64::NAN);
+        assert!(
+            ratio.is_finite() && ratio > 0.0,
+            "ratio must compute: {ratio}"
+        );
+    }
+
+    #[test]
+    fn lot2b_global_health_each_sensor_alone_and_exact_floors() {
+        let state = EngineState::default();
+        let base = || snapshot(valid(false), valid(false));
+        // Each low sensor alone triggers LowBattery.
+        let mut snap = base();
+        snap.trv_voltage = valid(2_000.0);
+        assert_eq!(
+            global_health(&snap, &state, 0, None, None),
+            HealthState::LowBattery
+        );
+        let mut snap = base();
+        snap.trv_battery = valid(10.0);
+        assert_eq!(
+            global_health(&snap, &state, 0, None, None),
+            HealthState::LowBattery
+        );
+        let mut snap = base();
+        snap.bedroom_battery = valid(10.0);
+        assert_eq!(
+            global_health(&snap, &state, 0, None, None),
+            HealthState::LowBattery
+        );
+        let mut snap = base();
+        snap.salon_battery = valid(10.0);
+        assert_eq!(
+            global_health(&snap, &state, 0, None, None),
+            HealthState::LowBattery
+        );
+        // Exact floors are NOT low (strict <).
+        let mut snap = base();
+        snap.trv_voltage = valid(LOW_VOLTAGE_MV);
+        assert_eq!(
+            global_health(&snap, &state, 0, None, None),
+            HealthState::Optimal
+        );
+        let mut snap = base();
+        snap.trv_battery = valid(LOW_BATTERY_PCT);
+        assert_eq!(
+            global_health(&snap, &state, 0, None, None),
+            HealthState::Optimal
+        );
+        let mut snap = base();
+        snap.bedroom_battery = valid(LOW_BATTERY_PCT);
+        assert_eq!(
+            global_health(&snap, &state, 0, None, None),
+            HealthState::Optimal
+        );
+        let mut snap = base();
+        snap.salon_battery = valid(LOW_BATTERY_PCT);
+        assert_eq!(
+            global_health(&snap, &state, 0, None, None),
+            HealthState::Optimal
+        );
+        // Valve alarm alone triggers ValveFault.
+        let mut snap = base();
+        snap.trv_valve_alarm = valid(true);
+        assert_eq!(
+            global_health(&snap, &state, 0, None, None),
+            HealthState::ValveFault
+        );
+        // ShortCycle status alone (few recent starts) triggers ShortCycles.
+        assert_eq!(
+            global_health(&base(), &state, 0, Some(CycleHealth::ShortCycle), None),
+            HealthState::ShortCycles
+        );
+        // starts_last_hour boundary: exactly 5 triggers, 4 does not.
+        assert_eq!(
+            global_health(&base(), &state, 5, None, None),
+            HealthState::ShortCycles
+        );
+        assert_eq!(
+            global_health(&base(), &state, 4, None, None),
+            HealthState::Optimal
+        );
+        // Gas ratio boundary: exactly 130 % is not overconsumption (strict >).
+        assert_eq!(
+            global_health(&base(), &state, 0, None, Some(GAS_RATIO_ALERT_PCT)),
+            HealthState::Optimal
+        );
+        assert_eq!(
+            global_health(&base(), &state, 0, None, Some(GAS_RATIO_ALERT_PCT + 0.1)),
+            HealthState::GasOverconsumption
+        );
+    }
+
+    #[test]
+    fn lot2b_hours_sensors_format_computed_values() {
+        let mut day = DailyEnergy::empty("2026-01-15", 0);
+        day.total_burner_s = 3_600.0;
+        day.dhw_burner_s = 7_200.0;
+        assert_eq!(burner_hours_sensor(Some(&day)).value, "1.00");
+        assert_eq!(dhw_hours_sensor(Some(&day)).value, "2.00");
+        assert_eq!(day_hours(Some(3_600.0)), "1.00");
+        assert_eq!(day_hours(Some(5_400.0)), "1.50");
+        assert_eq!(day_hours(None), "unavailable");
+        assert_eq!(burner_hours_sensor(None).value, "unavailable");
+        assert_eq!(dhw_hours_sensor(None).value, "unavailable");
+    }
+
+    #[test]
+    fn lot2b_history_sensors_read_the_paris_yesterday_row() {
+        let now = paris_ms(NEXT_DAY.0, NEXT_DAY.1, NEXT_DAY.2, 12, 0, 0);
+        let mut state = EngineState::default();
+        {
+            let entry = state.daily_mut("2026-01-15", 1);
+            entry.burner_starts = 3;
+            entry.total_burner_s = 5_400.0;
+            entry.dhw_burner_s = 1_800.0;
+        }
+        {
+            let entry = state.daily_mut("2026-01-16", 2);
+            entry.total_burner_s = 3_600.0;
+        }
+        let today = state.daily_energy.get("2026-01-16").cloned();
+        let sensors = history_sensors(&state, today.as_ref(), now);
+        assert_eq!(sensors.len(), 5);
+        let value = |entity: &str| {
+            sensors
+                .iter()
+                .find(|sensor| sensor.entity_id == entity)
+                .unwrap_or_else(|| panic!("missing {entity}"))
+                .value
+                .clone()
+        };
+        assert_eq!(value("sensor.vitrocrossal_allumages_hier"), "3");
+        assert_eq!(
+            value("sensor.vitrocrossal_bruleur_temps_total_hier"),
+            "1.50"
+        );
+        assert_eq!(value("sensor.vitrocrossal_bruleur_temps_ecs_hier"), "0.50");
+        assert_eq!(value("sensor.vitrocrossal_heures_bruleur_jour"), "1.00");
+        assert_eq!(value("sensor.vitrocrossal_heures_bruleur_hier"), "1.50");
+        // Without a yesterday row every history register is unavailable.
+        let state = EngineState::default();
+        let sensors = history_sensors(&state, None, now);
+        assert!(sensors.iter().all(|sensor| sensor.value == "unavailable"));
+    }
 }

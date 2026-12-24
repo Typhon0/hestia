@@ -38,6 +38,7 @@ pub const CURVE_SLOPE_ENTITY: &str = "number.vitrocrossal_300_cu3a_heating_curve
 pub const TRV_ENTITY: &str = "climate.thermostat1";
 pub const TRV_WINDOW_DETECTION_ENTITY: &str = "switch.thermostat1_window_detection";
 pub const TRV_EXTERNAL_TEMPERATURE_ENTITY: &str = "number.thermostat1_external_temperature_input";
+pub const TRV_SENSOR_ENTITY: &str = "select.thermostat1_sensor";
 pub const HEARTBEAT_ENTITY: &str = "input_datetime.hestia_heartbeat";
 
 /// The stable outcome vocabulary persisted by the runtime.
@@ -791,6 +792,12 @@ impl Executor {
                 TRV_EXTERNAL_TEMPERATURE_ENTITY,
                 json!({ "value": value }),
             )),
+            CommandAction::SetTrvSensor(sensor) => Ok(ServiceRequest::new(
+                "select",
+                "select_option",
+                TRV_SENSOR_ENTITY,
+                json!({ "option": sensor.as_str() }),
+            )),
             CommandAction::SetHelper { entity_id, value } => helper_request(entity_id, value),
             CommandAction::StartTimer {
                 entity_id,
@@ -1002,6 +1009,9 @@ fn observation_aliases(command: &Command, request: &ServiceRequest) -> Vec<Strin
         CommandAction::SetExternalTemperature(_) => {
             aliases.push(TRV_EXTERNAL_TEMPERATURE_ENTITY.to_owned());
         }
+        CommandAction::SetTrvSensor(_) => {
+            aliases.push(TRV_SENSOR_ENTITY.to_owned());
+        }
         CommandAction::Heartbeat => {
             aliases.push(HEARTBEAT_ENTITY.to_owned());
         }
@@ -1043,6 +1053,7 @@ fn expected_value(command: &Command, now_ms: i64) -> ExpectedValue {
             ExpectedValue::texts(["off", "false", "0", "inactive"])
         }
         CommandAction::SetExternalTemperature(value) => ExpectedValue::numeric(*value as f64),
+        CommandAction::SetTrvSensor(sensor) => ExpectedValue::text(sensor.as_str()),
         CommandAction::SetHelper { value, .. } => match value {
             HelperValue::Bool(value) => ExpectedValue::texts(if *value {
                 vec!["true", "on", "1", "open"]
@@ -1143,6 +1154,7 @@ pub fn action_name(action: &CommandAction) -> &'static str {
         CommandAction::SetTrvHvacHeat => "set_trv_hvac_heat",
         CommandAction::SetWindowDetectionOff => "set_window_detection_off",
         CommandAction::SetExternalTemperature(_) => "set_external_temperature",
+        CommandAction::SetTrvSensor(_) => "set_trv_sensor",
         CommandAction::SetHelper { .. } => "set_helper",
         CommandAction::StartTimer { .. } => "start_timer",
         CommandAction::CancelTimer { .. } => "cancel_timer",
@@ -1368,6 +1380,7 @@ mod tests {
             CommandAction::SetTrvHvacHeat,
             CommandAction::SetWindowDetectionOff,
             CommandAction::SetExternalTemperature(18),
+            CommandAction::SetTrvSensor(crate::domain::types::TrvSensor::External),
             CommandAction::SetHelper {
                 entity_id: "input_boolean.securite_vanne_chambre_bloquee".to_owned(),
                 value: HelperValue::Bool(true),
@@ -1736,6 +1749,11 @@ mod tests {
                 "set_value",
             ),
             (
+                CommandAction::SetTrvSensor(crate::domain::types::TrvSensor::External),
+                "select",
+                "select_option",
+            ),
+            (
                 CommandAction::SetHelper {
                     entity_id: "input_boolean.securite_vanne_chambre_bloquee".to_owned(),
                     value: HelperValue::Bool(true),
@@ -1805,6 +1823,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn set_trv_sensor_maps_to_select_option_with_trv_gating_and_zero_cost() {
+        use crate::domain::types::TrvSensor;
+        let ws = Arc::new(FakeTransport::new());
+        let executor = make_executor(all_domains(), 200, 105, &ws, None);
+        let command = Command::new(
+            ControlDomain::Trv,
+            CommandAction::SetTrvSensor(TrvSensor::External),
+            "deterministic test",
+        )
+        .with_confirmation(crate::domain::types::Confirmation::TrvSensor(
+            TrvSensor::External,
+        ));
+        assert_eq!(command.vicare_cost(), 0);
+
+        let record = executor
+            .execute_record(command.clone(), &snapshot(), NOW)
+            .await;
+        assert_eq!(record.outcome, Outcome::Ok);
+        assert_eq!(record.vicare_cost, 0, "a Zigbee select write is free");
+        assert_eq!(record.domain, ControlDomain::Trv);
+        assert_eq!(record.action, "set_trv_sensor");
+        let calls = ws.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].domain, "select");
+        assert_eq!(calls[0].service, "select_option");
+        assert_eq!(calls[0].entity_id, "select.thermostat1_sensor");
+        assert_eq!(calls[0].data, serde_json::json!({ "option": "external" }));
+
+        // In-flight dedup on the identical request, cleared by the observed
+        // option converging (case-insensitive).
+        assert_eq!(
+            executor
+                .execute(command.clone(), &snapshot(), NOW + 1000)
+                .await,
+            Outcome::InFlightSkipped
+        );
+        assert!(executor.observe(TRV_SENSOR_ENTITY, "External", NOW + 2000));
+        assert_eq!(executor.in_flight_len(), 0);
+
+        // Control-domain gating: `trv` off => shadow_noop, zero side effects.
+        let trv_off = make_executor(
+            BTreeSet::from([ControlDomain::Heating]),
+            200,
+            105,
+            &ws,
+            None,
+        );
+        let gated = trv_off
+            .execute(command.clone(), &snapshot(), NOW + 3000)
+            .await;
+        assert_eq!(gated, Outcome::ShadowNoop);
+        assert_eq!(gated.as_str(), "shadow_noop");
+        assert_eq!(ws.call_count(), 1, "no write reached the transport");
+
+        // Internal option payload.
+        let internal = Command::new(
+            ControlDomain::Trv,
+            CommandAction::SetTrvSensor(TrvSensor::Internal),
+            "deterministic test",
+        );
+        assert_eq!(
+            executor.execute(internal, &snapshot(), NOW + 4000).await,
+            Outcome::Ok
+        );
+        let calls = ws.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].data, serde_json::json!({ "option": "internal" }));
     }
 
     #[test]

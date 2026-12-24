@@ -30,6 +30,14 @@
 //! | `INFLUX_BUCKET` | InfluxDB bucket | `heating` |
 //! | `HESTIA_PUITS_NORMAL_ENABLED` | enable the "puits normal" installation mode | false |
 //! | `HESTIA_CORRECTED_METRICS` | use corrected metrics | true |
+//! | `HESTIA_CHAMBRE_HUMIDITY_ENTITY` | chambre humidity entity (`""` = disabled) | `sensor.thermo_1_humidity` |
+//! | `HESTIA_SALON_HUMIDITY_ENTITY` | salon humidity entity (`""` = disabled) | `sensor.thermo_2_humidity` |
+//! | `HESTIA_MOLD_F_RSI` | global mold `f_Rsi` factor, finite in `(0, 1]` | 0.65 |
+//! | `HESTIA_CHAMBRE_MOLD_F_RSI` | per-room `f_Rsi` override | `HESTIA_MOLD_F_RSI` |
+//! | `HESTIA_SALON_MOLD_F_RSI` | per-room `f_Rsi` override | `HESTIA_MOLD_F_RSI` |
+//! | `HESTIA_TRV_FORCE_EXTERNAL` | let the TRV sensor manager drive `select.thermostat1_sensor` | false |
+//! | `HESTIA_TRV_EXTERNAL_REFRESH_MIN` | external value refresh period, minutes (`0` = disabled) | 30 |
+//! | `HESTIA_TRV_EXERCISE_ENABLED` | weekly TRV valve exercise (Sunday 12:00-20:00 Paris, ≥ 7 days apart) | false |
 
 use crate::domain::model::DomainConfig;
 use crate::domain::types::{ControlDomain, ParseControlDomainError, ThermalControlMode};
@@ -71,6 +79,14 @@ const KEY_WEATHER_ENTITY: &str = "HESTIA_WEATHER_ENTITY";
 const KEY_LATITUDE: &str = "HESTIA_LATITUDE";
 const KEY_LONGITUDE: &str = "HESTIA_LONGITUDE";
 const KEY_CHAMBRE_STOP_TIME: &str = "HESTIA_CHAMBRE_STOP_TIME";
+const KEY_CHAMBRE_HUMIDITY_ENTITY: &str = "HESTIA_CHAMBRE_HUMIDITY_ENTITY";
+const KEY_SALON_HUMIDITY_ENTITY: &str = "HESTIA_SALON_HUMIDITY_ENTITY";
+const KEY_MOLD_F_RSI: &str = "HESTIA_MOLD_F_RSI";
+const KEY_CHAMBRE_MOLD_F_RSI: &str = "HESTIA_CHAMBRE_MOLD_F_RSI";
+const KEY_SALON_MOLD_F_RSI: &str = "HESTIA_SALON_MOLD_F_RSI";
+const KEY_TRV_FORCE_EXTERNAL: &str = "HESTIA_TRV_FORCE_EXTERNAL";
+const KEY_TRV_EXTERNAL_REFRESH_MIN: &str = "HESTIA_TRV_EXTERNAL_REFRESH_MIN";
+const KEY_TRV_EXERCISE_ENABLED: &str = "HESTIA_TRV_EXERCISE_ENABLED";
 
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
 pub const DEFAULT_IN_FLIGHT_TTL_S: u64 = 105;
@@ -84,6 +100,13 @@ pub const DEFAULT_NOTIFY_SERVICE: &str = "notify.mobile_app_iphone_de_loic";
 pub const DEFAULT_TIMEZONE: &str = "Europe/Paris";
 pub const DEFAULT_INFLUX_ORG: &str = "homeassistant";
 pub const DEFAULT_INFLUX_BUCKET: &str = "heating";
+/// Default HA entity IDs for the DIN 4108-2 mold domain humidity inputs.
+/// An absent `HESTIA_*_HUMIDITY_ENTITY` variable enables the room with these
+/// defaults; a present-but-empty value explicitly disables the room.
+pub const DEFAULT_CHAMBRE_HUMIDITY_ENTITY: &str = "sensor.thermo_1_humidity";
+pub const DEFAULT_SALON_HUMIDITY_ENTITY: &str = "sensor.thermo_2_humidity";
+/// Default refresh period of the TRV external temperature input, minutes.
+pub const DEFAULT_TRV_EXTERNAL_REFRESH_MIN: u32 = 30;
 
 /// Marker printed in place of every secret in `Debug` output.
 const REDACTED: &str = "<redacted>";
@@ -159,6 +182,14 @@ pub struct Config {
     pub weather_entity: Option<String>,
     pub location: Option<(f64, f64)>,
     pub chambre_stop_time: Option<(u32, u32)>,
+    pub chambre_humidity_entity: Option<String>,
+    pub salon_humidity_entity: Option<String>,
+    pub mold_f_rsi: f64,
+    pub chambre_mold_f_rsi: f64,
+    pub salon_mold_f_rsi: f64,
+    pub trv_force_external: bool,
+    pub trv_external_refresh_min: u32,
+    pub trv_exercise_enabled: bool,
 }
 
 impl fmt::Debug for Config {
@@ -201,6 +232,14 @@ impl fmt::Debug for Config {
             .field("weather_entity", &self.weather_entity)
             .field("location", &self.location)
             .field("chambre_stop_time", &self.chambre_stop_time)
+            .field("chambre_humidity_entity", &self.chambre_humidity_entity)
+            .field("salon_humidity_entity", &self.salon_humidity_entity)
+            .field("mold_f_rsi", &self.mold_f_rsi)
+            .field("chambre_mold_f_rsi", &self.chambre_mold_f_rsi)
+            .field("salon_mold_f_rsi", &self.salon_mold_f_rsi)
+            .field("trv_force_external", &self.trv_force_external)
+            .field("trv_external_refresh_min", &self.trv_external_refresh_min)
+            .field("trv_exercise_enabled", &self.trv_exercise_enabled)
             .finish()
     }
 }
@@ -286,6 +325,22 @@ impl Config {
         let weather_entity = optional(&get, KEY_WEATHER_ENTITY);
         let location = parse_location(&get)?;
         let chambre_stop_time = parse_chambre_stop_time(&get)?;
+        let chambre_humidity_entity = optional_entity_with_default(
+            &get,
+            KEY_CHAMBRE_HUMIDITY_ENTITY,
+            DEFAULT_CHAMBRE_HUMIDITY_ENTITY,
+        );
+        let salon_humidity_entity = optional_entity_with_default(
+            &get,
+            KEY_SALON_HUMIDITY_ENTITY,
+            DEFAULT_SALON_HUMIDITY_ENTITY,
+        );
+        let mold_f_rsi = parse_f_rsi(&get, KEY_MOLD_F_RSI, crate::domain::mold::DEFAULT_F_RSI)?;
+        let chambre_mold_f_rsi = parse_f_rsi(&get, KEY_CHAMBRE_MOLD_F_RSI, mold_f_rsi)?;
+        let salon_mold_f_rsi = parse_f_rsi(&get, KEY_SALON_MOLD_F_RSI, mold_f_rsi)?;
+        let trv_force_external = parse_bool(&get, KEY_TRV_FORCE_EXTERNAL, false)?;
+        let trv_external_refresh_min = parse_trv_external_refresh_min(&get)?;
+        let trv_exercise_enabled = parse_bool(&get, KEY_TRV_EXERCISE_ENABLED, false)?;
 
         Ok(Self {
             ha_url,
@@ -315,6 +370,14 @@ impl Config {
             weather_entity,
             location,
             chambre_stop_time,
+            chambre_humidity_entity,
+            salon_humidity_entity,
+            mold_f_rsi,
+            chambre_mold_f_rsi,
+            salon_mold_f_rsi,
+            trv_force_external,
+            trv_external_refresh_min,
+            trv_exercise_enabled,
         })
     }
 
@@ -333,6 +396,13 @@ impl Config {
             weather_entity_configured: self.weather_entity.is_some(),
             chambre_stop_time: self.chambre_stop_time,
             location: self.location,
+            chambre_humidity_configured: self.chambre_humidity_entity.is_some(),
+            salon_humidity_configured: self.salon_humidity_entity.is_some(),
+            chambre_mold_f_rsi: self.chambre_mold_f_rsi,
+            salon_mold_f_rsi: self.salon_mold_f_rsi,
+            trv_force_external: self.trv_force_external,
+            trv_external_refresh_min: self.trv_external_refresh_min,
+            trv_exercise_enabled: self.trv_exercise_enabled,
         }
     }
 }
@@ -363,6 +433,47 @@ fn optional_secret(get: &impl Fn(&str) -> Option<String>, key: &'static str) -> 
     match get(key) {
         Some(value) if !value.trim().is_empty() => Some(value),
         _ => None,
+    }
+}
+
+/// Optional entity id with an enabled-by-default semantic, deliberately
+/// distinct from [`optional`]: an ABSENT variable falls back to `default`
+/// (the feature is enabled out of the box), while a present-but-blank value
+/// (`""` or whitespace-only) explicitly DISABLES the feature and returns
+/// `None` — it must never silently fall back to the default entity id.
+fn optional_entity_with_default(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &'static str,
+    default: &str,
+) -> Option<String> {
+    match get(key) {
+        None => Some(default.to_owned()),
+        Some(value) if value.trim().is_empty() => None,
+        Some(value) => Some(value.trim().to_owned()),
+    }
+}
+
+/// Parse an `f_Rsi` factor: absent or blank falls back to `default`, any
+/// other value must be a finite float in `(0.0, 1.0]`.
+fn parse_f_rsi(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &'static str,
+    default: f64,
+) -> Result<f64, ConfigError> {
+    match optional(get, key) {
+        None => Ok(default),
+        Some(raw) => {
+            let value = raw
+                .parse::<f64>()
+                .map_err(|_| ConfigError::InvalidValue(key, format!("`{raw}` is not a float")))?;
+            if !value.is_finite() || value <= 0.0 || value > 1.0 {
+                return Err(ConfigError::InvalidValue(
+                    key,
+                    format!("must be finite within (0.0, 1.0], got {raw}"),
+                ));
+            }
+            Ok(value)
+        }
     }
 }
 
@@ -637,6 +748,24 @@ fn parse_chambre_stop_time(
         return Err(invalid());
     }
     Ok(Some((hour, minute)))
+}
+
+/// Parse the TRV external-value refresh period: absent or blank falls back
+/// to [`DEFAULT_TRV_EXTERNAL_REFRESH_MIN`], any other value must be an
+/// integer number of minutes `>= 0` (`0` disables the refresh). Negative or
+/// non-numeric values are rejected.
+fn parse_trv_external_refresh_min(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<u32, ConfigError> {
+    match optional(get, KEY_TRV_EXTERNAL_REFRESH_MIN) {
+        None => Ok(DEFAULT_TRV_EXTERNAL_REFRESH_MIN),
+        Some(raw) => raw.parse::<u32>().map_err(|_| {
+            ConfigError::InvalidValue(
+                KEY_TRV_EXTERNAL_REFRESH_MIN,
+                format!("`{raw}` is not an integer number of minutes >= 0"),
+            )
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -1235,5 +1364,283 @@ mod tests {
         assert!(debug.contains("weather.forecast_maison"), "{debug}");
         assert!(debug.contains("49.12"), "{debug}");
         assert!(debug.contains("(21, 30)"), "{debug}");
+    }
+
+    #[test]
+    fn humidity_entity_absent_defaults_to_enabled_empty_disables() {
+        // Absent variable (EnvVarError::NotPresent) => default entity, enabled.
+        let config = Config::from_lookup(lookup(MINIMAL)).unwrap();
+        assert_eq!(
+            config.chambre_humidity_entity.as_deref(),
+            Some("sensor.thermo_1_humidity")
+        );
+        assert_eq!(
+            config.salon_humidity_entity.as_deref(),
+            Some("sensor.thermo_2_humidity")
+        );
+        assert!(config.domain_config().chambre_humidity_configured);
+        assert!(config.domain_config().salon_humidity_configured);
+
+        // Present but empty ("") => explicitly DISABLED, no default fallback.
+        for blank in ["", "   "] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_CHAMBRE_HUMIDITY_ENTITY", blank),
+                ("HESTIA_SALON_HUMIDITY_ENTITY", blank),
+            ];
+            let config = Config::from_lookup(lookup(&pairs)).unwrap();
+            assert_eq!(config.chambre_humidity_entity, None, "blank {blank:?}");
+            assert_eq!(config.salon_humidity_entity, None, "blank {blank:?}");
+            assert!(!config.domain_config().chambre_humidity_configured);
+            assert!(!config.domain_config().salon_humidity_configured);
+        }
+
+        // Custom value => trimmed and kept.
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_CHAMBRE_HUMIDITY_ENTITY", "  sensor.custom_rh  "),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(
+            config.chambre_humidity_entity.as_deref(),
+            Some("sensor.custom_rh")
+        );
+        // The salon keeps its default when only the chambre is overridden.
+        assert_eq!(
+            config.salon_humidity_entity.as_deref(),
+            Some("sensor.thermo_2_humidity")
+        );
+    }
+
+    #[test]
+    fn mold_f_rsi_defaults_validation_and_per_room_fallback() {
+        // Absent => 0.65 everywhere.
+        let config = Config::from_lookup(lookup(MINIMAL)).unwrap();
+        assert_eq!(config.mold_f_rsi, 0.65);
+        assert_eq!(config.chambre_mold_f_rsi, 0.65);
+        assert_eq!(config.salon_mold_f_rsi, 0.65);
+        let domain = config.domain_config();
+        assert_eq!(domain.chambre_mold_f_rsi, 0.65);
+        assert_eq!(domain.salon_mold_f_rsi, 0.65);
+
+        // Global override propagates to both rooms; per-room overrides win.
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_MOLD_F_RSI", "0.7"),
+            ("HESTIA_CHAMBRE_MOLD_F_RSI", "0.62"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(config.mold_f_rsi, 0.7);
+        assert_eq!(config.chambre_mold_f_rsi, 0.62);
+        assert_eq!(config.salon_mold_f_rsi, 0.7, "salon falls back to global");
+
+        // Empty per-room override falls back to the global value too.
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_MOLD_F_RSI", "0.7"),
+            ("HESTIA_SALON_MOLD_F_RSI", ""),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        assert_eq!(config.salon_mold_f_rsi, 0.7);
+
+        // Boundary value 1.0 is accepted; everything outside (0, 1] or
+        // non-finite is rejected, on the global key and the per-room keys.
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_MOLD_F_RSI", "1.0"),
+        ];
+        assert_eq!(Config::from_lookup(lookup(&pairs)).unwrap().mold_f_rsi, 1.0);
+        for (key, raw) in [
+            (KEY_MOLD_F_RSI, "0"),
+            (KEY_MOLD_F_RSI, "-0.5"),
+            (KEY_MOLD_F_RSI, "1.5"),
+            (KEY_MOLD_F_RSI, "NaN"),
+            (KEY_MOLD_F_RSI, "inf"),
+            (KEY_MOLD_F_RSI, "abc"),
+            (KEY_CHAMBRE_MOLD_F_RSI, "0"),
+            (KEY_CHAMBRE_MOLD_F_RSI, "2"),
+            (KEY_SALON_MOLD_F_RSI, "-1"),
+            (KEY_SALON_MOLD_F_RSI, "NaN"),
+        ] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                (key, raw),
+            ];
+            assert!(
+                matches!(
+                    Config::from_lookup(lookup(&pairs)),
+                    Err(ConfigError::InvalidValue(_, _))
+                ),
+                "expected {key}={raw} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_prints_the_mold_fields() {
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_CHAMBRE_HUMIDITY_ENTITY", "sensor.custom_rh"),
+            ("HESTIA_MOLD_F_RSI", "0.7"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        let debug = format!("{config:?}");
+        assert!(debug.contains("sensor.custom_rh"), "{debug}");
+        assert!(debug.contains("0.7"), "{debug}");
+    }
+
+    #[test]
+    fn trv_external_defaults_are_off_and_thirty_minutes() {
+        let config = Config::from_lookup(lookup(MINIMAL)).unwrap();
+        assert!(!config.trv_force_external);
+        assert_eq!(
+            config.trv_external_refresh_min,
+            DEFAULT_TRV_EXTERNAL_REFRESH_MIN
+        );
+        assert_eq!(config.trv_external_refresh_min, 30);
+        let domain = config.domain_config();
+        assert!(!domain.trv_force_external);
+        assert_eq!(domain.trv_external_refresh_min, 30);
+        // Both fields are visible in Debug (they are not secrets).
+        let debug = format!("{config:?}");
+        assert!(debug.contains("trv_force_external: false"), "{debug}");
+        assert!(debug.contains("trv_external_refresh_min: 30"), "{debug}");
+    }
+
+    #[test]
+    fn trv_force_external_parses_like_the_other_bool_flags() {
+        for (raw, expected) in [
+            ("true", true),
+            ("1", true),
+            ("yes", true),
+            ("on", true),
+            ("false", false),
+            ("0", false),
+            ("no", false),
+            ("off", false),
+        ] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_TRV_FORCE_EXTERNAL", raw),
+            ];
+            let config = Config::from_lookup(lookup(&pairs)).unwrap();
+            assert_eq!(config.trv_force_external, expected, "{raw}");
+            assert_eq!(config.domain_config().trv_force_external, expected, "{raw}");
+        }
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_TRV_FORCE_EXTERNAL", "maybe"),
+        ];
+        assert!(matches!(
+            Config::from_lookup(lookup(&pairs)),
+            Err(ConfigError::InvalidValue(KEY_TRV_FORCE_EXTERNAL, _))
+        ));
+    }
+
+    #[test]
+    fn trv_exercise_defaults_off_and_parses_like_the_other_bool_flags() {
+        // Absent => false everywhere (Config, DomainConfig, Debug output).
+        let config = Config::from_lookup(lookup(MINIMAL)).unwrap();
+        assert!(!config.trv_exercise_enabled);
+        assert!(!config.domain_config().trv_exercise_enabled);
+        let debug = format!("{config:?}");
+        assert!(debug.contains("trv_exercise_enabled: false"), "{debug}");
+
+        for (raw, expected) in [
+            ("true", true),
+            ("1", true),
+            ("yes", true),
+            ("on", true),
+            ("false", false),
+            ("0", false),
+            ("no", false),
+            ("off", false),
+        ] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_TRV_EXERCISE_ENABLED", raw),
+            ];
+            let config = Config::from_lookup(lookup(&pairs)).unwrap();
+            assert_eq!(config.trv_exercise_enabled, expected, "{raw}");
+            assert_eq!(
+                config.domain_config().trv_exercise_enabled,
+                expected,
+                "{raw}"
+            );
+        }
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_TRV_EXERCISE_ENABLED", "maybe"),
+        ];
+        assert!(matches!(
+            Config::from_lookup(lookup(&pairs)),
+            Err(ConfigError::InvalidValue(KEY_TRV_EXERCISE_ENABLED, _))
+        ));
+        // The field is visible in Debug when enabled (not a secret).
+        let pairs = [
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+            ("HESTIA_TRV_EXERCISE_ENABLED", "true"),
+        ];
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        let debug = format!("{config:?}");
+        assert!(debug.contains("trv_exercise_enabled: true"), "{debug}");
+    }
+
+    #[test]
+    fn trv_external_refresh_min_accepts_zero_and_rejects_negative_or_non_numeric() {
+        for (raw, expected) in [("0", 0), ("30", 30), ("15", 15), ("1440", 1440)] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_TRV_EXTERNAL_REFRESH_MIN", raw),
+            ];
+            let config = Config::from_lookup(lookup(&pairs)).unwrap();
+            assert_eq!(config.trv_external_refresh_min, expected, "{raw}");
+            assert_eq!(
+                config.domain_config().trv_external_refresh_min,
+                expected,
+                "{raw}"
+            );
+        }
+        for raw in ["-1", "abc", "10.5", "1e3", " 12x"] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_TRV_EXTERNAL_REFRESH_MIN", raw),
+            ];
+            assert!(
+                matches!(
+                    Config::from_lookup(lookup(&pairs)),
+                    Err(ConfigError::InvalidValue(KEY_TRV_EXTERNAL_REFRESH_MIN, _))
+                ),
+                "expected refresh {raw} to be rejected"
+            );
+        }
     }
 }

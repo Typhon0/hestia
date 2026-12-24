@@ -2,7 +2,7 @@ use super::model::{DomainConfig, EngineState, WorldSnapshot};
 use super::types::{
     Alert, Command, DomainEvent, SensorReading, SensorValue, ShadowDiff, TempSample,
 };
-use super::{aeration, curve, ecs, gas, heating, telemetry, thermal, trv};
+use super::{aeration, curve, ecs, gas, heating, mold, telemetry, thermal, trv};
 use std::collections::HashMap;
 
 /// Result of one deterministic evaluation. No network, clock, or database is
@@ -51,7 +51,7 @@ pub fn evaluate(
     // prior sample so TRV can still recognize a homecoming edge, then TRV
     // records the current sample itself.
     next.last_zone_home = previous_zone_home;
-    let trv = trv::evaluate_with_puits_normal(
+    let trv = trv::evaluate_with_config(
         snapshot,
         &mut next,
         now_ms,
@@ -60,7 +60,7 @@ pub fn evaluate(
         aeration.chambre_active,
         telemetry.starts_last_hour,
         events,
-        config.puits_normal_enabled,
+        config,
     );
     let curve = curve::evaluate(
         snapshot,
@@ -97,6 +97,9 @@ pub fn evaluate(
         &aeration,
         &thermal_context,
     );
+    // DIN 4108-2 mold risk monitoring: shadow-only, zero commands, runs
+    // after every regulating domain and never alters their decisions.
+    let mold = mold::evaluate(snapshot, &mut next, now_ms, config);
 
     let shadow_diffs = build_shadow_diffs(snapshot, &heating, &trv, &curve, &ecs);
 
@@ -119,6 +122,7 @@ pub fn evaluate(
     alerts.extend(ecs.alerts);
     alerts.extend(gas.alerts);
     alerts.extend(thermal.alerts);
+    alerts.extend(mold.alerts);
     sensors.extend(aeration.sensors);
     sensors.extend(telemetry.sensors);
     sensors.extend(heating.sensors);
@@ -127,6 +131,7 @@ pub fn evaluate(
     sensors.extend(ecs.sensors);
     sensors.extend(gas.sensors);
     sensors.extend(thermal.sensors);
+    sensors.extend(mold.sensors);
 
     let unique_sensors = dedup_sensors(sensors);
     let new_temp_samples = dirty_temp_samples(state, &next);
@@ -551,5 +556,172 @@ mod tests {
             ),
             Some("inertia_blocked_short_cycle".to_owned())
         );
+    }
+
+    #[test]
+    fn mold_domain_emits_zero_commands_and_only_configured_room_sensors() {
+        let now_ms = 1_700_000_000_000;
+        let snapshot = WorldSnapshot {
+            bedroom_temperature: SensorReading::Valid(16.0),
+            bedroom_humidity: SensorReading::Valid(65.0),
+            salon_temperature: SensorReading::Valid(16.0),
+            salon_humidity: SensorReading::Valid(65.0),
+            outside_temperature: SensorReading::Valid(0.0),
+            ..WorldSnapshot::default()
+        };
+
+        // No humidity entity configured: no mold sensor at all.
+        let unconfigured = evaluate(
+            &snapshot,
+            &EngineState::default(),
+            now_ms,
+            &DomainConfig::default(),
+            &[],
+        );
+        assert!(
+            unconfigured.sensors.iter().all(|sensor| {
+                !sensor.entity_id.contains("mold_risk")
+                    && !sensor.entity_id.contains("surface_humidity")
+            }),
+            "unconfigured rooms must emit no mold sensor"
+        );
+
+        // Both rooms configured: the four mold sensors appear, and the mold
+        // domain adds zero command (identical command sets either way).
+        let config = DomainConfig {
+            chambre_humidity_configured: true,
+            salon_humidity_configured: true,
+            ..DomainConfig::default()
+        };
+        let configured = evaluate(&snapshot, &EngineState::default(), now_ms, &config, &[]);
+        assert_eq!(
+            unconfigured.commands, configured.commands,
+            "the mold domain must never emit a command"
+        );
+        for entity_id in [
+            "sensor.hestia_chambre_surface_humidity",
+            "sensor.hestia_salon_surface_humidity",
+            "binary_sensor.hestia_chambre_mold_risk",
+            "binary_sensor.hestia_salon_mold_risk",
+        ] {
+            assert!(
+                configured
+                    .sensors
+                    .iter()
+                    .any(|sensor| sensor.entity_id == entity_id),
+                "missing mold sensor {entity_id}"
+            );
+        }
+    }
+
+    /// Build the four decision structs with only `salon_target` set, and a
+    /// snapshot whose only valid reading is `salon_target_observed`, so the
+    /// shadow comparison exercises exactly one `(Some, Some)` pair.
+    fn salon_shadow_diffs(rust_target: Option<f64>, ha_observed: f64) -> Vec<ShadowDiff> {
+        let snapshot = WorldSnapshot {
+            salon_target_observed: SensorReading::Valid(ha_observed),
+            ..WorldSnapshot::default()
+        };
+        let heating = heating::HeatingDecision {
+            salon_target: rust_target,
+            bedroom_target: None,
+            salon_demand: false,
+            bedroom_demand: false,
+            absence_tier: None,
+            desired_mode: None,
+            vicare_target: None,
+            commands: Vec::new(),
+            alerts: Vec::new(),
+            sensors: Vec::new(),
+            inertia_decision: None,
+            reason: heating::HeatingReason::Unknown,
+            blocked_until_ms: None,
+        };
+        let trv = trv::TrvDecision {
+            desired_target: None,
+            anomaly_active: false,
+            commands: Vec::new(),
+            alerts: Vec::new(),
+            sensors: Vec::new(),
+        };
+        let curve = curve::CurveDecision {
+            desired_shift: None,
+            recommended_flow: None,
+            commands: Vec::new(),
+            alerts: Vec::new(),
+            sensors: Vec::new(),
+        };
+        let ecs = ecs::EcsDecision {
+            target_c: None,
+            commands: Vec::new(),
+            alerts: Vec::new(),
+            sensors: Vec::new(),
+        };
+        build_shadow_diffs(&snapshot, &heating, &trv, &curve, &ecs)
+            .into_iter()
+            .filter(|diff| diff.subject == "salon_target")
+            .collect()
+    }
+
+    #[test]
+    fn lot2_shadow_diff_divergence_threshold_is_strictly_above_0_05() {
+        // |rust - ha| exactly 0.05: NOT diverged (`>` is strict). Kills the
+        // `>` -> `>=` and `>` -> `==` mutants at engine.rs:213.
+        assert!(salon_shadow_diffs(Some(0.05), 0.0).is_empty());
+        // Just below the threshold: NOT diverged. Kills `>` -> `<`.
+        assert!(salon_shadow_diffs(Some(0.04), 0.0).is_empty());
+        // Just above the threshold: diverged.
+        let diffs = salon_shadow_diffs(Some(0.06), 0.0);
+        assert_eq!(diffs.len(), 1);
+        assert!(diffs[0].diverged);
+        // Equal values: difference is exactly 0.0, NOT diverged. Kills the
+        // `-` -> `+` (20.0) and `-` -> `/` (1.0) mutants at engine.rs:213.
+        assert!(salon_shadow_diffs(Some(10.0), 10.0).is_empty());
+        // Rust target present but HA reading invalid: always diverged.
+        let snapshot = WorldSnapshot::default();
+        let heating = heating::HeatingDecision {
+            salon_target: Some(19.0),
+            bedroom_target: None,
+            salon_demand: false,
+            bedroom_demand: false,
+            absence_tier: None,
+            desired_mode: None,
+            vicare_target: None,
+            commands: Vec::new(),
+            alerts: Vec::new(),
+            sensors: Vec::new(),
+            inertia_decision: None,
+            reason: heating::HeatingReason::Unknown,
+            blocked_until_ms: None,
+        };
+        let trv = trv::TrvDecision {
+            desired_target: None,
+            anomaly_active: false,
+            commands: Vec::new(),
+            alerts: Vec::new(),
+            sensors: Vec::new(),
+        };
+        let curve = curve::CurveDecision {
+            desired_shift: None,
+            recommended_flow: None,
+            commands: Vec::new(),
+            alerts: Vec::new(),
+            sensors: Vec::new(),
+        };
+        let ecs = ecs::EcsDecision {
+            target_c: None,
+            commands: Vec::new(),
+            alerts: Vec::new(),
+            sensors: Vec::new(),
+        };
+        let diffs: Vec<_> = build_shadow_diffs(&snapshot, &heating, &trv, &curve, &ecs)
+            .into_iter()
+            .filter(|diff| diff.subject == "salon_target")
+            .collect();
+        assert_eq!(diffs.len(), 1);
+        assert!(diffs[0].diverged);
+        assert_eq!(diffs[0].ha_live_value, None);
+        // No rust target: never diverged, whatever HA says.
+        assert!(salon_shadow_diffs(None, 19.0).is_empty());
     }
 }

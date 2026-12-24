@@ -45,6 +45,30 @@ pub struct HaState {
     pub attributes: Map<String, Value>,
 }
 
+/// Optional entity IDs that enable optional snapshot inputs.
+///
+/// The humidity entity IDs are deliberately NOT hardcoded in
+/// [`is_input_entity`]: only the configured IDs are accepted by
+/// [`is_input_entity_with_options`], so an overridden
+/// `HESTIA_CHAMBRE_HUMIDITY_ENTITY` / `HESTIA_SALON_HUMIDITY_ENTITY` is never
+/// silently dropped by the WS event filter or the initial state resync.
+/// `weather.*` entities already pass the static whitelist by prefix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OptionalEntities {
+    pub weather_entity: Option<String>,
+    pub chambre_humidity_entity: Option<String>,
+    pub salon_humidity_entity: Option<String>,
+}
+
+impl OptionalEntities {
+    /// True when `entity_id` is one of the configured optional humidity
+    /// inputs (the IDs that must pass the event filter dynamically).
+    pub fn configures_humidity_input(&self, entity_id: &str) -> bool {
+        self.chambre_humidity_entity.as_deref() == Some(entity_id)
+            || self.salon_humidity_entity.as_deref() == Some(entity_id)
+    }
+}
+
 /// Decode one HA state, rejecting missing or wrongly typed required fields.
 pub fn decode_state(value: &Value) -> Result<HaState, String> {
     let object = value
@@ -613,10 +637,30 @@ pub fn is_input_entity(entity_id: &str) -> bool {
 /// evaluation feedback loop. Snapshot decoding is unaffected either way —
 /// [`snapshot_from_states`] still reads these entities from full state dumps.
 pub fn is_input_entity_for_mode(entity_id: &str, publish_shadow_prefix: bool) -> bool {
+    is_input_entity_for_mode_with_options(
+        entity_id,
+        publish_shadow_prefix,
+        &OptionalEntities::default(),
+    )
+}
+
+/// [`is_input_entity_for_mode`] additionally accepting the configured
+/// optional entities (dynamic humidity inputs).
+pub fn is_input_entity_for_mode_with_options(
+    entity_id: &str,
+    publish_shadow_prefix: bool,
+    options: &OptionalEntities,
+) -> bool {
     if !publish_shadow_prefix && SELF_PUBLISHED_ENTITIES.contains(&entity_id) {
         return false;
     }
-    is_input_entity(entity_id)
+    is_input_entity_with_options(entity_id, options)
+}
+
+/// [`is_input_entity`] additionally accepting the configured optional
+/// humidity entity IDs. The static whitelist itself never contains them.
+pub fn is_input_entity_with_options(entity_id: &str, options: &OptionalEntities) -> bool {
+    is_input_entity(entity_id) || options.configures_humidity_input(entity_id)
 }
 
 /// Build a complete typed snapshot from HA states.
@@ -625,7 +669,7 @@ pub fn is_input_entity_for_mode(entity_id: &str, publish_shadow_prefix: bool) ->
 /// explicitly excluded from lookup. The heating circulation pump remains a
 /// separate, valid input. Every `WorldSnapshot` field is assigned explicitly.
 pub fn snapshot_from_states(states: &[HaState]) -> WorldSnapshot {
-    snapshot_from_states_with_weather(states, None)
+    snapshot_from_states_with_options(states, &OptionalEntities::default())
 }
 
 /// [`snapshot_from_states`] with the configured weather entity id: its state
@@ -634,6 +678,22 @@ pub fn snapshot_from_states(states: &[HaState]) -> WorldSnapshot {
 pub fn snapshot_from_states_with_weather(
     states: &[HaState],
     weather_entity: Option<&str>,
+) -> WorldSnapshot {
+    snapshot_from_states_with_options(
+        states,
+        &OptionalEntities {
+            weather_entity: weather_entity.map(str::to_owned),
+            ..OptionalEntities::default()
+        },
+    )
+}
+
+/// [`snapshot_from_states`] with every configured optional entity: the
+/// weather entity plus the chambre/salon humidity entity IDs. A humidity
+/// input whose entity is not configured stays `SensorReading::Unknown`.
+pub fn snapshot_from_states_with_options(
+    states: &[HaState],
+    options: &OptionalEntities,
 ) -> WorldSnapshot {
     snapshot_with_lookup(
         |entity_id| {
@@ -645,7 +705,7 @@ pub fn snapshot_from_states_with_weather(
                     .find(|state| state.entity_id.as_str() == entity_id)
             }
         },
-        weather_entity,
+        options,
     )
 }
 
@@ -655,13 +715,27 @@ pub fn snapshot_from_states_with_weather(
 /// slice scan in [`snapshot_from_states`]. Both paths delegate to
 /// [`snapshot_with_lookup`], so their output can never drift apart.
 pub fn snapshot_from_state_map(states: &BTreeMap<String, HaState>) -> WorldSnapshot {
-    snapshot_from_state_map_with_weather(states, None)
+    snapshot_from_state_map_with_options(states, &OptionalEntities::default())
 }
 
 /// [`snapshot_from_state_map`] with the configured weather entity id.
 pub fn snapshot_from_state_map_with_weather(
     states: &BTreeMap<String, HaState>,
     weather_entity: Option<&str>,
+) -> WorldSnapshot {
+    snapshot_from_state_map_with_options(
+        states,
+        &OptionalEntities {
+            weather_entity: weather_entity.map(str::to_owned),
+            ..OptionalEntities::default()
+        },
+    )
+}
+
+/// [`snapshot_from_state_map`] with every configured optional entity.
+pub fn snapshot_from_state_map_with_options(
+    states: &BTreeMap<String, HaState>,
+    options: &OptionalEntities,
 ) -> WorldSnapshot {
     snapshot_with_lookup(
         |entity_id| {
@@ -671,7 +745,7 @@ pub fn snapshot_from_state_map_with_weather(
                 states.get(entity_id)
             }
         },
-        weather_entity,
+        options,
     )
 }
 
@@ -680,7 +754,7 @@ pub fn snapshot_from_state_map_with_weather(
 /// the slice and map paths cannot drift apart.
 fn snapshot_with_lookup<'a>(
     lookup: impl Fn(&str) -> Option<&'a HaState>,
-    weather_entity: Option<&str>,
+    options: &OptionalEntities,
 ) -> WorldSnapshot {
     WorldSnapshot {
         heating_state: read_text(lookup(VICARE_CLIMATE)),
@@ -709,6 +783,14 @@ fn snapshot_with_lookup<'a>(
         )),
         bedroom_temperature: read_number(lookup("sensor.thermo_1_temperature")),
         salon_temperature: read_number(lookup("sensor.thermo_2_temperature")),
+        bedroom_humidity: match &options.chambre_humidity_entity {
+            Some(entity_id) => read_number(lookup(entity_id)),
+            None => SensorReading::Unknown,
+        },
+        salon_humidity: match &options.salon_humidity_entity {
+            Some(entity_id) => read_number(lookup(entity_id)),
+            None => SensorReading::Unknown,
+        },
         bedroom_battery: read_number(lookup("sensor.thermo_1_battery")),
         salon_battery: read_number(lookup("sensor.thermo_2_battery")),
         trv_temperature: read_number_attribute(lookup(TRV_CLIMATE), "temperature"),
@@ -772,11 +854,11 @@ fn snapshot_with_lookup<'a>(
         salon_target_observed: read_number(lookup("sensor.consigne_chauffage_salon")),
         bedroom_target_observed: read_number(lookup("sensor.consigne_chauffage_chambre")),
         sun_elevation_deg: read_number_attribute(lookup("sun.sun"), "elevation"),
-        weather_cloud_coverage: match weather_entity {
+        weather_cloud_coverage: match &options.weather_entity {
             Some(entity_id) => read_number_attribute(lookup(entity_id), "cloud_coverage"),
             None => SensorReading::Unknown,
         },
-        weather_condition: match weather_entity {
+        weather_condition: match &options.weather_entity {
             Some(entity_id) => read_text(lookup(entity_id)),
             None => SensorReading::Unknown,
         },
@@ -1477,6 +1559,8 @@ mod tests {
             frost_protection: valid(false),
             bedroom_temperature: valid(18.5),
             salon_temperature: valid(19.5),
+            bedroom_humidity: SensorReading::Unknown,
+            salon_humidity: SensorReading::Unknown,
             bedroom_battery: valid(91.0),
             salon_battery: valid(92.0),
             trv_temperature: valid(25.0),
@@ -1573,5 +1657,109 @@ mod tests {
             snapshot_from_states(&states),
             "map and slice lookups must decode the same snapshot"
         );
+    }
+
+    #[test]
+    fn humidity_inputs_are_decoded_only_from_the_configured_entities() {
+        let states = vec![
+            state("sensor.thermo_1_humidity", "61.5"),
+            state("sensor.custom_rh", "55.0"),
+            state("sensor.thermo_2_humidity", "not-a-number"),
+        ];
+        let options = OptionalEntities {
+            chambre_humidity_entity: Some("sensor.custom_rh".to_owned()),
+            salon_humidity_entity: Some("sensor.thermo_2_humidity".to_owned()),
+            ..OptionalEntities::default()
+        };
+
+        // Slice and map paths agree.
+        let from_slice = snapshot_from_states_with_options(&states, &options);
+        let map: BTreeMap<String, HaState> = states
+            .iter()
+            .map(|state| (state.entity_id.clone(), state.clone()))
+            .collect();
+        let from_map = snapshot_from_state_map_with_options(&map, &options);
+        assert_eq!(from_slice, from_map);
+
+        // The overridden chambre entity wins over the default id, which is
+        // NOT read (it is not the configured entity).
+        assert_eq!(from_slice.bedroom_humidity, valid(55.0));
+        assert_parse_error(from_slice.salon_humidity);
+
+        // Without configuration both inputs stay Unknown, even when the
+        // default-named entities exist in the state dump.
+        let unconfigured = snapshot_from_states(&states);
+        assert_eq!(unconfigured.bedroom_humidity, SensorReading::Unknown);
+        assert_eq!(unconfigured.salon_humidity, SensorReading::Unknown);
+
+        // A configured but absent entity reads Unknown (never an error).
+        let missing = snapshot_from_states_with_options(
+            &[state("sensor.other", "1")],
+            &OptionalEntities {
+                chambre_humidity_entity: Some("sensor.absent_rh".to_owned()),
+                ..OptionalEntities::default()
+            },
+        );
+        assert_eq!(missing.bedroom_humidity, SensorReading::Unknown);
+    }
+
+    #[test]
+    fn dynamic_filter_accepts_overridden_humidity_entities_without_hardcoding() {
+        // The default humidity entity ids are NOT in the static whitelist:
+        // they pass only through the configured options.
+        assert!(!is_input_entity("sensor.thermo_1_humidity"));
+        assert!(!is_input_entity("sensor.thermo_2_humidity"));
+        assert!(!is_input_entity("sensor.custom_rh"));
+
+        let options = OptionalEntities {
+            chambre_humidity_entity: Some("sensor.custom_rh".to_owned()),
+            salon_humidity_entity: Some("sensor.thermo_2_humidity".to_owned()),
+            ..OptionalEntities::default()
+        };
+        assert!(is_input_entity_with_options("sensor.custom_rh", &options));
+        assert!(is_input_entity_with_options(
+            "sensor.thermo_2_humidity",
+            &options
+        ));
+        // Any other entity stays dropped.
+        assert!(!is_input_entity_with_options(
+            "sensor.thermo_1_humidity",
+            &options
+        ));
+        assert!(!is_input_entity_with_options("sensor.unrelated", &options));
+        assert!(!is_input_entity_with_options("light.salon", &options));
+        // Static inputs are unaffected by the options.
+        assert!(is_input_entity_with_options(
+            "sensor.thermo_1_temperature",
+            &options
+        ));
+
+        // The mode-aware variant composes the same way.
+        assert!(is_input_entity_for_mode_with_options(
+            "sensor.custom_rh",
+            false,
+            &options
+        ));
+        assert!(!is_input_entity_for_mode_with_options(
+            "sensor.gaz_kwh_hier",
+            false,
+            &options
+        ));
+        assert!(is_input_entity_for_mode_with_options(
+            "sensor.gaz_kwh_hier",
+            true,
+            &options
+        ));
+
+        // Default options change nothing.
+        let default_options = OptionalEntities::default();
+        assert!(!is_input_entity_with_options(
+            "sensor.custom_rh",
+            &default_options
+        ));
+        assert!(is_input_entity_with_options(
+            "sensor.thermo_1_temperature",
+            &default_options
+        ));
     }
 }

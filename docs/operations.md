@@ -384,3 +384,95 @@ systemctl list-timers hestiad-backup.timer
 > tests watchdog réels) et tout `disable`/`enable --apply` sont des **actions
 > opérateur** exécutées sur le système live lors du cutover ou de la Phase 4 —
 > jamais depuis ce dépôt ni par le démon.
+
+## 12. Protocole de test manuel TRV mode externe (AVANT `HESTIA_TRV_FORCE_EXTERNAL=true`)
+
+> [!CAUTION]
+> **Risque sûreté** : la détection de vanne bloquée (incident 19–20/12) utilise
+> `climate.thermostat1.current_temperature` comme proxy du **corps de chauffe**
+> (`anomaly_input` / `physical_rearm` dans `trv.rs`). On ne sait pas encore ce
+> que rapporte l'Aqara E1 en mode `external`. Ce protocole détermine si le
+> climate affiche la valeur externe (⇒ détecteur aveugle ⇒ **ne pas activer**
+> le flag avant le Lot 5, détection de vanne bloquée v2) ou garde la sonde
+> interne (⇒ sûr à activer).
+
+À exécuter sur le système live, pendant une période de chauffe :
+
+1. **Noter** l'attribut `current_temperature` de `climate.thermostat1` **(A)**
+   et la valeur de `sensor.thermo_1_temperature` **(B)**.
+2. **Passer** `select.thermostat1_sensor` sur `external` (manuellement, via
+   l'UI HA) et **écrire** `round(B)` dans
+   `number.thermostat1_external_temperature_input`.
+3. **Mettre** la cible du TRV à **25 °C** avec la chaudière chaude et la
+   pompe ON pendant un cycle de chauffe, et **attendre 10–15 min**.
+4. **Conclure** :
+   - si **A suit B (±0,5 °C)** alors que le radiateur est chaud ⇒ le climate
+     affiche la valeur **EXTERNE** ⇒ le détecteur de vanne bloquée devient
+     aveugle ⇒ **ne PAS activer** `HESTIA_TRV_FORCE_EXTERNAL` avant que le
+     Lot 5 (détection v2 sans sonde interne) soit livré ;
+   - si **A monte nettement au-dessus de B** ⇒ le climate garde la sonde
+     **INTERNE** ⇒ sûr à activer.
+
+Après activation (flag `true` + domaine `trv` autorisé), vérifier dans
+`action_log` : une écriture de valeur externe, puis un
+`select_option(external)`, puis des rafraîchissements toutes les ~30 min ;
+couper `thermo_1` plus de 30 min et vérifier le repli `internal` +
+l'alerte `trv_sensor_fallback_internal`.
+
+## 13. Mutation testing (`cargo-mutants`) — Lot 2
+
+Outillage : `.cargo/mutants.toml` (scope `src/domain/**`, tests `--all-features`,
+timeout min 20 s, exclusions `exclude_re` justifiées) + `scripts/mutants.sh`.
+Formule de score, cible (≥ 80 % par fichier et global), cliquet et journal de
+triage : [mutation-baseline.md](mutation-baseline.md).
+
+Installation (une fois, réseau, modifie `~/.cargo`) :
+
+```bash
+cargo install cargo-mutants --locked
+```
+
+Commandes courantes (depuis la racine du dépôt) :
+
+| Commande | Effet |
+| --- | --- |
+| `scripts/mutants.sh list` | Mutants par fichier + total, sans build (3238 à date) |
+| `scripts/mutants.sh file src/domain/heating.rs` | Mute un fichier, résultats dans `mutants.out/` |
+| `scripts/mutants.sh safety` | Mute `heating` + `trv` + `ecs` + `curve` |
+| `scripts/mutants.sh diff` | Mute seulement les lignes changées vs `origin/main` (repli `HEAD`) |
+| `scripts/mutants.sh score` | Score global + détail par fichier depuis `mutants.out/` |
+| `scripts/mutants.sh score mutants.out 80` | Idem + exit 1 si le score global < 80 % |
+
+Points d'attention :
+
+- **Disque** : `-j 1` en local, imposé par le script — chaque worker
+  cargo-mutants copie l'arbre et construit son propre `target/` (~9,8 Go libres
+  sur 83 Go). En CI : `-j 2` par shard.
+- Les runs successifs rotent `mutants.out/` vers `mutants.out.old/` ;
+  `mutants.out*/` est dans `.gitignore`. L'option `--output DIR` de
+  cargo-mutants écrit dans `DIR/mutants.out/`.
+- Codes de sortie cargo-mutants : **2** (mutants survivants) et **3** (timeouts)
+  sont normaux pendant le triage — le script les signale en note sans échouer ;
+  tout autre code non nul (usage, baseline en échec, diff invalide) est propagé.
+- `file`/`safety` réécrivent `examine_globs` dans une config temporaire passée
+  par `--config`, car cargo-mutants **unionne** le `--file` CLI avec le
+  `examine_globs` du fichier de config (il ne l'intersecte pas) : `-f` seul ne
+  restreindrait pas le scope. La ligne `examine_globs` de `.cargo/mutants.toml`
+  doit rester sur une seule ligne (le `sed` du script en dépend).
+- Boucle de triage : **max 3 passes par fichier**, tests ajoutés dans le module
+  `#[cfg(test)]` du fichier concerné ; ordre et journal dans
+  [mutation-baseline.md](mutation-baseline.md).
+
+### CI
+
+- `.github/workflows/ci.yml` — à chaque push/PR sur `main` : `cargo fmt --check`,
+  `cargo clippy --all-targets --all-features -- -D warnings`,
+  `cargo test --all-features` (toolchain stable ≥ MSRV 1.89, cache
+  `Swatinem/rust-cache@v2`).
+- `.github/workflows/mutation.yml` — hebdo (samedi 22:23 UTC) +
+  `workflow_dispatch` (inputs `files`, `shards` défaut 8) : shards
+  `cargo mutants --shard k/n -j 2`, artefacts conservés 90 j, job `report` qui
+  fusionne les `{caught,missed,timeout,unviable}.txt`, écrit un résumé Markdown
+  dans le job summary, uploads `mutation-report` et **passe au rouge si le score
+  global descend sous le cliquet** de `mutation-baseline.md` (plancher 80 %).
+  Jamais bloquant pour les PR (schedule/dispatch uniquement).

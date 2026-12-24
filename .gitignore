@@ -21,3 +21,6 @@ target/
 .worktrees/
 *.rs.bk
 *.log
+
+# cargo-mutants output directories (local runs, rotated .old, CI shard downloads).
+mutants.out*/

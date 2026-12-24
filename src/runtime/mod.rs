@@ -213,10 +213,18 @@ enum EventDisposition {
     Immediate,
 }
 
-fn event_disposition(event: &HaEvent, publish_shadow_prefix: bool) -> EventDisposition {
+fn event_disposition(
+    event: &HaEvent,
+    publish_shadow_prefix: bool,
+    entities: &decoder::OptionalEntities,
+) -> EventDisposition {
     if event.command.is_some() || event.entity_id == HEARTBEAT_ENTITY {
         EventDisposition::Immediate
-    } else if decoder::is_input_entity_for_mode(&event.entity_id, publish_shadow_prefix) {
+    } else if decoder::is_input_entity_for_mode_with_options(
+        &event.entity_id,
+        publish_shadow_prefix,
+        entities,
+    ) {
         EventDisposition::Coalesce
     } else {
         EventDisposition::Ignore
@@ -308,6 +316,9 @@ struct Daemon {
     notifier: Arc<Notifier>,
     publisher: Arc<MqttDiscoveryPublisher>,
     definitions: BTreeMap<String, SensorDefinition>,
+    /// Configured optional entity IDs (weather + humidity inputs) shared by
+    /// the snapshot decoder, the WS event filter and the state resync.
+    optional_entities: decoder::OptionalEntities,
     commands: mpsc::Receiver<DomainEvent>,
     states: BTreeMap<String, HaState>,
     state: EngineState,
@@ -330,10 +341,15 @@ impl Daemon {
         let instance_lock =
             InstanceLock::acquire(&config.sqlite_path).context("acquire daemon instance lock")?;
         let store = StoreActor::open(&config.sqlite_path).context("open runtime store")?;
-        let ws = Arc::new(WsClient::new(
-            config.ha_ws_url.clone(),
-            config.ha_token.clone(),
-        ));
+        let optional_entities = decoder::OptionalEntities {
+            weather_entity: config.weather_entity.clone(),
+            chambre_humidity_entity: config.chambre_humidity_entity.clone(),
+            salon_humidity_entity: config.salon_humidity_entity.clone(),
+        };
+        let ws = Arc::new(
+            WsClient::new(config.ha_ws_url.clone(), config.ha_token.clone())
+                .with_optional_entities(optional_entities.clone()),
+        );
         let rest = Arc::new(RestClient::new(
             config.ha_url.clone(),
             config.ha_token.clone(),
@@ -353,7 +369,7 @@ impl Daemon {
             .with_vicare_target_service(config.vicare_target_service.clone()),
         );
         let (command_tx, commands) = mpsc::channel(64);
-        let definitions_vec = canonical_definitions();
+        let definitions_vec = canonical_definitions(&config);
         let publisher = Arc::new(
             MqttDiscoveryPublisher::from_config(&config, definitions_vec.clone(), command_tx)
                 .context("construct MQTT publisher")?,
@@ -367,7 +383,7 @@ impl Daemon {
             .await
             .context("initial HA websocket connection")?;
         let states = ws.get_states().await.context("initial HA resync")?;
-        let states = state_map(states);
+        let states = state_map(states, &optional_entities);
         let now = SystemClock.now_ms();
         let mut state = load_state(&store, now).await?;
         // Hydrate the in-memory temp_samples cache directly from SQLite
@@ -386,6 +402,7 @@ impl Daemon {
             notifier,
             publisher,
             definitions,
+            optional_entities,
             commands,
             states,
             state,
@@ -406,10 +423,8 @@ impl Daemon {
 
     fn snapshot(&self) -> WorldSnapshot {
         // Zero-clone `O(log N)` lookups straight from the state cache.
-        let mut snapshot = decoder::snapshot_from_state_map_with_weather(
-            &self.states,
-            self.config.weather_entity.as_deref(),
-        );
+        let mut snapshot =
+            decoder::snapshot_from_state_map_with_options(&self.states, &self.optional_entities);
         // Inject the forecast cache only while it is fresh; expired data is
         // dropped so simulations fall back to current readings.
         if let Some(fetched_ms) = self.forecast_cache_ms {
@@ -461,7 +476,11 @@ impl Daemon {
                 event = self.ws.next_event() => {
                     match event {
                         Ok(event) => {
-                            let immediate = match event_disposition(&event, self.config.publish_shadow_prefix) {
+                            let immediate = match event_disposition(
+                                &event,
+                                self.config.publish_shadow_prefix,
+                                &self.optional_entities,
+                            ) {
                                 EventDisposition::Ignore => continue,
                                 EventDisposition::Immediate => true,
                                 EventDisposition::Coalesce => false,
@@ -569,7 +588,7 @@ impl Daemon {
             match race_shutdown(self.ws.connect(), wait_for_shutdown()).await? {
                 ShutdownRace::Completed(Ok(())) => {
                     let states = self.ws.get_states().await.context("reconnect resync")?;
-                    self.states = state_map(states);
+                    self.states = state_map(states, &self.optional_entities);
                     let now = self.clock.now_ms();
                     for state in self.states.values() {
                         self.observe_state(state, now);
@@ -1034,11 +1053,15 @@ fn json_scalar_string(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn state_map(states: Vec<HaState>) -> BTreeMap<String, HaState> {
+fn state_map(
+    states: Vec<HaState>,
+    entities: &decoder::OptionalEntities,
+) -> BTreeMap<String, HaState> {
     states
         .into_iter()
         .filter(|state| {
-            decoder::is_input_entity(&state.entity_id) || state.entity_id == HEARTBEAT_ENTITY
+            decoder::is_input_entity_with_options(&state.entity_id, entities)
+                || state.entity_id == HEARTBEAT_ENTITY
         })
         .map(|state| (state.entity_id.clone(), state))
         .collect()
@@ -1253,7 +1276,11 @@ async fn persist_state(store: &StoreActor, state: &EngineState, now_ms: i64) -> 
 /// Canonical MQTT Discovery definitions. Existing legacy unique IDs are
 /// explicit where dashboards/InfluxDB depend on them; new IDs are deterministic
 /// and never random, so a broker move cannot create `*_2` entities.
-fn canonical_definitions() -> Vec<SensorDefinition> {
+///
+/// The four DIN 4108-2 mold entities are registered ONLY for rooms whose
+/// humidity entity is configured (`HESTIA_*_HUMIDITY_ENTITY` non-empty): a
+/// disabled room pollutes neither HA nor the broker.
+fn canonical_definitions(config: &Config) -> Vec<SensorDefinition> {
     let specs = [
         (
             "sensor.chauffage_statut",
@@ -1840,6 +1867,14 @@ fn canonical_definitions() -> Vec<SensorDefinition> {
             "mdi:information-outline",
         ),
         (
+            "sensor.hestia_heating_decision",
+            "hestia_heating_decision",
+            None,
+            None,
+            None,
+            "mdi:head-question-outline",
+        ),
+        (
             "binary_sensor.hestia_ecs_boost_active",
             "hestia_ecs_boost_active",
             None,
@@ -1889,7 +1924,45 @@ fn canonical_definitions() -> Vec<SensorDefinition> {
                 definition.with_icon(icon)
             },
         )
+        .chain(mold_definitions(config))
         .collect()
+}
+
+/// MQTT Discovery definitions for the DIN 4108-2 mold domain, one
+/// `sensor.hestia_<room>_surface_humidity` + `binary_sensor.hestia_<room>_mold_risk`
+/// pair per configured room. A room whose humidity entity is disabled
+/// (`""`) registers nothing.
+fn mold_definitions(config: &Config) -> Vec<SensorDefinition> {
+    let mut definitions = Vec::new();
+    for (room, configured) in [
+        ("chambre", config.chambre_humidity_entity.is_some()),
+        ("salon", config.salon_humidity_entity.is_some()),
+    ] {
+        if !configured {
+            continue;
+        }
+        definitions.push(
+            SensorDefinition::new(
+                format!("sensor.hestia_{room}_surface_humidity"),
+                format!("hestia_{room}_surface_humidity"),
+                format!("sensor.hestia_{room}_surface_humidity"),
+            )
+            .with_unit("%")
+            .with_device_class("humidity")
+            .with_state_class("measurement")
+            .with_icon("mdi:water-percent"),
+        );
+        definitions.push(
+            SensorDefinition::new(
+                format!("binary_sensor.hestia_{room}_mold_risk"),
+                format!("hestia_{room}_mold_risk"),
+                format!("binary_sensor.hestia_{room}_mold_risk"),
+            )
+            .with_device_class("moisture")
+            .with_icon("mdi:mushroom-outline"),
+        );
+    }
+    definitions
 }
 
 #[cfg(test)]
@@ -2072,24 +2145,33 @@ mod tests {
         }
     }
 
+    fn no_entities() -> decoder::OptionalEntities {
+        decoder::OptionalEntities::default()
+    }
+
     #[test]
     fn lot3_event_disposition_separates_coalesced_and_immediate_evaluations() {
         assert_eq!(
-            event_disposition(&event("light.salon", None), false),
+            event_disposition(&event("light.salon", None), false, &no_entities()),
             EventDisposition::Ignore
         );
         assert_eq!(
-            event_disposition(&event("sensor.thermo_1_temperature", None), false),
+            event_disposition(
+                &event("sensor.thermo_1_temperature", None),
+                false,
+                &no_entities()
+            ),
             EventDisposition::Coalesce
         );
         assert_eq!(
-            event_disposition(&event(HEARTBEAT_ENTITY, None), false),
+            event_disposition(&event(HEARTBEAT_ENTITY, None), false, &no_entities()),
             EventDisposition::Immediate
         );
         assert_eq!(
             event_disposition(
                 &event("hestia_command", Some(DomainEvent::EcsBoost1h)),
-                false
+                false,
+                &no_entities()
             ),
             EventDisposition::Immediate
         );
@@ -2099,16 +2181,151 @@ mod tests {
     fn lot_b_event_disposition_drops_self_published_echoes_unless_shadow_parity() {
         for entity_id in decoder::SELF_PUBLISHED_ENTITIES {
             assert_eq!(
-                event_disposition(&event(entity_id, None), false),
+                event_disposition(&event(entity_id, None), false, &no_entities()),
                 EventDisposition::Ignore,
                 "echo loop still open for {entity_id}"
             );
             assert_eq!(
-                event_disposition(&event(entity_id, None), true),
+                event_disposition(&event(entity_id, None), true, &no_entities()),
                 EventDisposition::Coalesce,
                 "live shadow parity lost for {entity_id}"
             );
         }
+    }
+
+    #[test]
+    fn mold_event_disposition_accepts_configured_humidity_entities() {
+        let entities = decoder::OptionalEntities {
+            chambre_humidity_entity: Some("sensor.custom_rh".to_owned()),
+            salon_humidity_entity: Some("sensor.thermo_2_humidity".to_owned()),
+            ..decoder::OptionalEntities::default()
+        };
+        // Overridden ids coalesce an evaluation; unconfigured ids are ignored.
+        assert_eq!(
+            event_disposition(&event("sensor.custom_rh", None), false, &entities),
+            EventDisposition::Coalesce
+        );
+        assert_eq!(
+            event_disposition(&event("sensor.thermo_2_humidity", None), false, &entities),
+            EventDisposition::Coalesce
+        );
+        assert_eq!(
+            event_disposition(&event("sensor.thermo_1_humidity", None), false, &entities),
+            EventDisposition::Ignore,
+            "the default id is not configured here and must stay dropped"
+        );
+        assert_eq!(
+            event_disposition(&event("sensor.custom_rh", None), false, &no_entities()),
+            EventDisposition::Ignore
+        );
+    }
+
+    fn test_config(extra: &[(&str, &str)]) -> Config {
+        let mut pairs = vec![
+            ("HA_URL", "http://127.0.0.1:8123"),
+            ("HA_TOKEN", "token"),
+            ("MQTT_HOST", "broker"),
+        ];
+        pairs.extend_from_slice(extra);
+        Config::from_lookup(|key| {
+            pairs
+                .iter()
+                .find(|(candidate, _)| *candidate == key)
+                .map(|(_, value)| (*value).to_owned())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn mold_discovery_entities_are_registered_only_for_configured_rooms() {
+        // Default configuration: both humidity entities enabled by default.
+        let definitions = canonical_definitions(&test_config(&[]));
+        let ids: BTreeSet<_> = definitions
+            .iter()
+            .map(|definition| definition.canonical_entity_id())
+            .collect();
+        for expected in [
+            "sensor.hestia_chambre_surface_humidity",
+            "sensor.hestia_salon_surface_humidity",
+            "binary_sensor.hestia_chambre_mold_risk",
+            "binary_sensor.hestia_salon_mold_risk",
+        ] {
+            assert!(ids.contains(expected), "missing {expected}");
+        }
+        // Metadata contract for the mold entities.
+        let surface = definitions
+            .iter()
+            .find(|definition| {
+                definition.canonical_entity_id() == "sensor.hestia_chambre_surface_humidity"
+            })
+            .unwrap();
+        assert_eq!(surface.unique_id, "hestia_chambre_surface_humidity");
+        assert_eq!(surface.unit.as_deref(), Some("%"));
+        assert_eq!(surface.device_class.as_deref(), Some("humidity"));
+        assert_eq!(surface.state_class.as_deref(), Some("measurement"));
+        assert_eq!(surface.icon.as_deref(), Some("mdi:water-percent"));
+        let risk = definitions
+            .iter()
+            .find(|definition| {
+                definition.canonical_entity_id() == "binary_sensor.hestia_chambre_mold_risk"
+            })
+            .unwrap();
+        assert_eq!(risk.unique_id, "hestia_chambre_mold_risk");
+        assert_eq!(risk.device_class.as_deref(), Some("moisture"));
+        assert_eq!(risk.icon.as_deref(), Some("mdi:mushroom-outline"));
+
+        // Both rooms disabled ("") => zero mold entities registered.
+        let definitions = canonical_definitions(&test_config(&[
+            ("HESTIA_CHAMBRE_HUMIDITY_ENTITY", ""),
+            ("HESTIA_SALON_HUMIDITY_ENTITY", ""),
+        ]));
+        assert!(
+            definitions.iter().all(|definition| {
+                !definition.canonical_entity_id().contains("mold_risk")
+                    && !definition
+                        .canonical_entity_id()
+                        .contains("surface_humidity")
+            }),
+            "disabled rooms must register no mold entity"
+        );
+
+        // Only the salon configured => only the salon pair.
+        let definitions =
+            canonical_definitions(&test_config(&[("HESTIA_CHAMBRE_HUMIDITY_ENTITY", "")]));
+        let ids: BTreeSet<_> = definitions
+            .iter()
+            .map(|definition| definition.canonical_entity_id())
+            .collect();
+        assert!(ids.contains("sensor.hestia_salon_surface_humidity"));
+        assert!(ids.contains("binary_sensor.hestia_salon_mold_risk"));
+        assert!(!ids.contains("sensor.hestia_chambre_surface_humidity"));
+        assert!(!ids.contains("binary_sensor.hestia_chambre_mold_risk"));
+    }
+
+    #[test]
+    fn state_map_retains_configured_humidity_entities() {
+        let entities = decoder::OptionalEntities {
+            chambre_humidity_entity: Some("sensor.custom_rh".to_owned()),
+            ..decoder::OptionalEntities::default()
+        };
+        let states = [
+            "sensor.custom_rh",
+            "sensor.unrelated_rh",
+            "sensor.thermo_1_temperature",
+        ]
+        .into_iter()
+        .map(|entity_id| HaState {
+            entity_id: entity_id.to_owned(),
+            state: "55".to_owned(),
+            attributes: Default::default(),
+        })
+        .collect();
+        let mapped = state_map(states, &entities);
+        let retained: BTreeSet<_> = mapped.keys().map(String::as_str).collect();
+        assert_eq!(
+            retained,
+            BTreeSet::from(["sensor.custom_rh", "sensor.thermo_1_temperature"])
+        );
     }
 
     #[test]
@@ -2202,7 +2419,7 @@ mod tests {
             })
             .collect();
 
-        let mapped = state_map(states);
+        let mapped = state_map(states, &no_entities());
         let retained: BTreeSet<_> = mapped.keys().map(String::as_str).collect();
 
         assert_eq!(
@@ -2348,6 +2565,7 @@ mod tests {
             ("trv_valve_locked", Some(ControlDomain::Trv)),
             ("trv_return_lock_reminder", Some(ControlDomain::Trv)),
             ("trv_morning_reminder", Some(ControlDomain::Trv)),
+            ("trv_sensor_fallback_internal", Some(ControlDomain::Trv)),
             ("curve_shift_drift", Some(ControlDomain::Curve)),
             ("vicare_daily_quota_warning", None),
             ("some_future_unmapped_alert", None),

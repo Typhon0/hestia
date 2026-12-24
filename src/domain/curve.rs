@@ -787,4 +787,376 @@ mod tests {
             );
         }
     }
+
+    // ---- Lot 2 mutation triage: targeted tests for survived mutants ----
+
+    fn slope_value(decision: &CurveDecision) -> Option<f64> {
+        decision
+            .commands
+            .iter()
+            .find_map(|command| match &command.action {
+                CommandAction::SetCurveSlope(value) => Some(*value),
+                _ => None,
+            })
+    }
+
+    fn attr<'a>(sensor: &'a SensorValue, key: &str) -> Option<&'a str> {
+        sensor.attributes.get(key).and_then(|value| value.as_str())
+    }
+
+    fn advice(decision: &CurveDecision) -> &SensorValue {
+        sensor(decision, "sensor.vitrocrossal_conseil_loi_d_eau")
+    }
+
+    fn status(decision: &CurveDecision) -> &SensorValue {
+        sensor(decision, "sensor.statut_chauffage_global")
+    }
+
+    #[test]
+    fn lot2_cold_outside_const_pins_minus_one() {
+        // Slope gate: outside == 0.0 is warmer than COLD_OUTSIDE_C (-1.0), so
+        // no slope step may be proposed even with every other condition met.
+        let mut snap = snapshot();
+        snap.outside_temperature = valid(0.0);
+        snap.salon_temperature = valid(18.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms("2026-01-15", "20:30:00"),
+            Some(19.0),
+            Some(true),
+        );
+        assert!(!decision.commands.iter().any(is_slope));
+        assert_eq!(state.curve_last_slope_eval_date, None);
+
+        // Advice action: outside == 0.5 is above COLD_OUTSIDE_C, so the
+        // "check the slope" recommendation must not fire.
+        let mut snap = snapshot();
+        snap.outside_temperature = valid(0.5);
+        snap.salon_temperature = valid(17.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms("2026-01-15", "12:00:00"),
+            Some(19.0),
+            Some(true),
+        );
+        assert!(advice(&decision).value.contains("Réglage optimal"));
+        assert!(attr(advice(&decision), "recommandation_action")
+            .expect("action attribute")
+            .contains("Aucun changement requis"));
+    }
+
+    #[test]
+    fn lot2_non_finite_salon_target_makes_status_unavailable() {
+        // finite_value must reject NaN: the status sensor falls back to
+        // "unavailable" instead of comparing the salon temperature against NaN.
+        let snap = snapshot();
+        let mut state = EngineState::default();
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms("2026-01-15", "12:00:00"),
+            Some(f64::NAN),
+            Some(true),
+        );
+        assert_eq!(status(&decision).value, "unavailable");
+    }
+
+    #[test]
+    fn lot2_desired_shift_none_when_autotuning_disabled() {
+        for enabled in [valid(false), SensorReading::Unknown] {
+            let mut snap = snapshot();
+            snap.curve_autotuning_enabled = enabled;
+            snap.curve_shift = valid(2.0);
+            let mut state = EngineState::default();
+            let decision = evaluate(
+                &snap,
+                &mut state,
+                paris_ms("2026-01-15", "12:00:00"),
+                Some(19.0),
+                Some(true),
+            );
+            assert_eq!(decision.desired_shift, None);
+            assert!(!decision.commands.iter().any(is_shift));
+        }
+    }
+
+    #[test]
+    fn lot2_slope_proposal_gates() {
+        let now = paris_ms("2026-01-15", "20:30:00");
+        // (a) nobody home: no slope step.
+        let mut snap = snapshot();
+        snap.zone_home = valid(0);
+        snap.outside_temperature = valid(-2.0);
+        snap.salon_temperature = valid(18.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+        assert!(!decision.commands.iter().any(is_slope), "away");
+        // (b) outside too warm: no slope step.
+        let mut snap = snapshot();
+        snap.salon_temperature = valid(18.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+        assert!(!decision.commands.iter().any(is_slope), "warm");
+        // (c) heating inactive: no slope step.
+        let mut snap = snapshot();
+        snap.outside_temperature = valid(-2.0);
+        snap.salon_temperature = valid(18.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(false));
+        assert!(!decision.commands.iter().any(is_slope), "inactive");
+        // (d) outside exactly at COLD_OUTSIDE_C (-1.0): the gate is strict,
+        // so the step is proposed.
+        let mut snap = snapshot();
+        snap.outside_temperature = valid(-1.0);
+        snap.salon_temperature = valid(18.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+        let value = slope_value(&decision).expect("slope step at -1.0 outside");
+        assert!((value - 1.3).abs() < 1e-9, "boundary outside");
+        // (e) salon target exactly at MIN_SALON_TARGET_C (18.5): strict gate.
+        let mut snap = snapshot();
+        snap.outside_temperature = valid(-2.0);
+        snap.salon_temperature = valid(17.5);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(18.5), Some(true));
+        let value = slope_value(&decision).expect("slope step at 18.5 target");
+        assert!((value - 1.3).abs() < 1e-9, "boundary target");
+    }
+
+    #[test]
+    fn lot2_error_gates_and_decrease_step() {
+        let now = paris_ms("2026-01-15", "20:30:00");
+        // (a) |error| == 0.5 < MIN_SALON_ERROR_C: no slope step.
+        let mut snap = snapshot();
+        snap.outside_temperature = valid(-2.0);
+        snap.salon_temperature = valid(18.5);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+        assert!(!decision.commands.iter().any(is_slope), "small error");
+        // (b) negative error: one decrease step 1.2 -> 1.1.
+        let mut snap = snapshot();
+        snap.outside_temperature = valid(-2.0);
+        snap.salon_temperature = valid(20.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+        let value = slope_value(&decision).expect("decrease step");
+        assert!((value - 1.1).abs() < 1e-9, "decrease value");
+        // (c) non-finite error (overflow to +inf): no slope step.
+        let mut snap = snapshot();
+        snap.outside_temperature = valid(-2.0);
+        snap.salon_temperature = valid(-1e308);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(1e308), Some(true));
+        assert!(!decision.commands.iter().any(is_slope), "infinite error");
+    }
+
+    #[test]
+    fn lot2_slope_clamp_boundaries_emit_no_command() {
+        let now = paris_ms("2026-01-15", "20:30:00");
+        // (a) already at SLOPE_MAX with positive error: the clamped step would
+        // not move, so no command is emitted.
+        let mut snap = snapshot();
+        snap.curve_slope = valid(1.3);
+        snap.outside_temperature = valid(-2.0);
+        snap.salon_temperature = valid(18.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+        assert!(!decision.commands.iter().any(is_slope), "at max");
+        // (b) already at SLOPE_MIN with negative error: no command.
+        let mut snap = snapshot();
+        snap.curve_slope = valid(1.1);
+        snap.outside_temperature = valid(-2.0);
+        snap.salon_temperature = valid(20.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+        assert!(!decision.commands.iter().any(is_slope), "at min");
+    }
+
+    #[test]
+    fn lot2_flow_formula_beyond_reference() {
+        // outside == 10.0: dt == 10, the full formula applies.
+        let mut snap = snapshot();
+        snap.outside_temperature = valid(10.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms("2026-01-15", "12:00:00"),
+            Some(19.0),
+            Some(true),
+        );
+        let dt = (20.0f64 - 10.0f64).max(0.0);
+        let expected = 20.0 + 1.2 * (0.68 * dt + 0.007 * dt.powi(2)) + 4.0;
+        let actual = decision.recommended_flow.expect("flow at 10C");
+        assert!((actual - expected).abs() < 1e-9, "flow at 10C");
+
+        // outside == 25.0: dt clamps to 0, flow == 20 + shift == 24.
+        let mut snap = snapshot();
+        snap.outside_temperature = valid(25.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms("2026-01-15", "12:00:00"),
+            Some(19.0),
+            Some(true),
+        );
+        let actual = decision.recommended_flow.expect("flow at 25C");
+        assert!((actual - 24.0).abs() < 1e-9, "flow at 25C");
+    }
+
+    #[test]
+    fn lot2_bool_text_attributes() {
+        let snap = snapshot();
+        let mut state = EngineState::default();
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms("2026-01-15", "12:00:00"),
+            Some(19.0),
+            Some(true),
+        );
+        assert_eq!(
+            attr(
+                sensor(&decision, "sensor.regime_loi_d_eau"),
+                "ballon_ecs_en_charge"
+            ),
+            Some("off")
+        );
+        assert_eq!(attr(status(&decision), "auto_tuning_actif"), Some("on"));
+
+        let mut snap = snapshot();
+        snap.dhw_charging = valid(true);
+        let mut state = EngineState::default();
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms("2026-01-15", "12:00:00"),
+            Some(19.0),
+            Some(true),
+        );
+        assert_eq!(
+            attr(
+                sensor(&decision, "sensor.regime_loi_d_eau"),
+                "ballon_ecs_en_charge"
+            ),
+            Some("on")
+        );
+    }
+
+    #[test]
+    fn lot2_status_value_branches() {
+        let now = paris_ms("2026-01-15", "12:00:00");
+        // (a) salon == target with heating active: condensation cruise.
+        let snap = snapshot();
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+        assert_eq!(status(&decision).value, "Croisière Condensation (+4)");
+        // (b) salon below target: dynamic boost.
+        let mut snap = snapshot();
+        snap.salon_temperature = valid(18.0);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+        assert_eq!(status(&decision).value, "Relance Dynamique (+4)");
+        // (c) nobody home: eco absence.
+        let mut snap = snapshot();
+        snap.zone_home = valid(0);
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+        assert_eq!(status(&decision).value, "Mode Absence (Éco)");
+        // (d) heating inactive: sanitary standby.
+        let snap = snapshot();
+        let mut state = EngineState::default();
+        let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(false));
+        assert_eq!(status(&decision).value, "Veille Sanitaire (DHW)");
+    }
+
+    #[test]
+    fn lot2_climate_zone_boundaries() {
+        let now = paris_ms("2026-01-15", "12:00:00");
+        for (outside, expected) in [
+            (20.0, "Douceur (> 12°C)"),
+            (12.0, "Douceur (> 12°C)"),
+            (10.0, "Demi-saison (5°C à 12°C)"),
+            (5.0, "Demi-saison (5°C à 12°C)"),
+            (2.0, "Frais / Proche du gel (0°C à 5°C)"),
+            (0.0, "Frais / Proche du gel (0°C à 5°C)"),
+            (-2.0, "Gel (-5°C à 0°C)"),
+            (-5.0, "Gel (-5°C à 0°C)"),
+            (-6.0, "Grand froid (< -5°C)"),
+        ] {
+            let mut snap = snapshot();
+            snap.outside_temperature = valid(outside);
+            let mut state = EngineState::default();
+            let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+            assert_eq!(
+                attr(advice(&decision), "zone_climatique"),
+                Some(expected),
+                "outside {outside}"
+            );
+        }
+    }
+
+    #[test]
+    fn lot2_advice_state_chain() {
+        let now = paris_ms("2026-01-15", "12:00:00");
+        let cases: [(f64, f64, f64, Option<bool>, &str); 9] = [
+            // outside, salon, bedroom, heating_active, expected state keyword
+            (0.0, 17.0, 19.0, Some(true), "Recommander Pente"),
+            (0.0, 19.0, 15.0, Some(true), "Recommander Pente"),
+            (0.0, 18.2, 19.0, Some(true), "Réglage optimal"),
+            (0.0, 19.0, 16.2, Some(true), "Réglage optimal"),
+            (5.0, 17.0, 19.0, Some(true), "Réglage optimal"),
+            (0.0, 19.0, 19.0, Some(true), "Réglage optimal"),
+            (0.0, 17.0, 19.0, Some(false), "Réglage optimal"),
+            (-3.0, 19.0, 19.0, Some(true), "Réglage optimal"),
+            (-4.0, 19.0, 19.0, Some(true), "Vigilance Grand Froid"),
+        ];
+        for (outside, salon, bedroom, active, keyword) in cases {
+            let mut snap = snapshot();
+            snap.outside_temperature = valid(outside);
+            snap.salon_temperature = valid(salon);
+            snap.bedroom_temperature = valid(bedroom);
+            let mut state = EngineState::default();
+            let decision = evaluate(&snap, &mut state, now, Some(19.0), active);
+            assert!(
+                advice(&decision).value.contains(keyword),
+                "outside {outside} salon {salon} bedroom {bedroom} active {active:?}: {}",
+                advice(&decision).value
+            );
+        }
+    }
+
+    #[test]
+    fn lot2_advice_action_chain() {
+        let now = paris_ms("2026-01-15", "12:00:00");
+        let cases: [(f64, f64, f64, &str); 8] = [
+            // outside, salon, bedroom, expected action keyword
+            (-1.0, 17.0, 19.0, "Vérifier la pente ViCare"),
+            (0.0, 17.0, 19.0, "Aucun changement requis"),
+            (-2.0, 19.0, 19.0, "Aucun changement requis"),
+            (5.0, 17.0, 19.0, "Aucun changement requis"),
+            (6.0, 17.0, 19.0, "Plancher C5:48 actif"),
+            (6.0, 19.0, 19.0, "Aucun changement requis"),
+            (-3.0, 19.0, 19.0, "Aucun changement requis"),
+            (-4.0, 19.0, 19.0, "Grand froid détecté"),
+        ];
+        for (outside, salon, bedroom, keyword) in cases {
+            let mut snap = snapshot();
+            snap.outside_temperature = valid(outside);
+            snap.salon_temperature = valid(salon);
+            snap.bedroom_temperature = valid(bedroom);
+            let mut state = EngineState::default();
+            let decision = evaluate(&snap, &mut state, now, Some(19.0), Some(true));
+            let action = attr(advice(&decision), "recommandation_action").expect("action");
+            assert!(
+                action.contains(keyword),
+                "outside {outside} salon {salon} bedroom {bedroom}: {action}"
+            );
+        }
+    }
 }

@@ -17,6 +17,10 @@
 //!   (cold boot, first ticks), no gradient is computed and nothing can be
 //!   detected: a boot with a single sample can never false-positive (the legacy
 //!   `trend` sensor published `gradient: 0.0` while `on` after a restart).
+//! * **Stale anchor = no anchor.** An anchor older than `WINDOW_MS + 15 min`
+//!   (`ANCHOR_MAX_AGE_MS`) relative to `now` is treated as absent: after a long
+//!   data outage, a pre-outage sample must not be integrated into a gradient
+//!   against fresh post-outage samples (diluted slope, false positive risk).
 //! * **n >= 3.** Fewer than three samples in the anchored window means no
 //!   detection, mirroring the legacy `sample_count >= 3` guard.
 //! * **Identical guards for detection and active pause (D5 fix).** Both use
@@ -39,6 +43,11 @@ use chrono::Timelike;
 
 /// Trend window length: legacy `sample_duration: 360` (seconds).
 const WINDOW_MS: i64 = 360_000;
+/// Maximum age of the anchor sample relative to `now`: `WINDOW_MS + 15 min`.
+/// An anchor older than this is treated as ABSENT (no window, no gradient,
+/// `sample_count = 0`) — a stale pre-outage sample must not be integrated
+/// into a gradient against fresh post-outage samples.
+const ANCHOR_MAX_AGE_MS: i64 = WINDOW_MS + 15 * 60_000;
 /// Minimum samples in the anchored window (legacy `sample_count >= 3` guard).
 const MIN_SAMPLES: usize = 3;
 /// Aeration pause duration: legacy `timer.aeration_*` duration `00:15:00`.
@@ -250,6 +259,9 @@ fn in_day_window(now_ms: i64) -> bool {
 /// The window is the *last* sample at or before `now - 360 s` (the anchor) plus
 /// every later sample up to `now`. Without an anchor there is no window and no
 /// gradient (boot safety). Samples after `now` are ignored defensively.
+/// An anchor older than [`ANCHOR_MAX_AGE_MS`] relative to `now` is treated as
+/// absent (same "no anchor, no gradient" rule): a sample from before a long
+/// data outage must not be integrated into a gradient against fresh samples.
 fn trend_window(state: &EngineState, key: &str, now_ms: i64) -> TrendWindow {
     let mut samples: Vec<&TempSample> = state
         .temp_samples
@@ -267,6 +279,12 @@ fn trend_window(state: &EngineState, key: &str, now_ms: i64) -> TrendWindow {
             sample_count: 0,
         };
     };
+    if now_ms.saturating_sub(samples[anchor_idx].ts_ms) > ANCHOR_MAX_AGE_MS {
+        return TrendWindow {
+            gradient: None,
+            sample_count: 0,
+        };
+    }
 
     let window = &samples[anchor_idx..];
     let gradient = if window.len() >= MIN_SAMPLES {
@@ -984,6 +1002,200 @@ mod tests {
             salon,
             vec![now - 3 * 3_600_000, now - 60_000, now],
             "only the latest pre-cutoff sample survives as anchor, plus in-window samples and the freshly recorded one"
+        );
+    }
+
+    #[test]
+    fn anchor_older_than_max_age_is_treated_as_absent() {
+        let now = paris_ms(10, 0, 0);
+        let mut state = EngineState::default();
+        // Anchor candidate 3 h old (the latest sample at or before
+        // now - 360 s), then a steep drop inside the window: the stale anchor
+        // must NOT be integrated into a gradient against fresh samples.
+        seed_samples(
+            &mut state,
+            KEY_BEDROOM,
+            &[
+                (now - 3 * 3_600_000, 19.0),
+                (now - 120_000, 18.0),
+                (now - 60_000, 17.0),
+            ],
+        );
+        let snap = snapshot(16.0, 19.0, false, true);
+
+        let decision = evaluate(&snap, &mut state, now);
+
+        assert!(!decision.chambre_active, "stale anchor => no detection");
+        assert!(decision.alerts.is_empty());
+        let chambre_sensor = sensor(&decision, "binary_sensor.chute_temperature_chambre");
+        assert_eq!(chambre_sensor.value, "off");
+        assert_eq!(attr_u64(chambre_sensor, "sample_count"), Some(0));
+        assert_eq!(attr_f64(chambre_sensor, "gradient"), None);
+    }
+
+    #[test]
+    fn anchor_seven_minutes_old_keeps_the_existing_behaviour() {
+        let now = paris_ms(10, 0, 0);
+        let mut state = EngineState::default();
+        // Anchor at now - 420 s: 7 min old, well under ANCHOR_MAX_AGE_MS
+        // (21 min), so the window and the detection are unchanged.
+        seed_samples(
+            &mut state,
+            KEY_BEDROOM,
+            &[
+                (now - 420_000, 19.0),
+                (now - 240_000, 18.0),
+                (now - 120_000, 17.5),
+                (now - 60_000, 17.0),
+            ],
+        );
+        let snap = snapshot(16.0, 19.0, false, true);
+
+        let decision = evaluate(&snap, &mut state, now);
+
+        assert!(decision.chambre_active, "7-min anchor still detects");
+        let chambre_sensor = sensor(&decision, "binary_sensor.chute_temperature_chambre");
+        assert_eq!(chambre_sensor.value, "on");
+        assert_eq!(attr_u64(chambre_sensor, "sample_count"), Some(5));
+        assert!(attr_f64(chambre_sensor, "gradient").is_some());
+    }
+
+    // --- Lot 2 batch 3 triage (pass 2) -------------------------------------
+
+    #[test]
+    fn lot2b_anchor_age_boundary_is_exactly_max_age() {
+        let now = paris_ms(10, 0, 0);
+        let snap = snapshot(16.0, 19.0, false, true);
+        // Anchor exactly 21 min old (360 s window + 15 min = 1_260_000 ms,
+        // hard-coded so a mutation of ANCHOR_MAX_AGE_MS cannot move the input
+        // and the threshold together): still a valid anchor, so the window
+        // exists and a gradient is computed.
+        let mut state = EngineState::default();
+        seed_samples(
+            &mut state,
+            KEY_BEDROOM,
+            &[
+                (now - 1_260_000, 19.0),
+                (now - 120_000, 18.0),
+                (now - 60_000, 17.0),
+            ],
+        );
+        let decision = evaluate(&snap, &mut state, now);
+        let chambre = sensor(&decision, "binary_sensor.chute_temperature_chambre");
+        // Window = anchor + 2 seeded samples + the fresh sample = 4.
+        assert_eq!(attr_u64(chambre, "sample_count"), Some(4));
+        assert!(attr_f64(chambre, "gradient").is_some());
+        // One ms older than the max age: treated as absent.
+        let mut state = EngineState::default();
+        seed_samples(
+            &mut state,
+            KEY_BEDROOM,
+            &[
+                (now - 1_260_001, 19.0),
+                (now - 120_000, 18.0),
+                (now - 60_000, 17.0),
+            ],
+        );
+        let decision = evaluate(&snap, &mut state, now);
+        let chambre = sensor(&decision, "binary_sensor.chute_temperature_chambre");
+        assert_eq!(attr_u64(chambre, "sample_count"), Some(0));
+        assert_eq!(attr_f64(chambre, "gradient"), None);
+    }
+
+    #[test]
+    fn lot2b_room_retention_keeps_samples_up_to_two_hours() {
+        let now = paris_ms(10, 0, 0);
+        let mut state = EngineState::default();
+        // 90 and 80 min old: inside the 2 h room retention, both must survive.
+        // Under a ~1 h retention the 90 min sample would be pruned: it is not
+        // the latest pre-cutoff sample, so it cannot survive as the anchor.
+        seed_samples(
+            &mut state,
+            KEY_BEDROOM,
+            &[
+                (now - 90 * 60_000, 19.0),
+                (now - 80 * 60_000, 19.0),
+                (now - 30 * 60_000, 19.0),
+            ],
+        );
+        let snap = snapshot(19.0, 19.0, false, true);
+        evaluate(&snap, &mut state, now);
+        let chambre: Vec<i64> = state
+            .temp_samples
+            .iter()
+            .filter(|sample| sample.sensor_key == KEY_BEDROOM)
+            .map(|sample| sample.ts_ms)
+            .collect();
+        assert!(
+            chambre.contains(&(now - 90 * 60_000)),
+            "90 min sample must be kept: {chambre:?}"
+        );
+        assert!(chambre.contains(&(now - 80 * 60_000)));
+        assert!(chambre.contains(&(now - 30 * 60_000)));
+    }
+
+    #[test]
+    fn lot2b_regression_gradient_accepts_exactly_two_samples() {
+        let samples = [
+            TempSample::new(KEY_BEDROOM, 0, 20.0),
+            TempSample::new(KEY_BEDROOM, 60_000, 19.0),
+        ];
+        let refs: Vec<&TempSample> = samples.iter().collect();
+        // Two points: slope = -1 °C / 60 s.
+        assert_eq!(regression_gradient(&refs), Some(-1.0 / 60.0));
+    }
+
+    #[test]
+    fn lot2b_regression_gradient_exact_quotient_pin() {
+        // t = 0, 0.1, 0.2 s is inexact in f64, so sum(dt) != 0 exactly. The
+        // least-squares numerator is invariant to mean_y in exact arithmetic
+        // (sum of dt == 0), but the f64 rounding residual makes every
+        // mean_y-dependent mutation (sum_y +=/-=/*=, mean_y division,
+        // temp_c - mean_y) produce a different bit pattern than the pinned
+        // quotient below.
+        let samples = [
+            TempSample::new(KEY_BEDROOM, 0, 20.0),
+            TempSample::new(KEY_BEDROOM, 100, 19.0),
+            TempSample::new(KEY_BEDROOM, 200, 18.0),
+        ];
+        let refs: Vec<&TempSample> = samples.iter().collect();
+        assert_eq!(regression_gradient(&refs), Some(-9.999999999999998));
+    }
+
+    #[test]
+    fn lot2b_detection_alert_carries_room_label_and_pause() {
+        let now = paris_ms(10, 0, 0);
+        let mut state = EngineState::default();
+        seed_samples(
+            &mut state,
+            KEY_BEDROOM,
+            &[
+                (now - 360_000, 19.0),
+                (now - 240_000, 19.0),
+                (now - 120_000, 18.0),
+                (now - 60_000, 17.0),
+            ],
+        );
+        let snap = snapshot(16.0, 19.0, false, true);
+        let decision = evaluate(&snap, &mut state, now);
+        assert_eq!(decision.alerts.len(), 1);
+        let alert = &decision.alerts[0];
+        assert_eq!(alert.key, "aeration_chambre_detected");
+        assert_eq!(alert.severity, Severity::Warning);
+        assert!(
+            alert.title.contains("Chambre"),
+            "title must name the room: {}",
+            alert.title
+        );
+        assert!(
+            alert.message.contains("chambre"),
+            "message must name the room lowercase: {}",
+            alert.message
+        );
+        assert!(
+            alert.message.contains("15 min"),
+            "message must state the pause duration: {}",
+            alert.message
         );
     }
 }
