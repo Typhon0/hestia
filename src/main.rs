@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use hestia::config::Config;
 use hestia::runtime;
 use tracing_subscriber::EnvFilter;
@@ -58,6 +58,22 @@ enum Command {
     },
     /// Dump safety locks and key/value state as JSON for rollback.
     DumpState,
+    /// Reset the persisted thermal state (learner, no-effect watch, preheat
+    /// tracker) of one or both rooms. The daemon must be stopped first
+    /// (the instance lock fails fast otherwise).
+    ResetThermal {
+        /// Room to reset.
+        #[arg(value_enum)]
+        target: ThermalResetArg,
+    },
+}
+
+/// Room target of the `reset-thermal` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ThermalResetArg {
+    Salon,
+    Chambre,
+    All,
 }
 
 #[tokio::main]
@@ -102,6 +118,14 @@ async fn main() -> Result<()> {
         .map(|_| ()),
         Command::Backup { out } => runtime::backup(config, out).await,
         Command::DumpState => runtime::dump_state(config).await,
+        Command::ResetThermal { target } => {
+            let target = match target {
+                ThermalResetArg::Salon => runtime::ThermalResetTarget::Salon,
+                ThermalResetArg::Chambre => runtime::ThermalResetTarget::Chambre,
+                ThermalResetArg::All => runtime::ThermalResetTarget::All,
+            };
+            runtime::reset_thermal(config, target).await
+        }
     }
 }
 
@@ -169,5 +193,24 @@ mod tests {
             "60",
         ]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn reset_thermal_parses_each_target_and_rejects_unknown_ones() {
+        for (arg, expected) in [
+            ("salon", ThermalResetArg::Salon),
+            ("chambre", ThermalResetArg::Chambre),
+            ("all", ThermalResetArg::All),
+        ] {
+            let cli = Cli::try_parse_from(["hestiad", "reset-thermal", arg]).unwrap();
+            match cli.command {
+                Some(Command::ResetThermal { target }) => {
+                    assert_eq!(target, expected, "target {arg}");
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        assert!(Cli::try_parse_from(["hestiad", "reset-thermal"]).is_err());
+        assert!(Cli::try_parse_from(["hestiad", "reset-thermal", "bogus"]).is_err());
     }
 }

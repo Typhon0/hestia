@@ -38,6 +38,7 @@
 //! | `HESTIA_TRV_FORCE_EXTERNAL` | let the TRV sensor manager drive `select.thermostat1_sensor` | false |
 //! | `HESTIA_TRV_EXTERNAL_REFRESH_MIN` | external value refresh period, minutes (`0` = disabled) | 30 |
 //! | `HESTIA_TRV_EXERCISE_ENABLED` | weekly TRV valve exercise (Sunday 12:00-20:00 Paris, ≥ 7 days apart) | false |
+//! | `HESTIA_NO_EFFECT_HOURS` | « heating without effect » watch duration, hours (`0` = disabled) | 2 |
 
 use crate::domain::model::DomainConfig;
 use crate::domain::types::{ControlDomain, ParseControlDomainError, ThermalControlMode};
@@ -87,6 +88,7 @@ const KEY_SALON_MOLD_F_RSI: &str = "HESTIA_SALON_MOLD_F_RSI";
 const KEY_TRV_FORCE_EXTERNAL: &str = "HESTIA_TRV_FORCE_EXTERNAL";
 const KEY_TRV_EXTERNAL_REFRESH_MIN: &str = "HESTIA_TRV_EXTERNAL_REFRESH_MIN";
 const KEY_TRV_EXERCISE_ENABLED: &str = "HESTIA_TRV_EXERCISE_ENABLED";
+const KEY_NO_EFFECT_HOURS: &str = "HESTIA_NO_EFFECT_HOURS";
 
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
 pub const DEFAULT_IN_FLIGHT_TTL_S: u64 = 105;
@@ -107,6 +109,8 @@ pub const DEFAULT_CHAMBRE_HUMIDITY_ENTITY: &str = "sensor.thermo_1_humidity";
 pub const DEFAULT_SALON_HUMIDITY_ENTITY: &str = "sensor.thermo_2_humidity";
 /// Default refresh period of the TRV external temperature input, minutes.
 pub const DEFAULT_TRV_EXTERNAL_REFRESH_MIN: u32 = 30;
+/// Default « heating without effect » watch duration, hours.
+pub const DEFAULT_NO_EFFECT_HOURS: u32 = 2;
 
 /// Marker printed in place of every secret in `Debug` output.
 const REDACTED: &str = "<redacted>";
@@ -190,6 +194,7 @@ pub struct Config {
     pub trv_force_external: bool,
     pub trv_external_refresh_min: u32,
     pub trv_exercise_enabled: bool,
+    pub no_effect_hours: u32,
 }
 
 impl fmt::Debug for Config {
@@ -240,6 +245,7 @@ impl fmt::Debug for Config {
             .field("trv_force_external", &self.trv_force_external)
             .field("trv_external_refresh_min", &self.trv_external_refresh_min)
             .field("trv_exercise_enabled", &self.trv_exercise_enabled)
+            .field("no_effect_hours", &self.no_effect_hours)
             .finish()
     }
 }
@@ -341,6 +347,7 @@ impl Config {
         let trv_force_external = parse_bool(&get, KEY_TRV_FORCE_EXTERNAL, false)?;
         let trv_external_refresh_min = parse_trv_external_refresh_min(&get)?;
         let trv_exercise_enabled = parse_bool(&get, KEY_TRV_EXERCISE_ENABLED, false)?;
+        let no_effect_hours = parse_no_effect_hours(&get)?;
 
         Ok(Self {
             ha_url,
@@ -378,6 +385,7 @@ impl Config {
             trv_force_external,
             trv_external_refresh_min,
             trv_exercise_enabled,
+            no_effect_hours,
         })
     }
 
@@ -403,6 +411,7 @@ impl Config {
             trv_force_external: self.trv_force_external,
             trv_external_refresh_min: self.trv_external_refresh_min,
             trv_exercise_enabled: self.trv_exercise_enabled,
+            no_effect_hours: self.no_effect_hours,
         }
     }
 }
@@ -763,6 +772,22 @@ fn parse_trv_external_refresh_min(
             ConfigError::InvalidValue(
                 KEY_TRV_EXTERNAL_REFRESH_MIN,
                 format!("`{raw}` is not an integer number of minutes >= 0"),
+            )
+        }),
+    }
+}
+
+/// Parse the « heating without effect » watch duration: absent or blank
+/// falls back to [`DEFAULT_NO_EFFECT_HOURS`], any other value must be an
+/// integer number of hours `>= 0` (`0` disables the watch). Negative or
+/// non-numeric values are rejected.
+fn parse_no_effect_hours(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    match optional(get, KEY_NO_EFFECT_HOURS) {
+        None => Ok(DEFAULT_NO_EFFECT_HOURS),
+        Some(raw) => raw.parse::<u32>().map_err(|_| {
+            ConfigError::InvalidValue(
+                KEY_NO_EFFECT_HOURS,
+                format!("`{raw}` is not an integer number of hours >= 0"),
             )
         }),
     }
@@ -1640,6 +1665,45 @@ mod tests {
                     Err(ConfigError::InvalidValue(KEY_TRV_EXTERNAL_REFRESH_MIN, _))
                 ),
                 "expected refresh {raw} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn no_effect_hours_defaults_to_two_and_validates() {
+        // Absent: default 2, wired into the domain config and Debug.
+        let config = Config::from_lookup(lookup(MINIMAL)).unwrap();
+        assert_eq!(config.no_effect_hours, DEFAULT_NO_EFFECT_HOURS);
+        assert_eq!(config.no_effect_hours, 2);
+        assert_eq!(config.domain_config().no_effect_hours, 2);
+        let debug = format!("{config:?}");
+        assert!(debug.contains("no_effect_hours: 2"), "{debug}");
+        // Explicit values, including 0 (disabled).
+        for (raw, expected) in [("0", 0), ("1", 1), ("2", 2), ("24", 24)] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_NO_EFFECT_HOURS", raw),
+            ];
+            let config = Config::from_lookup(lookup(&pairs)).unwrap();
+            assert_eq!(config.no_effect_hours, expected, "{raw}");
+            assert_eq!(config.domain_config().no_effect_hours, expected, "{raw}");
+        }
+        // Negative, non-numeric or float values are rejected.
+        for raw in ["-1", "abc", "1.5", "1e3", " 2x"] {
+            let pairs = [
+                ("HA_URL", "http://127.0.0.1:8123"),
+                ("HA_TOKEN", "token"),
+                ("MQTT_HOST", "broker"),
+                ("HESTIA_NO_EFFECT_HOURS", raw),
+            ];
+            assert!(
+                matches!(
+                    Config::from_lookup(lookup(&pairs)),
+                    Err(ConfigError::InvalidValue(KEY_NO_EFFECT_HOURS, _))
+                ),
+                "expected no_effect_hours {raw} to be rejected"
             );
         }
     }

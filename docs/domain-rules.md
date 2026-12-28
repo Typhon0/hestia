@@ -60,7 +60,10 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
   = `since_ms + required_ms` exact quand le cooldown bloque, calculé par
   le même `CooldownStatus` qui conditionne la commande — affichage et
   actionnement ne peuvent pas diverger. Détail du capteur en
-  [ha-contract.md](ha-contract.md) §5.
+  [ha-contract.md](ha-contract.md) §5. **Garde `preheat_start` (Lot 5)** :
+  l'attribut n'est publié que si `someone_home == Some(false)` **et**
+  `now_ms <= return_expected_ms + PREHEAT_AFTER_MS` (grâce post-retour
+  2 h) — jamais de vieille date maison présente ou retour périmé.
 
 ## 2. Robinet thermostatique chambre — TRV (`trv.rs`)
 
@@ -495,15 +498,59 @@ par inertie dans la bande d'hystérésis. Le mode est choisi par
   - **Sûreté inchangée** : hors-gel `< 8,0 °C`, repli sondes perdues
     `17 °C`, verrouillage vanne, cooldowns d'absence et grâce ECS forcée
     restent **strictement prioritaires** sur toute décision d'inertie.
+- **Lot 5 — diagnostics `outdoor_spread` / `sun_seen`** (publiés sur
+  `sensor.hestia_{salon,chambre}_thermal_model` et dans
+  `hestiad report-thermal`) : `outdoor_spread_c` = spread `max − min`
+  observé (garde de rétention de `c` **inchangée**) ;
+  `outdoor_spread_q2_c` = écart-type pondéré `q²` de `T_ext` pendant la
+  chauffe, dérivé des équations normales du fit sélectionné (fit 0 si
+  aucun) : `sqrt(a22/a11 − (a12/a11)²)` borné à `≥ 0`, **omis** si
+  `a11 ≤ 0` (NaN inclus) ou non fini ; `sun_seen` = `a44` du fit
+  sélectionné. Seuils de comparaison publiés à côté :
+  `curve_min_spread_c = 1,0` et `sun_min = 1,0`. Tout attribut optionnel
+  non fini est **omis** (jamais `NaN`/`inf`/`null`).
+- **Lot 5 — alerte « chauffe sans effet » (`no_effect`)** (active **même
+  en `shadow`**, zéro commande) : surveillance par pièce tant que
+  `HESTIA_NO_EFFECT_HOURS > 0` (défaut **2 h**, `0` = désactivé), modèle
+  **appris et résolu**, observation **propre** avec `u == 1,0` (exclut de
+  fait aération, ECS, verrou vanne, exercice TRV, modulation partielle TRV,
+  coupure météo de jour), hors-gel (`≥ 8,0 °C`), cible valide, et
+  `T_pièce < cible − 0,5 °C` (**− 0,3 °C** si la surveillance est déjà en
+  cours — hystérésis). Toute interruption **efface la session** (mais
+  conserve `last_alert_ms` pour l'anti-spam). Trou `> 20 min` ou horloge
+  arrière → **reset de session** sans faux déclenchement. Accumulation de
+  `T_ext` **pondérée par le temps** (`outdoor_sum`/`outdoor_weight` en
+  heures). Dès `elapsed ≥ no_effect_hours` et `!alerted` :
+  `expected_rise = simulate_temp(start_T, T_ext_moyen, q_start, u=1,
+  elapsed_min) − start_T` (même intégration Euler 1 min que
+  `predict_minutes`, helper `ThermalModel::simulate_temp` partagé) ;
+  alerte `Warning` `thermal_no_effect_salon` / `thermal_no_effect_chambre`
+  si `expected_rise ≥ 0,3 °C` **et** `actual_rise < expected_rise / 3`.
+  Anti-spam **24 h** sûr au recul NTP (`last_alert_ms` dans le futur ou
+  `elapsed ≥ 24 h` → ré-alerte autorisée). Routage
+  `alert_domain()` explicite : `thermal_no_effect_salon` → `Heating`,
+  `thermal_no_effect_chambre` → `Trv` (sans cette entrée, le préfixe
+  `thermal_` non mappé laisserait l'alerte en shadow permanent).
+- **Lot 5 — reset thermique** : helper partagé
+  `ThermalState::reset_room(ThermalRoom::{Salon,Chambre})` (learner +
+  `no_effect` + tracker de la pièce, rien d'autre) utilisé par **deux**
+  chemins : CLI `hestiad reset-thermal <salon|chambre|all>` (verrouillée
+  par `InstanceLock` — échec rapide si le démon tourne) et événements UI
+  `reset_thermal_salon` / `reset_thermal_chambre` (HA `hestia_command` /
+  MQTT `hestia/cmd/#`, `retained` rejetés), consommés dans
+  `engine::evaluate` **avant** `thermal::build_context` pour que le même
+  tick voie l'état propre.
 - **Extraction `temp_samples`** : `#[serde(skip)]` dans `EngineState`
   (kv_state allégé), hydratation SQLite au boot via
   `temp_samples_since_with_anchor` (outside **26 h**, chambre/salon **2 h**,
   + 1 ancre `≤ cutoff`) ; rétention `aeration::prune_samples` alignée ;
   aucun `dirty_temp_samples` parasite au premier tick.
-- **CLI** : `hestiad report-thermal` (modèles persistés + trackers) et
-  `hestiad report-thermal --replay` (proxy hors-ligne : fusion des
-  intervalles brûleur séparés de `≤ 8 min`, hors ECS ; labelled
-  approximation).
+- **CLI** : `hestiad report-thermal` (modèles persistés + trackers +
+  diagnostics Lot 5) et `hestiad report-thermal --replay` (proxy hors-ligne :
+  fusion des intervalles brûleur séparés de `≤ 8 min`, hors ECS ; labelled
+  approximation) ; `hestiad reset-thermal <salon|chambre|all>` (Lot 5,
+  verrou `InstanceLock`, réinitialise l'état thermique persisté de la ou
+  des pièces ciblées).
 
 ## 9. Risque de moisissure DIN 4108-2 (`mold.rs`)
 

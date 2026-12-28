@@ -296,7 +296,9 @@ fn process_events(
                     restore_override = cancelled;
                 }
             }
-            DomainEvent::RearmTrvLock => {}
+            DomainEvent::RearmTrvLock
+            | DomainEvent::ResetThermalSalon
+            | DomainEvent::ResetThermalChambre => {}
         }
     }
     restore_override

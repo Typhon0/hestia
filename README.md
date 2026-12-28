@@ -78,11 +78,19 @@ hestiad run                         # démon (commande par défaut)
 hestiad --check-config              # validation hors ligne, sans réseau ni SQLite
 hestiad seed-from-ha                # seed Phase 1 depuis HA (connexion WS volontaire)
 hestiad report-shadow               # synthèse locale de shadow_diff_log
+hestiad report-thermal              # modèles thermiques persistés + diagnostics
+hestiad reset-thermal salon         # reset de l'état thermique persisté (démon arrêté)
 hestiad backfill-month --days 60 --dry-run  # plan InfluxDB sans modifier SQLite
 hestiad backfill-month --days 60    # import apply, verrouillé contre le démon
 hestiad backup --out /path/hestia.db # VACUUM INTO + contrôle d'intégrité de la copie
 hestiad dump-state                  # JSON local de safety_locks + kv_state
 ```
+
+`reset-thermal <salon|chambre|all>` réinitialise le learner, la surveillance
+« chauffe sans effet » et le tracker de préchauffage de la ou des pièces
+ciblées (verrou `InstanceLock` : arrêter `hestiad-user.service` d'abord) ;
+l'équivalent UI `reset_thermal_salon` / `reset_thermal_chambre`
+(`hestia_command` / MQTT `hestia/cmd/#`) fonctionne sans arrêter le démon.
 
 `backfill-month` requiert `INFLUX_URL` + `INFLUX_TOKEN` (`INFLUX_ORG` et
 `INFLUX_BUCKET` sont optionnels). Sans `--since`/`--days`, il traite le mois

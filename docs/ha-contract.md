@@ -238,7 +238,16 @@ divergences sont journalisées dans `shadow_diff_log`.
   `sensor.hestia_chambre_thermal_model` (état `ready`/`learning`/
   `unavailable` ; attrs `h`, `k`, `c`, `s`, `tau_min`, `tau_off_min`,
   `mae_c_h`, `select_mae_c_h`, `heat_windows`, `idle_windows`, `q_now`,
-  `outdoor_mean_c`, `min_per_deg_0c/5c/10c`), et
+  `outdoor_mean_c`, `min_per_deg_0c/5c/10c`, et diagnostics Lot 5 :
+  `outdoor_spread_c` (spread `max − min` observé, garde `c` inchangée),
+  `outdoor_spread_q2_c` (écart-type pondéré `q²` de `T_ext` pendant la
+  chauffe, dérivé des équations normales du fit sélectionné — omis tant
+  que `a11 ≤ 0`), `curve_min_spread_c` (`1.0`, seuil de rétention de `c`),
+  `sun_seen` (`a44` du fit sélectionné, evidence solaire accumulée),
+  `sun_min` (`1.0`, seuil de rétention de `s`), `no_effect_active`
+  (booléen : surveillance « chauffe sans effet » en cours),
+  `no_effect_minutes` (entier, minutes depuis le début de la surveillance
+  — omis hors surveillance ou si l'horloge recule)), et
   `sensor.hestia_preheat_estimate` (état = minutes entières ou `unknown` ;
   attrs `mode` (`shadow`/`schedule`/`full`/`fixed_fallback`),
   `salon_adaptive_min`, `chambre_adaptive_min`, `boiler_preheat_min`,
@@ -254,6 +263,15 @@ divergences sont journalisées dans `shadow_diff_log`.
   observation en `shadow`/`schedule`). Tout attribut
   optionnel non fini ou absent est
   **omis** (jamais `NaN`/`inf`/`null`).
+- **Alerte « chauffe sans effet » (Lot 5)** : la surveillance `no_effect`
+  (voir domain-rules.md §8) émet `thermal_no_effect_salon` /
+  `thermal_no_effect_chambre` en sévérité `Warning` (titre
+  « Chauffage sans effet (Salon|Chambre) », message FR avec hausse réelle /
+  attendue et extérieur moyen). Routage shadow explicite :
+  `thermal_no_effect_salon` → domaine `heating`,
+  `thermal_no_effect_chambre` → domaine `trv` — muet iPhone/Telegram en
+  shadow (log + Discord `[SHADOW]`), alerte réelle dès que le domaine
+  correspondant est activé. Anti-spam 24 h.
 - **Décision de chauffage explicable (Lot 3)** :
   `sensor.hestia_heating_decision` (icône `mdi:head-question-outline`) —
   état = raison `snake_case` stable parmi `frost`, `sensors_lost`,
@@ -273,8 +291,11 @@ divergences sont journalisées dans `shadow_diff_log`.
   - `salon_optimal_stop_active` / `chambre_optimal_stop_active` : booléens
     (toujours présents) ;
   - `preheat_start` : ISO-8601 Europe/Paris (ex. `2026-12-23T15:00:00+01:00`)
-    = `return_expected_ms - boiler_preheat_before_ms` ; omis si le retour
-    est inconnu ou le timestamp non représentable.
+    = `return_expected_ms - boiler_preheat_before_ms` ; **omis sauf si**
+    `presence.someone_home == Some(false)` **et** le retour n'est pas périmé
+    (`now_ms <= return_expected_ms + PREHEAT_AFTER_MS`, grâce post-retour de
+    2 h) — une vielle date n'est jamais publiée maison présente (Lot 5) ;
+    omis aussi si le retour est inconnu ou le timestamp non représentable.
   La raison est calculée dans la **même passe** que `desired_mode` et
   `commands` (zéro dérive). Précedence : `frost` > `sensors_lost` >
   `cooldown_blocked` > `preheating_return` > `away` (absent et ne chauffe
@@ -349,10 +370,18 @@ télémétrie, pas le read-back de sa propre publication.
 ## 7. Commandes UI → `hestiad`
 
 - **Événement HA dédié** `hestia_command` avec `action` :
-  `ecs_boost_1h`, `ecs_boost_cancel`, `rearm_trv_lock`. Émis par les scripts
+  `ecs_boost_1h`, `ecs_boost_cancel`, `rearm_trv_lock`,
+  `reset_thermal_salon`, `reset_thermal_chambre`. Émis par les scripts
   proxies de `ha/hestia_helpers.yaml` (**zéro appel ViCare** côté script).
 - **Topics MQTT** `hestia/cmd/#` (mêmes actions) — messages `retained`
   rejetés (§4.1).
+- **`reset_thermal_salon` / `reset_thermal_chambre`** (Lot 5) : réinitialisent
+  le learner, la surveillance `no_effect` et le tracker de préchauffage de
+  la pièce ciblée via `ThermalState::reset_room` — consommés **avant**
+  `thermal::build_context` dans `engine::evaluate`, donc le même tick
+  observe l'état propre. Utilisable **sans arrêter le démon** (contrairement
+  à la CLI `reset-thermal`, verrouillée par `InstanceLock`). Aucune
+  commande chaudière/TRV/ECS/courbe n'est émise par ces événements.
 - **`timer.hot_water_boost`** : miroir visuel unidirectionnel uniquement ;
   `hestiad` n'écoute **jamais** `timer.started`/`timer.cancelled` comme
   déclencheur de commande (élimine toute boucle d'événements). SQLite reste

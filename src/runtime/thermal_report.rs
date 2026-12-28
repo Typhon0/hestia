@@ -4,16 +4,20 @@
 //!
 //! Both modes open the database read-only and never contact HA or MQTT.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 
+use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
 use crate::domain::model::EngineState;
-use crate::domain::thermal::{RoomObservation, RoomThermalLearner, MAX_SIM_MINUTES};
+use crate::domain::thermal::{
+    RoomNoEffectState, RoomObservation, RoomThermalLearner, ThermalRoom, CURVE_MIN_SPREAD_C,
+    MAX_SIM_MINUTES, SUN_MIN,
+};
 use crate::domain::types::{IntervalKind, TempSample};
 use crate::store::queries::{subtract_many, MsInterval};
 use crate::store::StoreActor;
 
-use super::ENGINE_STATE_KEY;
+use super::{InstanceLock, ENGINE_STATE_KEY};
 
 /// Burner intervals separated by at most this gap are merged into one
 /// heating episode for the replay proxy (empirical p90 of the burner
@@ -46,11 +50,19 @@ async fn state_report(store: &StoreActor) -> Result<()> {
         return Ok(());
     };
     let state: EngineState = serde_json::from_str(&json).context("decode engine_state JSON")?;
-    for (room, learner) in [
-        ("salon", &state.thermal.salon),
-        ("chambre", &state.thermal.chambre),
+    for (room, learner, no_effect) in [
+        (
+            "salon",
+            &state.thermal.salon,
+            &state.thermal.no_effect.salon,
+        ),
+        (
+            "chambre",
+            &state.thermal.chambre,
+            &state.thermal.no_effect.chambre,
+        ),
     ] {
-        print_room_model(room, learner);
+        print_room_model(room, learner, no_effect);
     }
     for (room, tracker) in [
         ("salon", &state.thermal.preheat.salon),
@@ -93,7 +105,7 @@ async fn state_report(store: &StoreActor) -> Result<()> {
     Ok(())
 }
 
-fn print_room_model(room: &str, learner: &RoomThermalLearner) {
+fn print_room_model(room: &str, learner: &RoomThermalLearner, no_effect: &RoomNoEffectState) {
     let summary = learner.summary();
     println!("thermal model {room}:");
     println!(
@@ -124,6 +136,98 @@ fn print_room_model(room: &str, learner: &RoomThermalLearner) {
             .map(|value| format!("{value:.2}"))
             .unwrap_or_else(|| "n/a".to_owned()),
     );
+    println!(
+        "  outdoor_spread_c={:.2} outdoor_spread_q2_c={} (min {:.2}) sun_seen={:.2} (min {:.2}) no_effect={}",
+        summary.outdoor_spread_c,
+        summary
+            .outdoor_spread_q2_c
+            .map(|value| format!("{value:.2}"))
+            .unwrap_or_else(|| "n/a".to_owned()),
+        CURVE_MIN_SPREAD_C,
+        summary.sun_seen,
+        SUN_MIN,
+        if no_effect.since_ms.is_some() {
+            "active"
+        } else {
+            "idle"
+        },
+    );
+    if let Some(since_ms) = no_effect.since_ms {
+        println!(
+            "  no_effect detail: since_ms={since_ms} start_temp_c={} q_start={:.3} outdoor_weight_h={:.2} alerted={} last_alert_ms={:?}",
+            no_effect
+                .start_temp_c
+                .map(|value| format!("{value:.2}"))
+                .unwrap_or_else(|| "n/a".to_owned()),
+            no_effect.q_start,
+            no_effect.outdoor_weight,
+            no_effect.alerted,
+            no_effect.last_alert_ms,
+        );
+    }
+}
+
+/// Which room(s) the `reset-thermal` CLI targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalResetTarget {
+    Salon,
+    Chambre,
+    All,
+}
+
+impl ThermalResetTarget {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Salon => "salon",
+            Self::Chambre => "chambre",
+            Self::All => "all",
+        }
+    }
+}
+
+/// One-shot `reset-thermal`: reset the persisted thermal state (learner,
+/// no-effect watch, preheat tracker) of the targeted room(s), leaving every
+/// other `EngineState` field untouched. Acquires the instance lock first,
+/// so it fails fast while the daemon is running — stop
+/// `hestiad-user.service` before running it.
+pub async fn reset_thermal(config: Config, target: ThermalResetTarget) -> Result<()> {
+    // Hold the guard through store shutdown; contention fails before any I/O.
+    let _instance_lock = InstanceLock::acquire(&config.sqlite_path)
+        .context("acquire reset-thermal instance lock")?;
+    let store = StoreActor::open(&config.sqlite_path).context("open reset-thermal store")?;
+    let json = store
+        .kv_get(ENGINE_STATE_KEY)
+        .await
+        .context("load engine_state")?;
+    let Some(json) = json else {
+        println!("reset-thermal: no engine_state persisted yet; nothing to reset");
+        store.shutdown().await.context("store shutdown")?;
+        return Ok(());
+    };
+    let mut state: EngineState = serde_json::from_str(&json).context("decode engine_state JSON")?;
+    match target {
+        ThermalResetTarget::Salon => state.thermal.reset_room(ThermalRoom::Salon),
+        ThermalResetTarget::Chambre => state.thermal.reset_room(ThermalRoom::Chambre),
+        ThermalResetTarget::All => {
+            state.thermal.reset_room(ThermalRoom::Salon);
+            state.thermal.reset_room(ThermalRoom::Chambre);
+        }
+    }
+    state
+        .validate_finite()
+        .map_err(|error| anyhow!("invalid engine_state after reset: {error}"))?;
+    let json = serde_json::to_string(&state).context("encode engine_state")?;
+    let now_ms = SystemClock.now_ms();
+    store
+        .kv_set(ENGINE_STATE_KEY, &json, now_ms)
+        .await
+        .context("persist engine_state")?;
+    store.shutdown().await.context("store shutdown")?;
+    println!(
+        "reset-thermal: {} thermal state reset (learner, no_effect watch, preheat tracker)",
+        target.label()
+    );
+    Ok(())
 }
 
 /// Replay mode: rebuild a salon `heating_active` proxy by merging burner
@@ -229,7 +333,7 @@ async fn replay_report(store: &StoreActor) -> Result<()> {
             },
         );
     }
-    print_room_model("salon(replay)", &learner);
+    print_room_model("salon(replay)", &learner, &RoomNoEffectState::default());
     match learner.model() {
         Some(model) => println!(
             "winning tau_min={:.1} tau_off_min={:.1}",

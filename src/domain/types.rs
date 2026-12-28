@@ -645,6 +645,8 @@ pub enum DomainEvent {
     EcsBoost1h,
     EcsBoostCancel,
     RearmTrvLock,
+    ResetThermalSalon,
+    ResetThermalChambre,
 }
 
 #[derive(Debug, Clone, PartialEq)]

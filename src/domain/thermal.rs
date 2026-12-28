@@ -37,7 +37,7 @@ use super::aeration::AerationDecision;
 use super::heating::HeatingDecision;
 use super::model::{DomainConfig, EngineState, WorldSnapshot};
 use super::types::{
-    AbsenceTier, Alert, Command, RoomId, SensorValue, ThermalControlMode, ValveLockState,
+    AbsenceTier, Alert, Command, RoomId, SensorValue, Severity, ThermalControlMode, ValveLockState,
 };
 use chrono::{Datelike, Timelike};
 
@@ -117,6 +117,19 @@ pub const HYSTERESIS_C: f64 = 0.4;
 pub const TRV_CALLING_TARGET_C: f64 = 24.0;
 /// Measured-temperature margin below the TRV target that means full heat.
 pub const TRV_FULL_HEAT_MARGIN_C: f64 = 0.5;
+
+/// Maximum observation gap integrated across by the no-effect watch, ms.
+const MAX_GAP_MS: i64 = 20 * 60_000;
+/// Room deficit below the target that starts the no-effect watch, °C.
+const NO_EFFECT_BELOW_C: f64 = 0.5;
+/// Room deficit below the target that keeps a watch alive (hysteresis), °C.
+const NO_EFFECT_CLEAR_C: f64 = 0.3;
+/// Minimum simulated rise making a no-effect alert meaningful, °C.
+const NO_EFFECT_MIN_RISE_C: f64 = 0.3;
+/// Minimum share of the simulated rise the room must actually gain.
+const NO_EFFECT_SHARE: f64 = 1.0 / 3.0;
+/// Anti-spam cooldown between two no-effect alerts, ms (24 h).
+const NO_EFFECT_ALERT_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Single-time-constant candidates (tau = tau_off), minutes.
 pub const TAU_GRID: [f64; 14] = [
@@ -702,6 +715,57 @@ pub struct ThermalModel {
 }
 
 impl ThermalModel {
+    /// One 1-minute Euler step under constant command `u`: advance the
+    /// heater output with [`q_after`], then the temperature with the model
+    /// equation. Returns `(t_next, q_next)`. Shared by every simulation so
+    /// the model math is never duplicated.
+    fn euler_step(&self, t: f64, q: f64, u: f64, t_out: f64, sun: f64) -> (f64, f64) {
+        let (q_next, q_avg) = q_after(q, u, 1.0, self.tau_min, self.tau_off_min);
+        let delta =
+            ((self.h - self.c * t_out) * q_avg - self.k * (t - t_out) + self.s * sun) / 60.0;
+        (t + delta, q_next)
+    }
+
+    /// Simulated room temperature after `minutes` of constant command `u`,
+    /// starting from `current_t` with heater output `q_start`, under a
+    /// constant outdoor temperature `outdoor_c` and the solar signal
+    /// `sun_fn` sampled at `start_ms + minute * 60_000`. Reuses the same
+    /// 1-minute Euler integration as [`ThermalModel::predict_minutes`].
+    /// `None` when any input is non-finite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn simulate_temp(
+        &self,
+        current_t: f64,
+        outdoor_c: f64,
+        q_start: f64,
+        u: f64,
+        minutes: f64,
+        sun_fn: &dyn Fn(i64) -> f64,
+        start_ms: i64,
+    ) -> Option<f64> {
+        if !current_t.is_finite()
+            || !outdoor_c.is_finite()
+            || !q_start.is_finite()
+            || !u.is_finite()
+            || minutes.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+        {
+            return None;
+        }
+        let steps = (minutes.floor() as i64).min(i64::from(MAX_SIM_MINUTES));
+        let mut t = current_t;
+        let mut q = q_start;
+        for minute in 1..=steps {
+            let sun = sun_fn(start_ms + minute * 60_000);
+            if !sun.is_finite() {
+                return None;
+            }
+            let (t_next, q_next) = self.euler_step(t, q, u, outdoor_c, sun);
+            t = t_next;
+            q = q_next;
+        }
+        Some(t)
+    }
+
     /// Minutes to reach `target_t` from `current_t` with `u = 1.0`,
     /// 1-minute Euler steps, linear interpolation on the final minute.
     /// `None` when the target is not reached within `max_minutes` or any
@@ -779,10 +843,7 @@ impl ThermalModel {
             if !t_out.is_finite() || !sun.is_finite() {
                 return None;
             }
-            let (q_next, q_avg) = q_after(q, u, 1.0, self.tau_min, self.tau_off_min);
-            let delta =
-                ((self.h - self.c * t_out) * q_avg - self.k * (t - t_out) + self.s * sun) / 60.0;
-            let t_next = t + delta;
+            let (t_next, q_next) = self.euler_step(t, q, u, t_out, sun);
             let reached = if heating {
                 t_next >= target_t
             } else {
@@ -838,10 +899,7 @@ impl ThermalModel {
             if !t_out.is_finite() || !sun.is_finite() {
                 break;
             }
-            let (q_next, q_avg) = q_after(q, u_if_switched, 1.0, self.tau_min, self.tau_off_min);
-            let delta =
-                ((self.h - self.c * t_out) * q_avg - self.k * (t - t_out) + self.s * sun) / 60.0;
-            let t_next = t + delta;
+            let (t_next, q_next) = self.euler_step(t, q, u_if_switched, t_out, sun);
             if heating {
                 // Expect a rise: track the minimum, stop once recovered.
                 if t_next <= extreme {
@@ -880,6 +938,13 @@ pub struct RoomModelSummary {
     pub idle_windows: f64,
     pub q_now: Option<f64>,
     pub outdoor_mean_c: Option<f64>,
+    /// Observed outdoor spread (`max - min` over ingested windows), °C.
+    pub outdoor_spread_c: f64,
+    /// `q²`-weighted outdoor std-dev during heating, °C (`None` when no
+    /// heating weight has been seen yet).
+    pub outdoor_spread_q2_c: Option<f64>,
+    /// Accumulated solar evidence `sum(w * S²)` of the selected fit.
+    pub sun_seen: f64,
     pub windows_ingested: u64,
     pub model: Option<ThermalModel>,
 }
@@ -956,8 +1021,38 @@ impl RoomThermalLearner {
         }
     }
 
-    fn outdoor_spread_c(&self) -> f64 {
+    /// Observed outdoor-temperature spread (`max - min` over ingested
+    /// windows), °C. Guards the `c` parameter retention
+    /// ([`CURVE_MIN_SPREAD_C`]).
+    pub fn outdoor_spread_c(&self) -> f64 {
         (self.outdoor_max_c - self.outdoor_min_c).max(0.0)
+    }
+
+    /// Weighted-by-`q²` std-dev of the outdoor temperature during heating,
+    /// derived from the selected fit's normal equations (fit 0 when none is
+    /// selected): `sqrt(a22/a11 - (a12/a11)²)`. `None` when `a11 <= 0.0`
+    /// (no heating weight seen yet — NaN included) or the result is
+    /// non-finite.
+    pub fn outdoor_spread_q2_c(&self) -> Option<f64> {
+        let fit = self.fits.get(self.selected.unwrap_or(0))?;
+        if fit.a11 > 0.0 {
+            let value = (fit.a22 / fit.a11 - (fit.a12 / fit.a11).powi(2))
+                .max(0.0)
+                .sqrt();
+            value.is_finite().then_some(value)
+        } else {
+            None
+        }
+    }
+
+    /// Accumulated `sum(w * S²)` of the selected fit (fit 0 when none is
+    /// selected): the solar evidence seen so far, to compare against
+    /// [`SUN_MIN`].
+    pub fn sun_seen(&self) -> f64 {
+        self.fits
+            .get(self.selected.unwrap_or(0))
+            .map(|fit| fit.a44)
+            .unwrap_or(0.0)
     }
 
     /// Observed outdoor mean or a caller-provided fallback.
@@ -1221,6 +1316,9 @@ impl RoomThermalLearner {
             idle_windows: self.idle_windows,
             q_now,
             outdoor_mean_c: self.outdoor_mean_c(),
+            outdoor_spread_c: self.outdoor_spread_c(),
+            outdoor_spread_q2_c: self.outdoor_spread_q2_c(),
+            sun_seen: self.sun_seen(),
             windows_ingested: self.windows_ingested,
             model,
         }
@@ -1834,6 +1932,72 @@ pub fn build_context(
 // Persisted thermal state
 // ---------------------------------------------------------------------------
 
+/// Per-room « heating without effect » watch state (persisted).
+///
+/// The watch accumulates a time-weighted outdoor temperature over a
+/// full-heat stretch below the target; when the stretch lasts longer than
+/// `no_effect_hours` without the simulated rise materializing, a Warning
+/// alert fires (24 h anti-spam cooldown, backward-clock safe).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomNoEffectState {
+    /// Watch session start; `None` while not watching.
+    pub since_ms: Option<i64>,
+    /// Room temperature at the session start, °C.
+    pub start_temp_c: Option<f64>,
+    /// Heater output estimate at the session start.
+    pub q_start: f64,
+    /// Time-weighted outdoor sum over the session, °C·h.
+    pub outdoor_sum: f64,
+    /// Accumulated session duration, h.
+    pub outdoor_weight: f64,
+    /// Last observation timestamp integrated into the session.
+    pub last_ts_ms: Option<i64>,
+    /// Whether the session already emitted its alert.
+    pub alerted: bool,
+    /// Last alert timestamp (kept across sessions for the anti-spam
+    /// cooldown).
+    pub last_alert_ms: Option<i64>,
+}
+
+impl RoomNoEffectState {
+    fn validate_finite(&self, room: &str) -> Result<(), String> {
+        if let Some(start_temp_c) = self.start_temp_c {
+            if !start_temp_c.is_finite() {
+                return Err(format!(
+                    "thermal.no_effect.{room}.start_temp_c must be finite"
+                ));
+            }
+        }
+        for (field, value) in [
+            ("q_start", self.q_start),
+            ("outdoor_sum", self.outdoor_sum),
+            ("outdoor_weight", self.outdoor_weight),
+        ] {
+            if !value.is_finite() {
+                return Err(format!("thermal.no_effect.{room}.{field} must be finite"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Salon + chambre no-effect watch states.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoEffectState {
+    pub salon: RoomNoEffectState,
+    pub chambre: RoomNoEffectState,
+}
+
+/// Which room a thermal reset targets (CLI `reset-thermal` and the
+/// `reset_thermal_*` UI events).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalRoom {
+    Salon,
+    Chambre,
+}
+
 /// Persistent thermal state stored in `EngineState` (recursive/online, no
 /// window replay buffer).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1842,13 +2006,35 @@ pub struct ThermalState {
     pub salon: RoomThermalLearner,
     pub chambre: RoomThermalLearner,
     pub preheat: PreheatTracker,
+    pub no_effect: NoEffectState,
 }
 
 impl ThermalState {
+    /// Reset one room's learner, no-effect watch and preheat tracker,
+    /// leaving every other state untouched. Shared by the `reset-thermal`
+    /// CLI and the `reset_thermal_*` UI events so both paths behave
+    /// identically.
+    pub fn reset_room(&mut self, room: ThermalRoom) {
+        match room {
+            ThermalRoom::Salon => {
+                self.salon = RoomThermalLearner::default();
+                self.no_effect.salon = RoomNoEffectState::default();
+                self.preheat.salon = RoomPreheatTracker::default();
+            }
+            ThermalRoom::Chambre => {
+                self.chambre = RoomThermalLearner::default();
+                self.no_effect.chambre = RoomNoEffectState::default();
+                self.preheat.chambre = RoomPreheatTracker::default();
+            }
+        }
+    }
+
     pub fn validate_finite(&self) -> Result<(), String> {
         self.salon.validate_finite("salon")?;
         self.chambre.validate_finite("chambre")?;
         self.preheat.validate_finite()?;
+        self.no_effect.salon.validate_finite("salon")?;
+        self.no_effect.chambre.validate_finite("chambre")?;
         Ok(())
     }
 }
@@ -2051,6 +2237,7 @@ fn with_optional_finite(sensor: SensorValue, key: &str, value: Option<f64>) -> S
 fn room_model_sensor(
     room: RoomId,
     summary: &RoomModelSummary,
+    no_effect: &RoomNoEffectState,
     current_temp_c: Option<f64>,
     outdoor_c: Option<f64>,
     now_ms: i64,
@@ -2078,6 +2265,18 @@ fn room_model_sensor(
     sensor = with_optional_finite(sensor, "select_mae_c_h", summary.select_mae_c_h);
     sensor = with_optional_finite(sensor, "q_now", summary.q_now);
     sensor = with_optional_finite(sensor, "outdoor_mean_c", summary.outdoor_mean_c);
+    // Diagnostics: progression toward the `c`/`s` retention thresholds.
+    sensor = with_optional_finite(sensor, "outdoor_spread_c", Some(summary.outdoor_spread_c));
+    sensor = with_optional_finite(sensor, "outdoor_spread_q2_c", summary.outdoor_spread_q2_c);
+    sensor = sensor.with_attribute("curve_min_spread_c", CURVE_MIN_SPREAD_C);
+    sensor = with_optional_finite(sensor, "sun_seen", Some(summary.sun_seen));
+    sensor = sensor.with_attribute("sun_min", SUN_MIN);
+    sensor = sensor.with_attribute("no_effect_active", no_effect.since_ms.is_some());
+    if let Some(since_ms) = no_effect.since_ms {
+        if now_ms >= since_ms {
+            sensor = sensor.with_attribute("no_effect_minutes", (now_ms - since_ms) / 60_000);
+        }
+    }
     // Minutes per degree at reference outdoor temperatures (shadow info).
     if let (Some(model), Some(temp)) = (summary.model, current_temp_c) {
         for (key, outdoor) in [
@@ -2190,6 +2389,170 @@ fn preheat_sensor(
     sensor.with_attribute("recent_results", recent)
 }
 
+/// French label of a room for alert titles.
+fn room_label_fr(room: RoomId) -> &'static str {
+    match room {
+        RoomId::Chambre => "Chambre",
+        RoomId::Salon => "Salon",
+    }
+}
+
+/// Whether a watched stretch is alert-worthy: the simulated rise is finite
+/// and meaningful (`>= NO_EFFECT_MIN_RISE_C`) and the actual rise stays
+/// strictly below the `NO_EFFECT_SHARE` fraction of it. Pure and directly
+/// unit-tested at the exact boundaries. `actual_rise` is finite by
+/// construction in [`update_no_effect`] (clean observation minus a
+/// validated stored start temperature).
+fn no_effect_alert_due(expected_rise: f64, actual_rise: f64) -> bool {
+    expected_rise.is_finite()
+        && expected_rise >= NO_EFFECT_MIN_RISE_C
+        && actual_rise < expected_rise * NO_EFFECT_SHARE
+}
+
+/// Advance one room's « heating without effect » watch and return the alert
+/// to emit when the watched stretch ends without the expected rise.
+///
+/// Watching requires an enabled `no_effect_hours`, a learned and solved
+/// model, a clean full-heat observation (`u == Some(1.0)` — which already
+/// excludes aeration, DHW charging, valve lock, TRV exercise, partial TRV
+/// modulation and daytime weather outage), a room temperature above the
+/// frost threshold, a valid target, and a room temperature below the target
+/// hysteresis band (`NO_EFFECT_BELOW_C` to start, `NO_EFFECT_CLEAR_C` to
+/// keep an existing watch alive). Any interruption clears the session but
+/// keeps `last_alert_ms` for the anti-spam cooldown. Active even in
+/// `shadow` mode: the alert routing decides where it is delivered.
+#[allow(clippy::too_many_arguments)]
+fn update_no_effect(
+    watch: &mut RoomNoEffectState,
+    learner: &RoomThermalLearner,
+    obs: &RoomObservation,
+    target_c: Option<f64>,
+    no_effect_hours: u32,
+    sun_fn: &dyn Fn(i64) -> f64,
+    now_ms: i64,
+    room: RoomId,
+) -> Option<Alert> {
+    // --- Watching conditions ---------------------------------------------
+    let model = if learner.learned() {
+        learner.model()
+    } else {
+        None
+    };
+    let target = target_c.filter(|value| value.is_finite());
+    let margin = if watch.since_ms.is_some() {
+        NO_EFFECT_CLEAR_C
+    } else {
+        NO_EFFECT_BELOW_C
+    };
+    let below_target = match (obs.temp_c, target) {
+        (Some(temp), Some(target)) => temp < target - margin,
+        _ => false,
+    };
+    let watching = no_effect_hours > 0
+        && model.is_some()
+        && obs.is_clean()
+        && obs.u == Some(1.0)
+        && obs.temp_c.is_some_and(|temp| temp >= FROST_THRESHOLD_C)
+        && below_target;
+    if !watching {
+        // Clear the session; keep `last_alert_ms` for the anti-spam cooldown.
+        watch.since_ms = None;
+        watch.start_temp_c = None;
+        watch.q_start = 0.0;
+        watch.outdoor_sum = 0.0;
+        watch.outdoor_weight = 0.0;
+        watch.last_ts_ms = None;
+        watch.alerted = false;
+        return None;
+    }
+    let model = model?;
+    let room_temp = obs.temp_c?;
+    let outdoor = obs.outdoor_c?;
+    let target = target?;
+
+    // --- Session (re)start on the first watch tick or after a blind gap --
+    let gap = match watch.last_ts_ms {
+        Some(prev) => now_ms < prev || now_ms.saturating_sub(prev) > MAX_GAP_MS,
+        None => true,
+    };
+    if gap {
+        watch.since_ms = Some(now_ms);
+        watch.start_temp_c = Some(room_temp);
+        watch.q_start = model.q_now;
+        watch.outdoor_sum = 0.0;
+        watch.outdoor_weight = 0.0;
+        watch.last_ts_ms = Some(now_ms);
+        watch.alerted = false;
+        return None;
+    }
+
+    // --- Time-weighted outdoor accumulation -------------------------------
+    // `now_ms >= prev` is guaranteed here: a backward step or a gap larger
+    // than MAX_GAP_MS reset the session above and returned early. A
+    // zero-length interval adds exactly 0.0, so no guard is needed.
+    if let Some(prev) = watch.last_ts_ms {
+        let dt_h = now_ms.saturating_sub(prev) as f64 / 3_600_000.0;
+        watch.outdoor_sum += outdoor * dt_h;
+        watch.outdoor_weight += dt_h;
+    }
+    watch.last_ts_ms = Some(now_ms);
+
+    // --- Alert evaluation --------------------------------------------------
+    if watch.alerted {
+        return None;
+    }
+    let since_ms = watch.since_ms?;
+    let start_temp_c = watch.start_temp_c?;
+    let elapsed_ms = now_ms.saturating_sub(since_ms);
+    if elapsed_ms < i64::from(no_effect_hours) * 3_600_000 {
+        return None;
+    }
+    let mean_out = if watch.outdoor_weight > 0.0 {
+        watch.outdoor_sum / watch.outdoor_weight
+    } else {
+        outdoor
+    };
+    let elapsed_min = elapsed_ms as f64 / 60_000.0;
+    let expected_rise = model
+        .simulate_temp(
+            start_temp_c,
+            mean_out,
+            watch.q_start,
+            1.0,
+            elapsed_min,
+            sun_fn,
+            since_ms,
+        )
+        .map(|end_temp| end_temp - start_temp_c)
+        .unwrap_or(f64::NAN);
+    let actual_rise = room_temp - start_temp_c;
+    if !no_effect_alert_due(expected_rise, actual_rise) {
+        return None;
+    }
+    // 24 h anti-spam cooldown, safe against a backward clock step: a
+    // negative elapsed (clock went back) or an elapsed beyond the cooldown
+    // both allow a new alert.
+    let cooldown_ok = watch.last_alert_ms.is_none_or(|last| {
+        now_ms
+            .checked_sub(last)
+            .is_none_or(|elapsed| !(0..NO_EFFECT_ALERT_COOLDOWN_MS).contains(&elapsed))
+    });
+    if !cooldown_ok {
+        return None;
+    }
+    watch.alerted = true;
+    watch.last_alert_ms = Some(now_ms);
+    Some(Alert::new(
+        format!("thermal_no_effect_{}", room.as_str()),
+        Severity::Warning,
+        format!("Chauffage sans effet ({})", room_label_fr(room)),
+        format!(
+            "La chauffe tourne à pleine puissance depuis {:.0} min sans effet : pièce {:.1} °C (cible {:.1} °C), hausse réelle {:.2} °C contre {:.2} °C attendus (extérieur moyen {:.1} °C). Vérifier l'hydraulique (purge, circulateur, vanne).",
+            elapsed_min, room_temp, target, actual_rise, expected_rise, mean_out
+        ),
+    ))
+}
+
 /// Evaluate the thermal domain: observe both rooms, update the preheat
 /// trackers, and publish the three shadow sensors. Lot 1 never emits
 /// commands and never alters heating/TRV/curve/ecs/gas decisions; the Lot 2
@@ -2209,16 +2572,14 @@ pub fn evaluate(
 
     // --- Observe both rooms -------------------------------------------------
     let (salon_u, salon_disturbed) = salon_signal(snapshot, aeration.salon_active);
-    state.thermal.salon.observe(
-        now_ms,
-        RoomObservation {
-            temp_c: snapshot.salon_temperature.finite(),
-            outdoor_c,
-            sun,
-            u: salon_u,
-            disturbed: salon_disturbed || weather_disturbed,
-        },
-    );
+    let salon_obs = RoomObservation {
+        temp_c: snapshot.salon_temperature.finite(),
+        outdoor_c,
+        sun,
+        u: salon_u,
+        disturbed: salon_disturbed || weather_disturbed,
+    };
+    state.thermal.salon.observe(now_ms, salon_obs);
     // Lot 4: while the weekly valve exercise drives the chambre TRV, the
     // heating signal is not the regulation signal — mark the observation
     // disturbed so the 5 °C / 25 °C steps never pollute the learned
@@ -2231,16 +2592,40 @@ pub fn evaluate(
         aeration.chambre_active,
         trv_exercising,
     );
-    state.thermal.chambre.observe(
-        now_ms,
-        RoomObservation {
-            temp_c: snapshot.bedroom_temperature.finite(),
-            outdoor_c,
-            sun,
-            u: chambre_u,
-            disturbed: chambre_disturbed || weather_disturbed,
-        },
-    );
+    let chambre_obs = RoomObservation {
+        temp_c: snapshot.bedroom_temperature.finite(),
+        outdoor_c,
+        sun,
+        u: chambre_u,
+        disturbed: chambre_disturbed || weather_disturbed,
+    };
+    state.thermal.chambre.observe(now_ms, chambre_obs);
+
+    // --- « Heating without effect » watch (active even in shadow) ----------
+    // Independent of the TRV regulation: the salon watch is the first
+    // hydraulic protection, the chambre watch the future Lot 5 base.
+    let no_effect_alerts = [
+        update_no_effect(
+            &mut state.thermal.no_effect.salon,
+            &state.thermal.salon,
+            &salon_obs,
+            heating.salon_target,
+            config.no_effect_hours,
+            &*context.sun_fn,
+            now_ms,
+            RoomId::Salon,
+        ),
+        update_no_effect(
+            &mut state.thermal.no_effect.chambre,
+            &state.thermal.chambre,
+            &chambre_obs,
+            heating.bedroom_target,
+            config.no_effect_hours,
+            &*context.sun_fn,
+            now_ms,
+            RoomId::Chambre,
+        ),
+    ];
 
     // --- Simulations --------------------------------------------------------
     // Reuse the engine-pass weather fns (identical inputs to a local build).
@@ -2290,10 +2675,18 @@ pub fn evaluate(
     let salon_summary = state.thermal.salon.summary();
     let chambre_summary = state.thermal.chambre.summary();
     let sensors = vec![
-        room_model_sensor(RoomId::Salon, &salon_summary, salon_temp, outdoor_c, now_ms),
+        room_model_sensor(
+            RoomId::Salon,
+            &salon_summary,
+            &state.thermal.no_effect.salon,
+            salon_temp,
+            outdoor_c,
+            now_ms,
+        ),
         room_model_sensor(
             RoomId::Chambre,
             &chambre_summary,
+            &state.thermal.no_effect.chambre,
             chambre_temp,
             outdoor_c,
             now_ms,
@@ -2317,7 +2710,7 @@ pub fn evaluate(
 
     ThermalDecision {
         commands: Vec::new(),
-        alerts: Vec::new(),
+        alerts: no_effect_alerts.into_iter().flatten().collect(),
         sensors,
     }
 }
@@ -5905,6 +6298,9 @@ mod tests {
             idle_windows: 8.5,
             q_now: Some(0.4),
             outdoor_mean_c: Some(6.5),
+            outdoor_spread_c: 12.0,
+            outdoor_spread_q2_c: Some(3.5),
+            sun_seen: 2.5,
             windows_ingested: 42,
             model: Some(test_model()),
         }
@@ -5916,6 +6312,7 @@ mod tests {
         let sensor = room_model_sensor(
             RoomId::Salon,
             &full_summary(),
+            &RoomNoEffectState::default(),
             Some(16.0),
             Some(5.0),
             START_MS,
@@ -5992,6 +6389,44 @@ mod tests {
                 .and_then(|v| v.as_f64()),
             Some(6.5)
         );
+        // Diagnostics toward the `c`/`s` retention thresholds.
+        assert_eq!(
+            sensor
+                .attributes
+                .get("outdoor_spread_c")
+                .and_then(|v| v.as_f64()),
+            Some(12.0)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("outdoor_spread_q2_c")
+                .and_then(|v| v.as_f64()),
+            Some(3.5)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("curve_min_spread_c")
+                .and_then(|v| v.as_f64()),
+            Some(CURVE_MIN_SPREAD_C)
+        );
+        assert_eq!(
+            sensor.attributes.get("sun_seen").and_then(|v| v.as_f64()),
+            Some(2.5)
+        );
+        assert_eq!(
+            sensor.attributes.get("sun_min").and_then(|v| v.as_f64()),
+            Some(SUN_MIN)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("no_effect_active")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert!(!sensor.attributes.contains_key("no_effect_minutes"));
         // Minutes per degree at the three reference outdoor temperatures.
         assert_close(
             sensor
@@ -6020,24 +6455,59 @@ mod tests {
         // Available + not learned -> learning.
         let mut summary = full_summary();
         summary.learned = false;
-        let sensor = room_model_sensor(RoomId::Chambre, &summary, Some(16.0), Some(5.0), START_MS);
+        let sensor = room_model_sensor(
+            RoomId::Chambre,
+            &summary,
+            &RoomNoEffectState::default(),
+            Some(16.0),
+            Some(5.0),
+            START_MS,
+        );
         assert_eq!(sensor.entity_id, "sensor.hestia_chambre_thermal_model");
         assert_eq!(sensor.value, "learning");
         // Missing room temperature or outdoor reading -> unavailable.
-        let sensor = room_model_sensor(RoomId::Salon, &full_summary(), None, Some(5.0), START_MS);
+        let sensor = room_model_sensor(
+            RoomId::Salon,
+            &full_summary(),
+            &RoomNoEffectState::default(),
+            None,
+            Some(5.0),
+            START_MS,
+        );
         assert_eq!(sensor.value, "unavailable");
-        let sensor = room_model_sensor(RoomId::Salon, &full_summary(), Some(16.0), None, START_MS);
+        let sensor = room_model_sensor(
+            RoomId::Salon,
+            &full_summary(),
+            &RoomNoEffectState::default(),
+            Some(16.0),
+            None,
+            START_MS,
+        );
         assert_eq!(sensor.value, "unavailable");
         // No solved model: no min_per_deg attributes.
         let mut summary = full_summary();
         summary.model = None;
-        let sensor = room_model_sensor(RoomId::Salon, &summary, Some(16.0), Some(5.0), START_MS);
+        let sensor = room_model_sensor(
+            RoomId::Salon,
+            &summary,
+            &RoomNoEffectState::default(),
+            Some(16.0),
+            Some(5.0),
+            START_MS,
+        );
         assert!(!sensor.attributes.contains_key("min_per_deg_0c"));
         // Non-finite optional values are omitted, never emitted as NaN.
         let mut summary = full_summary();
         summary.h = Some(f64::NAN);
         summary.mae_c_h = Some(f64::INFINITY);
-        let sensor = room_model_sensor(RoomId::Salon, &summary, Some(16.0), Some(5.0), START_MS);
+        let sensor = room_model_sensor(
+            RoomId::Salon,
+            &summary,
+            &RoomNoEffectState::default(),
+            Some(16.0),
+            Some(5.0),
+            START_MS,
+        );
         assert!(!sensor.attributes.contains_key("h"));
         assert!(!sensor.attributes.contains_key("mae_c_h"));
     }
@@ -7262,5 +7732,1069 @@ mod tests {
         assert_close(learner.idle_windows, F_LITERAL + 1.0);
         assert_eq!(learner.heat_windows, 0.0);
         assert_eq!(learner.windows_ingested, 2);
+    }
+
+    // --- Lot 5: diagnostics, no-effect watch, reset -------------------------
+
+    const HOUR_MS: i64 = 3_600_000;
+
+    fn no_sun(_ts: i64) -> f64 {
+        0.0
+    }
+
+    /// A genuinely learned learner (72 h synthetic ground truth).
+    fn learned_learner() -> RoomThermalLearner {
+        let sim = default_sim();
+        let mut learner = RoomThermalLearner::default();
+        run_simulation(&sim, &mut learner, 0, 72 * 60, 5, 18.0, 0.0, None);
+        assert!(learner.learned(), "synthetic run must learn");
+        assert!(learner.model().is_some(), "a candidate must be selected");
+        learner
+    }
+
+    fn full_heat_obs(temp_c: f64, outdoor_c: f64) -> RoomObservation {
+        RoomObservation {
+            temp_c: Some(temp_c),
+            outdoor_c: Some(outdoor_c),
+            sun: 0.0,
+            u: Some(1.0),
+            disturbed: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive_watch(
+        watch: &mut RoomNoEffectState,
+        learner: &RoomThermalLearner,
+        start_ms: i64,
+        ticks: usize,
+        temp_c: f64,
+        outdoor_c: f64,
+        target_c: Option<f64>,
+        hours: u32,
+        room: RoomId,
+    ) -> Vec<Option<Alert>> {
+        (0..=ticks)
+            .map(|k| {
+                update_no_effect(
+                    watch,
+                    learner,
+                    &full_heat_obs(temp_c, outdoor_c),
+                    target_c,
+                    hours,
+                    &no_sun,
+                    start_ms + k as i64 * 10 * 60_000,
+                    room,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn outdoor_spread_diagnostics_are_exact_on_crafted_fits() {
+        // Cold learner: no heating weight, no solar evidence.
+        let cold = RoomThermalLearner::default();
+        assert_eq!(cold.outdoor_spread_c(), 0.0);
+        assert_eq!(cold.outdoor_spread_q2_c(), None);
+        assert_eq!(cold.sun_seen(), 0.0);
+
+        // Crafted fit 0 (used when nothing is selected):
+        // variance = a22/a11 - (a12/a11)^2 = 8/4 - (2/4)^2 = 1.75.
+        let mut learner = RoomThermalLearner::default();
+        learner.fits[0].a11 = 4.0;
+        learner.fits[0].a12 = 2.0;
+        learner.fits[0].a22 = 8.0;
+        learner.fits[0].a44 = 3.0;
+        assert_eq!(learner.outdoor_spread_q2_c(), Some(1.75_f64.sqrt()));
+        assert_eq!(learner.sun_seen(), 3.0);
+
+        // The selected fit wins over fit 0.
+        learner.fits[1].a11 = 1.0;
+        learner.fits[1].a12 = 0.0;
+        learner.fits[1].a22 = 9.0;
+        learner.fits[1].a44 = 7.0;
+        learner.selected = Some(1);
+        assert_eq!(learner.outdoor_spread_q2_c(), Some(3.0));
+        assert_eq!(learner.sun_seen(), 7.0);
+
+        // a11 == 0 or negative: no heating weight seen yet -> None.
+        learner.fits[1].a11 = 0.0;
+        assert_eq!(learner.outdoor_spread_q2_c(), None);
+        learner.fits[1].a11 = -2.0;
+        assert_eq!(learner.outdoor_spread_q2_c(), None);
+        // NaN a11 compares false under `> 0.0` -> None, never Some(NaN).
+        learner.fits[1].a11 = f64::NAN;
+        assert_eq!(learner.outdoor_spread_q2_c(), None);
+
+        // Negative variance clamps to 0.0 (still Some, finite).
+        learner.fits[1].a11 = 1.0;
+        learner.fits[1].a12 = 2.0;
+        learner.fits[1].a22 = 1.0; // 1 - 4 = -3 -> max(0) -> 0
+        assert_eq!(learner.outdoor_spread_q2_c(), Some(0.0));
+
+        // Non-finite result -> None (infinite a22).
+        learner.fits[1].a12 = 0.0;
+        learner.fits[1].a22 = f64::INFINITY;
+        assert_eq!(learner.outdoor_spread_q2_c(), None);
+
+        // Defensive: an empty fits vector (corrupt payload) -> None / 0.0.
+        let mut empty = RoomThermalLearner::default();
+        empty.fits.clear();
+        assert_eq!(empty.outdoor_spread_q2_c(), None);
+        assert_eq!(empty.sun_seen(), 0.0);
+    }
+
+    #[test]
+    fn learned_learner_exposes_positive_spread_and_sun_diagnostics() {
+        let learner = learned_learner();
+        assert!(learner.outdoor_spread_c() > 0.0);
+        let q2 = learner
+            .outdoor_spread_q2_c()
+            .expect("a learned fit has a11 > 0");
+        assert!(q2 > 0.0 && q2.is_finite(), "q2 spread: {q2}");
+        assert!(learner.sun_seen() > 0.0, "daytime windows see sun");
+        // The summary carries the same diagnostics to sensors and reports.
+        let summary = learner.summary();
+        assert_eq!(summary.outdoor_spread_c, learner.outdoor_spread_c());
+        assert_eq!(summary.outdoor_spread_q2_c, learner.outdoor_spread_q2_c());
+        assert_eq!(summary.sun_seen, learner.sun_seen());
+    }
+
+    #[test]
+    fn simulate_temp_reuses_the_euler_integration_and_guards_inputs() {
+        let model = test_model();
+        // 60 min at u = 1 from 16 °C, outdoor 5 °C, no sun: the trajectory
+        // must match predict_minutes exactly (same euler steps, same start).
+        let t60 = model
+            .simulate_temp(16.0, 5.0, 0.0, 1.0, 60.0, &no_sun, START_MS)
+            .expect("finite inputs simulate");
+        assert!(t60 > 16.0, "full heat must raise the temperature");
+        let outdoor5 = |_ts: i64| 5.0;
+        let minutes = model
+            .predict_minutes(16.0, t60, &outdoor5, &no_sun, START_MS, 120.0)
+            .expect("t60 is reachable");
+        assert!((minutes - 60.0).abs() < 1e-9, "minutes: {minutes}");
+        // u = 0 cools toward the outdoor temperature.
+        let cooled = model
+            .simulate_temp(16.0, 5.0, 0.0, 0.0, 60.0, &no_sun, START_MS)
+            .expect("finite inputs simulate");
+        assert!(cooled < 16.0 && cooled > 5.0, "cooled: {cooled}");
+        // Solar gain heats more than no sun.
+        let sunny = |_ts: i64| 1.0;
+        let model_s = ThermalModel {
+            s: 2.0,
+            ..test_model()
+        };
+        let with_sun = model_s
+            .simulate_temp(16.0, 5.0, 0.0, 1.0, 60.0, &sunny, START_MS)
+            .unwrap();
+        let without_sun = model_s
+            .simulate_temp(16.0, 5.0, 0.0, 1.0, 60.0, &no_sun, START_MS)
+            .unwrap();
+        assert!(with_sun > without_sun);
+        // Non-finite or degenerate inputs: None, never NaN.
+        for result in [
+            model.simulate_temp(f64::NAN, 5.0, 0.0, 1.0, 60.0, &no_sun, START_MS),
+            model.simulate_temp(16.0, f64::NAN, 0.0, 1.0, 60.0, &no_sun, START_MS),
+            model.simulate_temp(16.0, 5.0, f64::NAN, 1.0, 60.0, &no_sun, START_MS),
+            model.simulate_temp(16.0, 5.0, 0.0, f64::NAN, 60.0, &no_sun, START_MS),
+            model.simulate_temp(16.0, 5.0, 0.0, 1.0, 0.0, &no_sun, START_MS),
+            model.simulate_temp(16.0, 5.0, 0.0, 1.0, -5.0, &no_sun, START_MS),
+            model.simulate_temp(16.0, 5.0, 0.0, 1.0, 60.0, &|_ts| f64::NAN, START_MS),
+        ] {
+            assert_eq!(result, None);
+        }
+        // The horizon is capped at MAX_SIM_MINUTES.
+        let capped = model
+            .simulate_temp(16.0, 5.0, 0.0, 1.0, 100_000.0, &no_sun, START_MS)
+            .unwrap();
+        let exact = model
+            .simulate_temp(
+                16.0,
+                5.0,
+                0.0,
+                1.0,
+                f64::from(MAX_SIM_MINUTES),
+                &no_sun,
+                START_MS,
+            )
+            .unwrap();
+        assert_eq!(capped, exact);
+    }
+
+    #[test]
+    fn no_effect_watch_starts_accumulates_and_alerts_at_the_hour_threshold() {
+        let learner = learned_learner();
+        let model = learner.model().unwrap();
+        let mut watch = RoomNoEffectState::default();
+        let t0 = START_MS;
+        // Flat 16 °C room, target 19 °C, constant 5 °C outdoor, 10-min ticks.
+        let alerts = drive_watch(
+            &mut watch,
+            &learner,
+            t0,
+            13,
+            16.0,
+            5.0,
+            Some(19.0),
+            2,
+            RoomId::Salon,
+        );
+        // Tick 0 starts the session without alerting.
+        assert_eq!(alerts[0], None);
+        assert_eq!(watch.since_ms, Some(t0));
+        assert_eq!(watch.start_temp_c, Some(16.0));
+        assert_eq!(watch.q_start, model.q_now);
+        assert_eq!(watch.last_ts_ms, Some(t0 + 13 * 10 * 60_000));
+        // Ticks 1..12 accumulate without alerting before the 2 h threshold.
+        for (k, alert) in alerts.iter().enumerate().take(12).skip(1) {
+            assert_eq!(*alert, None, "tick {k} must not alert yet");
+        }
+        assert!(watch.outdoor_weight > 0.0);
+        assert_close(watch.outdoor_sum / watch.outdoor_weight, 5.0);
+        // Tick 12 is exactly 2 h after the start: the alert fires.
+        let alert = alerts[12].clone().expect("alert at exactly 2 h");
+        assert_eq!(alert.key, "thermal_no_effect_salon");
+        assert_eq!(alert.severity, Severity::Warning);
+        assert!(alert.message.contains("extérieur moyen 5.0"));
+        // The message carries the exact simulated rise (a `-` → `/` mutant
+        // on `end_temp - start_temp_c` would change it).
+        let expected = model
+            .simulate_temp(16.0, 5.0, model.q_now, 1.0, 120.0, &no_sun, t0)
+            .map(|end| end - 16.0)
+            .unwrap();
+        assert!(
+            alert
+                .message
+                .contains(&format!("contre {expected:.2} °C attendus")),
+            "{}",
+            alert.message
+        );
+        assert!(watch.alerted);
+        assert_eq!(watch.last_alert_ms, Some(t0 + 2 * HOUR_MS));
+        // Tick 13: already alerted, no repeat.
+        assert_eq!(alerts[13], None);
+    }
+
+    #[test]
+    fn no_effect_watch_stays_silent_when_the_room_rises_as_expected() {
+        let learner = learned_learner();
+        let model = learner.model().unwrap();
+        let t0 = START_MS;
+        // Precondition: the learned model expects a meaningful rise over 2 h.
+        let expected = model
+            .simulate_temp(16.0, 5.0, model.q_now, 1.0, 120.0, &no_sun, t0)
+            .map(|end| end - 16.0)
+            .unwrap();
+        assert!(
+            expected >= NO_EFFECT_MIN_RISE_C,
+            "precondition: expected rise {expected}"
+        );
+        // Actual rise at 50 % of the expected one (>= the 1/3 share): silent.
+        let mut watch = RoomNoEffectState::default();
+        let mut alerts = drive_watch(
+            &mut watch,
+            &learner,
+            t0,
+            11,
+            16.0,
+            5.0,
+            Some(19.0),
+            2,
+            RoomId::Salon,
+        );
+        let final_temp = 16.0 + expected * 0.5;
+        alerts.push(update_no_effect(
+            &mut watch,
+            &learner,
+            &full_heat_obs(final_temp, 5.0),
+            Some(19.0),
+            2,
+            &no_sun,
+            t0 + 12 * 10 * 60_000,
+            RoomId::Salon,
+        ));
+        assert_eq!(alerts[12], None, "half the expected rise is enough");
+        assert!(!watch.alerted);
+        // Actual rise at 10 % of the expected one (< the 1/3 share): alert.
+        let mut watch = RoomNoEffectState::default();
+        let mut alerts = drive_watch(
+            &mut watch,
+            &learner,
+            t0,
+            11,
+            16.0,
+            5.0,
+            Some(19.0),
+            2,
+            RoomId::Salon,
+        );
+        let final_temp = 16.0 + expected * 0.1;
+        alerts.push(update_no_effect(
+            &mut watch,
+            &learner,
+            &full_heat_obs(final_temp, 5.0),
+            Some(19.0),
+            2,
+            &no_sun,
+            t0 + 12 * 10 * 60_000,
+            RoomId::Salon,
+        ));
+        assert!(alerts[12].is_some(), "a tenth of the expected rise alerts");
+    }
+
+    #[test]
+    fn no_effect_watch_requirement_gates() {
+        let learner = learned_learner();
+        let t0 = START_MS;
+        let mut watch = RoomNoEffectState::default();
+        let tick = |watch: &mut RoomNoEffectState,
+                    obs: RoomObservation,
+                    target: Option<f64>,
+                    hours: u32| {
+            update_no_effect(
+                watch,
+                &learner,
+                &obs,
+                target,
+                hours,
+                &no_sun,
+                t0,
+                RoomId::Salon,
+            )
+        };
+        // Disabled config: never watches.
+        assert_eq!(
+            tick(&mut watch, full_heat_obs(16.0, 5.0), Some(19.0), 0),
+            None
+        );
+        assert_eq!(watch.since_ms, None);
+        // Unlearned learner: never watches.
+        let unlearned = RoomThermalLearner::default();
+        assert_eq!(
+            update_no_effect(
+                &mut watch,
+                &unlearned,
+                &full_heat_obs(16.0, 5.0),
+                Some(19.0),
+                2,
+                &no_sun,
+                t0,
+                RoomId::Salon
+            ),
+            None
+        );
+        assert_eq!(watch.since_ms, None);
+        // Not full heat: u = 0, partial, or unknown never watch.
+        for u in [Some(0.0), Some(0.5), None] {
+            let mut obs = full_heat_obs(16.0, 5.0);
+            obs.u = u;
+            assert_eq!(tick(&mut watch, obs, Some(19.0), 2), None, "u = {u:?}");
+            assert_eq!(watch.since_ms, None);
+        }
+        // Disturbed observation (aeration, DHW, valve lock, TRV exercise...).
+        let mut obs = full_heat_obs(16.0, 5.0);
+        obs.disturbed = true;
+        assert_eq!(tick(&mut watch, obs, Some(19.0), 2), None);
+        assert_eq!(watch.since_ms, None);
+        // Missing readings.
+        let mut obs = full_heat_obs(16.0, 5.0);
+        obs.temp_c = None;
+        assert_eq!(tick(&mut watch, obs, Some(19.0), 2), None);
+        let mut obs = full_heat_obs(16.0, 5.0);
+        obs.outdoor_c = None;
+        assert_eq!(tick(&mut watch, obs, Some(19.0), 2), None);
+        assert_eq!(watch.since_ms, None);
+        // Frost protection: below 8 °C never watches; exactly 8 °C does.
+        assert_eq!(
+            tick(&mut watch, full_heat_obs(7.9, 5.0), Some(19.0), 2),
+            None
+        );
+        assert_eq!(watch.since_ms, None);
+        assert_eq!(
+            tick(&mut watch, full_heat_obs(8.0, 5.0), Some(19.0), 2),
+            None
+        );
+        assert_eq!(watch.since_ms, Some(t0), "8.0 °C is not frost");
+        // Missing or non-finite target: never watches.
+        watch = RoomNoEffectState::default();
+        assert_eq!(tick(&mut watch, full_heat_obs(16.0, 5.0), None, 2), None);
+        assert_eq!(
+            tick(&mut watch, full_heat_obs(16.0, 5.0), Some(f64::NAN), 2),
+            None
+        );
+        assert_eq!(watch.since_ms, None);
+        // Target reached within the start band: exactly target - 0.5 does
+        // not start a watch; just below does.
+        assert_eq!(
+            tick(&mut watch, full_heat_obs(18.5, 5.0), Some(19.0), 2),
+            None
+        );
+        assert_eq!(watch.since_ms, None, "18.5 == 19.0 - 0.5 must not watch");
+        assert_eq!(
+            tick(&mut watch, full_heat_obs(18.49, 5.0), Some(19.0), 2),
+            None
+        );
+        assert_eq!(watch.since_ms, Some(t0));
+    }
+
+    #[test]
+    fn no_effect_hysteresis_keeps_the_watch_alive_in_the_band() {
+        let learner = learned_learner();
+        let t0 = START_MS;
+        let mut watch = RoomNoEffectState::default();
+        // Start the watch at 16 °C (target 19 °C).
+        assert_eq!(
+            update_no_effect(
+                &mut watch,
+                &learner,
+                &full_heat_obs(16.0, 5.0),
+                Some(19.0),
+                2,
+                &no_sun,
+                t0,
+                RoomId::Salon
+            ),
+            None
+        );
+        assert_eq!(watch.since_ms, Some(t0));
+        // Once watching, the clear margin is 0.3 °C: 18.6 °C keeps watching.
+        assert_eq!(
+            update_no_effect(
+                &mut watch,
+                &learner,
+                &full_heat_obs(18.6, 5.0),
+                Some(19.0),
+                2,
+                &no_sun,
+                t0 + 10 * 60_000,
+                RoomId::Salon
+            ),
+            None
+        );
+        assert_eq!(watch.since_ms, Some(t0), "18.6 < 19.0 - 0.3 keeps watching");
+        assert!(watch.outdoor_weight > 0.0, "the session kept accumulating");
+        // Exactly 18.7 == 19.0 - 0.3 clears the watch.
+        assert_eq!(
+            update_no_effect(
+                &mut watch,
+                &learner,
+                &full_heat_obs(18.7, 5.0),
+                Some(19.0),
+                2,
+                &no_sun,
+                t0 + 20 * 60_000,
+                RoomId::Salon
+            ),
+            None
+        );
+        assert_eq!(watch.since_ms, None);
+        assert_eq!(watch.start_temp_c, None);
+        assert_eq!(watch.last_ts_ms, None);
+        assert!(!watch.alerted);
+        // A fresh watch at 18.6 °C does NOT start (start margin is 0.5 °C).
+        assert_eq!(
+            update_no_effect(
+                &mut watch,
+                &learner,
+                &full_heat_obs(18.6, 5.0),
+                Some(19.0),
+                2,
+                &no_sun,
+                t0 + 30 * 60_000,
+                RoomId::Salon
+            ),
+            None
+        );
+        assert_eq!(watch.since_ms, None, "18.6 > 19.0 - 0.5 must not start");
+    }
+
+    #[test]
+    fn no_effect_gap_or_backward_clock_resets_the_session() {
+        let learner = learned_learner();
+        let t0 = START_MS;
+        let mut watch = RoomNoEffectState {
+            last_alert_ms: Some(123),
+            ..RoomNoEffectState::default()
+        };
+        let tick = |watch: &mut RoomNoEffectState, now_ms: i64| {
+            update_no_effect(
+                watch,
+                &learner,
+                &full_heat_obs(16.0, 5.0),
+                Some(19.0),
+                2,
+                &no_sun,
+                now_ms,
+                RoomId::Salon,
+            )
+        };
+        // Start, accumulate one interval, then a 21-minute gap: reset.
+        assert_eq!(tick(&mut watch, t0), None);
+        assert_eq!(tick(&mut watch, t0 + 10 * 60_000), None);
+        assert!(watch.outdoor_weight > 0.0);
+        assert_eq!(tick(&mut watch, t0 + 31 * 60_000), None);
+        assert_eq!(watch.since_ms, Some(t0 + 31 * 60_000), "gap reset");
+        assert_eq!(watch.start_temp_c, Some(16.0));
+        assert_eq!(watch.outdoor_sum, 0.0);
+        assert_eq!(watch.outdoor_weight, 0.0);
+        assert_eq!(watch.last_ts_ms, Some(t0 + 31 * 60_000));
+        assert!(!watch.alerted);
+        // The anti-spam timestamp survives the reset.
+        assert_eq!(watch.last_alert_ms, Some(123));
+        // A gap of exactly MAX_GAP_MS does NOT reset.
+        assert_eq!(tick(&mut watch, t0 + 51 * 60_000), None);
+        assert_eq!(
+            watch.since_ms,
+            Some(t0 + 31 * 60_000),
+            "exactly 20 min is still integrated"
+        );
+        assert!(watch.outdoor_weight > 0.0);
+        // A backward clock step resets the session.
+        assert_eq!(tick(&mut watch, t0 + 40 * 60_000), None);
+        assert_eq!(watch.since_ms, Some(t0 + 40 * 60_000), "backward reset");
+        assert_eq!(watch.outdoor_weight, 0.0);
+        assert_eq!(watch.last_alert_ms, Some(123));
+    }
+
+    #[test]
+    fn no_effect_alert_cooldown_is_24h_and_backward_clock_safe() {
+        let learner = learned_learner();
+        let t0 = START_MS;
+        let mut watch = RoomNoEffectState::default();
+        // Session A: alert at T = t0 + 2 h.
+        let alerts = drive_watch(
+            &mut watch,
+            &learner,
+            t0,
+            12,
+            16.0,
+            5.0,
+            Some(19.0),
+            2,
+            RoomId::Salon,
+        );
+        assert!(alerts[12].is_some());
+        let alert_at = t0 + 2 * HOUR_MS;
+        assert_eq!(watch.last_alert_ms, Some(alert_at));
+        // Break the watch (heating off), then re-watch: the session clears
+        // but the anti-spam timestamp survives.
+        let mut obs = full_heat_obs(16.0, 5.0);
+        obs.u = Some(0.0);
+        assert_eq!(
+            update_no_effect(
+                &mut watch,
+                &learner,
+                &obs,
+                Some(19.0),
+                2,
+                &no_sun,
+                alert_at + 10 * 60_000,
+                RoomId::Salon
+            ),
+            None
+        );
+        assert_eq!(watch.since_ms, None);
+        assert_eq!(watch.last_alert_ms, Some(alert_at));
+        // Session B starts 30 min after the alert; at its own 2 h threshold
+        // the 24 h cooldown still blocks (2.5 h elapsed).
+        let b_start = alert_at + 30 * 60_000;
+        let alerts = drive_watch(
+            &mut watch,
+            &learner,
+            b_start,
+            12,
+            16.0,
+            5.0,
+            Some(19.0),
+            2,
+            RoomId::Salon,
+        );
+        assert_eq!(watch.since_ms, Some(b_start));
+        assert_eq!(alerts[12], None, "cooldown blocks the re-alert");
+        assert!(!watch.alerted);
+        // Keep watching: the alert fires exactly 24 h after the first one.
+        let mut fired_at = None;
+        for k in 13..=200 {
+            let now_ms = b_start + k as i64 * 10 * 60_000;
+            let alert = update_no_effect(
+                &mut watch,
+                &learner,
+                &full_heat_obs(16.0, 5.0),
+                Some(19.0),
+                2,
+                &no_sun,
+                now_ms,
+                RoomId::Salon,
+            );
+            if alert.is_some() {
+                fired_at = Some(now_ms);
+                break;
+            }
+        }
+        assert_eq!(
+            fired_at,
+            Some(alert_at + 24 * HOUR_MS),
+            "re-alert exactly at the 24 h cooldown boundary"
+        );
+        // Backward clock: a last_alert_ms in the future never blocks.
+        let mut watch = RoomNoEffectState {
+            last_alert_ms: Some(t0 + 100 * HOUR_MS),
+            ..RoomNoEffectState::default()
+        };
+        let alerts = drive_watch(
+            &mut watch,
+            &learner,
+            t0,
+            12,
+            16.0,
+            5.0,
+            Some(19.0),
+            2,
+            RoomId::Salon,
+        );
+        assert!(
+            alerts[12].is_some(),
+            "a backward clock step must not mute the alert"
+        );
+    }
+
+    #[test]
+    fn no_effect_alert_due_pins_the_thresholds_at_the_exact_boundaries() {
+        // Finite, meaningful expected rise with no actual rise: due.
+        assert!(no_effect_alert_due(1.0, 0.0));
+        // Expected rise exactly at the minimum: still due (`>=` inclusive).
+        assert!(no_effect_alert_due(NO_EFFECT_MIN_RISE_C, 0.0));
+        // Just below the minimum: not due.
+        assert!(!no_effect_alert_due(0.29, 0.0));
+        // Actual rise exactly at the share boundary: not due (strict `<`).
+        let boundary = NO_EFFECT_MIN_RISE_C * NO_EFFECT_SHARE;
+        assert!(!no_effect_alert_due(NO_EFFECT_MIN_RISE_C, boundary));
+        // Just below the boundary: due.
+        assert!(no_effect_alert_due(NO_EFFECT_MIN_RISE_C, boundary * 0.5));
+        // Actual rise above the share: not due.
+        assert!(!no_effect_alert_due(1.0, 0.5));
+        // Non-finite expected rise: never due.
+        assert!(!no_effect_alert_due(f64::NAN, 0.0));
+        assert!(!no_effect_alert_due(f64::INFINITY, 0.0));
+        assert!(!no_effect_alert_due(f64::NEG_INFINITY, 0.0));
+    }
+
+    #[test]
+    fn simulate_temp_samples_the_sun_fn_at_exact_minute_timestamps() {
+        use std::cell::Cell;
+        let model = test_model();
+        // The sun closure asserts the exact timestamp of every call:
+        // `start_ms + minute * 60_000` for minute = 1..=steps.
+        let next_ts = Cell::new(START_MS + 60_000);
+        let sun = |ts: i64| {
+            assert_eq!(ts, next_ts.get(), "sun sampled at the wrong instant");
+            next_ts.set(next_ts.get() + 60_000);
+            0.0
+        };
+        let end = model.simulate_temp(16.0, 5.0, 0.0, 1.0, 5.0, &sun, START_MS);
+        assert!(end.is_some());
+        assert_eq!(next_ts.get(), START_MS + 6 * 60_000, "5 calls expected");
+        // A non-finite sun at minute 3 stops the simulation after exactly
+        // 3 samples.
+        let calls = Cell::new(0);
+        let flaky = |_ts: i64| {
+            calls.set(calls.get() + 1);
+            if calls.get() >= 3 {
+                f64::NAN
+            } else {
+                0.0
+            }
+        };
+        assert_eq!(
+            model.simulate_temp(16.0, 5.0, 0.0, 1.0, 60.0, &flaky, START_MS),
+            None
+        );
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn no_effect_same_timestamp_tick_does_not_reset_the_session() {
+        let learner = learned_learner();
+        let t0 = START_MS;
+        let mut watch = RoomNoEffectState::default();
+        let tick = |watch: &mut RoomNoEffectState, now_ms: i64| {
+            update_no_effect(
+                watch,
+                &learner,
+                &full_heat_obs(16.0, 5.0),
+                Some(19.0),
+                2,
+                &no_sun,
+                now_ms,
+                RoomId::Salon,
+            )
+        };
+        assert_eq!(tick(&mut watch, t0), None);
+        assert_eq!(tick(&mut watch, t0 + 10 * 60_000), None);
+        let since = watch.since_ms;
+        let weight = watch.outdoor_weight;
+        // A tick at the exact same timestamp as the previous one: no gap,
+        // no reset (a `now_ms <= prev` mutant would reset the session here).
+        assert_eq!(tick(&mut watch, t0 + 10 * 60_000), None);
+        assert_eq!(watch.since_ms, since, "same-ts tick must not reset");
+        assert_eq!(watch.outdoor_weight, weight, "zero-length interval");
+    }
+
+    #[test]
+    fn no_effect_accumulates_exact_time_weighted_outdoor_values() {
+        let learner = learned_learner();
+        let t0 = START_MS;
+        let mut watch = RoomNoEffectState::default();
+        let tick = |watch: &mut RoomNoEffectState, now_ms: i64, outdoor: f64| {
+            update_no_effect(
+                watch,
+                &learner,
+                &full_heat_obs(16.0, outdoor),
+                Some(19.0),
+                2,
+                &no_sun,
+                now_ms,
+                RoomId::Salon,
+            )
+        };
+        assert_eq!(tick(&mut watch, t0, 5.0), None);
+        assert_eq!(tick(&mut watch, t0 + 10 * 60_000, 5.0), None);
+        // One 10-minute interval at 5 °C: exact time-weighted values (a
+        // `/` → `%` or `*` mutant on `dt_h` changes these).
+        let dt_h = 600_000.0 / 3_600_000.0;
+        assert_eq!(watch.outdoor_weight, dt_h);
+        assert_eq!(watch.outdoor_sum, 5.0 * dt_h);
+        assert_eq!(tick(&mut watch, t0 + 20 * 60_000, 15.0), None);
+        assert_eq!(watch.outdoor_weight, dt_h + dt_h);
+        assert_eq!(watch.outdoor_sum, 5.0 * dt_h + 15.0 * dt_h);
+    }
+
+    #[test]
+    fn no_effect_zero_weight_session_falls_back_to_current_outdoor() {
+        let learner = learned_learner();
+        let model = learner.model().unwrap();
+        let t0 = START_MS;
+        let now = t0 + 2 * HOUR_MS;
+        // Hand-crafted defensive state: a 2 h old session whose last tick
+        // is exactly now (zero-length interval) and whose accumulated
+        // weight is still zero. The mean outdoor falls back to the current
+        // reading; a `> 0.0` → `>= 0.0` or `== 0.0` mutant on the guard
+        // divides 0/0 = NaN and mutes the alert.
+        let mut watch = RoomNoEffectState {
+            since_ms: Some(t0),
+            start_temp_c: Some(16.0),
+            q_start: model.q_now,
+            outdoor_sum: 0.0,
+            outdoor_weight: 0.0,
+            last_ts_ms: Some(now),
+            alerted: false,
+            last_alert_ms: None,
+        };
+        let alert = update_no_effect(
+            &mut watch,
+            &learner,
+            &full_heat_obs(16.0, 5.0),
+            Some(19.0),
+            2,
+            &no_sun,
+            now,
+            RoomId::Salon,
+        );
+        assert!(
+            alert.is_some(),
+            "zero-weight session must fall back to the current outdoor"
+        );
+    }
+
+    #[test]
+    fn no_effect_mean_outdoor_uses_the_time_weighted_average() {
+        let learner = learned_learner();
+        let t0 = START_MS;
+        let mut watch = RoomNoEffectState::default();
+        // First hour at 0 °C, second hour at 10 °C: time-weighted mean
+        // 5 °C while the current reading is 10 °C. A `<`/`==` mutant on
+        // the `outdoor_weight > 0.0` guard would use the current reading.
+        for k in 0..=12_i64 {
+            let outdoor = if k <= 6 { 0.0 } else { 10.0 };
+            let alert = update_no_effect(
+                &mut watch,
+                &learner,
+                &full_heat_obs(16.0, outdoor),
+                Some(19.0),
+                2,
+                &no_sun,
+                t0 + k * 10 * 60_000,
+                RoomId::Salon,
+            );
+            if k < 12 {
+                assert_eq!(alert, None, "tick {k}");
+            } else {
+                let alert = alert.expect("alert at 2 h");
+                assert!(
+                    alert.message.contains("extérieur moyen 5.0"),
+                    "mean must be time-weighted: {}",
+                    alert.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_effect_chambre_alert_uses_its_own_key() {
+        let learner = learned_learner();
+        let mut watch = RoomNoEffectState::default();
+        let alerts = drive_watch(
+            &mut watch,
+            &learner,
+            START_MS,
+            12,
+            16.0,
+            5.0,
+            Some(19.0),
+            2,
+            RoomId::Chambre,
+        );
+        let alert = alerts[12].clone().expect("chambre alert at 2 h");
+        assert_eq!(alert.key, "thermal_no_effect_chambre");
+        assert_eq!(alert.severity, Severity::Warning);
+        assert!(alert.title.contains("Chambre"));
+    }
+
+    #[test]
+    fn no_effect_validate_finite_rejects_non_finite_fields() {
+        let mut state = ThermalState::default();
+        assert!(state.validate_finite().is_ok());
+        state.no_effect.salon.start_temp_c = Some(f64::NAN);
+        assert!(state.validate_finite().is_err());
+        state.no_effect.salon.start_temp_c = Some(16.0);
+        assert!(state.validate_finite().is_ok());
+        state.no_effect.salon.q_start = f64::INFINITY;
+        assert!(state.validate_finite().is_err());
+        state.no_effect.salon.q_start = 0.0;
+        state.no_effect.chambre.outdoor_sum = f64::NAN;
+        assert!(state.validate_finite().is_err());
+        state.no_effect.chambre.outdoor_sum = 0.0;
+        state.no_effect.chambre.outdoor_weight = f64::NEG_INFINITY;
+        assert!(state.validate_finite().is_err());
+    }
+
+    #[test]
+    fn thermal_state_deserializes_legacy_json_without_no_effect() {
+        // Pre-no-effect payloads (and empty ones) decode to defaults.
+        let state: ThermalState =
+            serde_json::from_value(serde_json::json!({})).expect("empty JSON decodes");
+        assert_eq!(state, ThermalState::default());
+        let legacy: ThermalState = serde_json::from_value(serde_json::json!({
+            "salon": { "windows_ingested": 7 },
+            "chambre": { "windows_ingested": 3 },
+            "preheat": { "trigger_room": "chambre" }
+        }))
+        .expect("legacy JSON decodes");
+        assert_eq!(legacy.salon.windows_ingested, 7);
+        assert_eq!(legacy.chambre.windows_ingested, 3);
+        assert_eq!(legacy.no_effect, NoEffectState::default());
+        // Roundtrip keeps the no-effect watch state.
+        let mut state = ThermalState::default();
+        state.no_effect.salon.since_ms = Some(42);
+        state.no_effect.salon.start_temp_c = Some(16.5);
+        state.no_effect.salon.q_start = 0.25;
+        state.no_effect.salon.outdoor_sum = 12.5;
+        state.no_effect.salon.outdoor_weight = 2.0;
+        state.no_effect.salon.last_ts_ms = Some(43);
+        state.no_effect.salon.alerted = true;
+        state.no_effect.salon.last_alert_ms = Some(44);
+        let json = serde_json::to_string(&state).unwrap();
+        let decoded: ThermalState = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, state);
+    }
+
+    #[test]
+    fn reset_room_resets_only_the_targeted_room() {
+        let mut state = ThermalState {
+            salon: learned_learner(),
+            chambre: learned_learner(),
+            ..ThermalState::default()
+        };
+        state.preheat.salon.results.push(PreheatResult {
+            return_at_ms: 1,
+            started_at_ms: 0,
+            target_c: 19.0,
+            reached_at_ms: Some(2),
+            offset_min: Some(0.5),
+            trigger_room: TriggerRoom::Salon,
+        });
+        state.preheat.chambre.results.push(PreheatResult {
+            return_at_ms: 1,
+            started_at_ms: 0,
+            target_c: 17.0,
+            reached_at_ms: None,
+            offset_min: None,
+            trigger_room: TriggerRoom::Chambre,
+        });
+        state.preheat.trigger_room = TriggerRoom::Chambre;
+        state.no_effect.salon.since_ms = Some(1);
+        state.no_effect.chambre.since_ms = Some(2);
+
+        state.reset_room(ThermalRoom::Salon);
+        assert_eq!(state.salon, RoomThermalLearner::default());
+        assert_eq!(state.no_effect.salon, RoomNoEffectState::default());
+        assert_eq!(state.preheat.salon, RoomPreheatTracker::default());
+        // Everything chambre-side and the shared trigger are untouched.
+        assert!(state.chambre.learned());
+        assert_eq!(state.no_effect.chambre.since_ms, Some(2));
+        assert_eq!(state.preheat.chambre.results.len(), 1);
+        assert_eq!(state.preheat.trigger_room, TriggerRoom::Chambre);
+
+        state.reset_room(ThermalRoom::Chambre);
+        assert_eq!(state.chambre, RoomThermalLearner::default());
+        assert_eq!(state.no_effect.chambre, RoomNoEffectState::default());
+        assert_eq!(state.preheat.chambre, RoomPreheatTracker::default());
+        assert_eq!(state.preheat.trigger_room, TriggerRoom::Chambre);
+    }
+
+    #[test]
+    fn room_model_sensor_emits_no_effect_attributes_at_the_boundaries() {
+        let summary = full_summary();
+        // Not watching: active = false, no minutes.
+        let sensor = room_model_sensor(
+            RoomId::Salon,
+            &summary,
+            &RoomNoEffectState::default(),
+            Some(16.0),
+            Some(5.0),
+            START_MS,
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("no_effect_active")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert!(!sensor.attributes.contains_key("no_effect_minutes"));
+        // Watching, exactly at the start: 0 minutes emitted.
+        let watch = RoomNoEffectState {
+            since_ms: Some(START_MS),
+            ..RoomNoEffectState::default()
+        };
+        let sensor = room_model_sensor(
+            RoomId::Salon,
+            &summary,
+            &watch,
+            Some(16.0),
+            Some(5.0),
+            START_MS,
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("no_effect_active")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("no_effect_minutes")
+                .and_then(|v| v.as_i64()),
+            Some(0)
+        );
+        // 90 minutes in.
+        let sensor = room_model_sensor(
+            RoomId::Salon,
+            &summary,
+            &watch,
+            Some(16.0),
+            Some(5.0),
+            START_MS + 90 * 60_000,
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("no_effect_minutes")
+                .and_then(|v| v.as_i64()),
+            Some(90)
+        );
+        // Backward clock (now < since): active but minutes omitted.
+        let sensor = room_model_sensor(
+            RoomId::Salon,
+            &summary,
+            &watch,
+            Some(16.0),
+            Some(5.0),
+            START_MS - 60_000,
+        );
+        assert_eq!(
+            sensor
+                .attributes
+                .get("no_effect_active")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(!sensor.attributes.contains_key("no_effect_minutes"));
+    }
+
+    #[test]
+    fn evaluate_emits_the_no_effect_alert_and_sensor_attributes() {
+        let mut state = EngineState {
+            thermal: ThermalState {
+                salon: learned_learner(),
+                ..ThermalState::default()
+            },
+            ..EngineState::default()
+        };
+        let mut snap = base_snapshot();
+        snap.salon_temperature = valid(16.0);
+        snap.outside_temperature = valid(5.0);
+        let config = DomainConfig::default();
+        assert_eq!(config.no_effect_hours, 2);
+        let heating = heating_decision();
+        let aeration = AerationDecision::default();
+        let t0 = START_MS;
+        let mut last = None;
+        for k in 0..=12 {
+            let now_ms = t0 + k * 10 * 60_000;
+            let context = build_context(&snap, &state, now_ms, &config);
+            last = Some(evaluate(
+                &snap, &mut state, now_ms, &config, &heating, &aeration, &context,
+            ));
+        }
+        let decision = last.expect("at least one tick ran");
+        assert!(decision.commands.is_empty(), "thermal never commands");
+        let alert = decision
+            .alerts
+            .iter()
+            .find(|alert| alert.key == "thermal_no_effect_salon")
+            .expect("the salon no-effect alert fires at 2 h");
+        assert_eq!(alert.severity, Severity::Warning);
+        // The chambre (18 °C, target 17 °C) is above its target: silent.
+        assert!(!decision
+            .alerts
+            .iter()
+            .any(|alert| alert.key == "thermal_no_effect_chambre"));
+        let salon_sensor = decision
+            .sensors
+            .iter()
+            .find(|sensor| sensor.entity_id == "sensor.hestia_salon_thermal_model")
+            .expect("salon model sensor");
+        assert_eq!(
+            salon_sensor
+                .attributes
+                .get("no_effect_active")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            salon_sensor
+                .attributes
+                .get("no_effect_minutes")
+                .and_then(|v| v.as_i64()),
+            Some(120)
+        );
+        assert!(salon_sensor.attributes.contains_key("outdoor_spread_c"));
+        assert!(salon_sensor.attributes.contains_key("sun_seen"));
+        assert!(salon_sensor.attributes.contains_key("curve_min_spread_c"));
+        assert!(salon_sensor.attributes.contains_key("sun_min"));
     }
 }

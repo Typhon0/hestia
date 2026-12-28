@@ -699,6 +699,8 @@ fn parse_command_event(value: &Value) -> Result<HaEvent, TransportError> {
         "ecs_boost_1h" => DomainEvent::EcsBoost1h,
         "ecs_boost_cancel" => DomainEvent::EcsBoostCancel,
         "rearm_trv_lock" => DomainEvent::RearmTrvLock,
+        "reset_thermal_salon" => DomainEvent::ResetThermalSalon,
+        "reset_thermal_chambre" => DomainEvent::ResetThermalChambre,
         other => {
             return Err(TransportError::InvalidResponse(format!(
                 "unknown hestia_command action `{other}`"
@@ -1248,6 +1250,8 @@ mod tests {
             ("ecs_boost_1h", DomainEvent::EcsBoost1h),
             ("ecs_boost_cancel", DomainEvent::EcsBoostCancel),
             ("rearm_trv_lock", DomainEvent::RearmTrvLock),
+            ("reset_thermal_salon", DomainEvent::ResetThermalSalon),
+            ("reset_thermal_chambre", DomainEvent::ResetThermalChambre),
         ] {
             let event = parse_event(&json!({
                 "type": "event",

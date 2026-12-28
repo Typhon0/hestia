@@ -831,6 +831,8 @@ pub fn parse_command(
         "ecs_boost_1h" => DomainEvent::EcsBoost1h,
         "ecs_boost_cancel" => DomainEvent::EcsBoostCancel,
         "rearm_trv_lock" => DomainEvent::RearmTrvLock,
+        "reset_thermal_salon" => DomainEvent::ResetThermalSalon,
+        "reset_thermal_chambre" => DomainEvent::ResetThermalChambre,
         other => {
             tracing::warn!(topic = %topic, "rejecting unknown Hestia command");
             return Err(PublishError::UnknownCommand(other.to_owned()));
@@ -1393,6 +1395,18 @@ mod tests {
             parse_command("hestia/cmd/trv", b"rearm_trv_lock", false).unwrap(),
             Some(DomainEvent::RearmTrvLock)
         );
+        assert_eq!(
+            parse_command("hestia/cmd/thermal", b"reset_thermal_salon", false).unwrap(),
+            Some(DomainEvent::ResetThermalSalon)
+        );
+        assert_eq!(
+            parse_command("hestia/cmd/thermal", b"reset_thermal_chambre", false).unwrap(),
+            Some(DomainEvent::ResetThermalChambre)
+        );
+        assert!(matches!(
+            parse_command("hestia/cmd/thermal", b"reset_thermal_salon", true),
+            Err(PublishError::RetainedCommand(_))
+        ));
         assert_eq!(
             parse_command("other/topic", b"ecs_boost_1h", false).unwrap(),
             None

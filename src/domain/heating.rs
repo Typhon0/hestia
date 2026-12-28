@@ -397,6 +397,7 @@ pub fn evaluate_with_thermal(
         state.chambre_optimal_stop_active,
         snapshot.return_expected_ms.valid().copied(),
         context.boiler_preheat_before_ms,
+        now_ms,
     ));
 
     // Demand is observed thermal state, not confirmation of a ViCare write.
@@ -1608,6 +1609,7 @@ fn build_decision_sensor(
     chambre_optimal_stop_active: bool,
     return_expected_ms: Option<i64>,
     boiler_preheat_before_ms: i64,
+    now_ms: i64,
 ) -> SensorValue {
     let mut sensor = SensorValue::new("sensor.hestia_heating_decision", reason.as_str())
         .with_attribute("label", reason.label_fr())
@@ -1629,11 +1631,19 @@ fn build_decision_sensor(
         sensor = sensor.with_attribute("inertia_decision", inertia);
     }
     // `preheat_start` = `return_expected_ms - boiler_preheat_before_ms`,
-    // formatted as ISO-8601 Europe/Paris. Omitted when the return is
-    // unknown or the timestamp is unrepresentable.
-    if let Some(preheat_start_ms) =
-        return_expected_ms.and_then(|ret| ret.checked_sub(boiler_preheat_before_ms))
-    {
+    // formatted as ISO-8601 Europe/Paris. Emitted only while a return is
+    // actually expected: the house must be empty (`someone_home ==
+    // Some(false)`) and the return must not be past its post-return grace
+    // window (`now_ms <= ret_ms + PREHEAT_AFTER_MS`), so a stale date is
+    // never published while the house is present. Omitted when the return
+    // is unknown, expired, or the timestamp is unrepresentable.
+    let preheat_start_ms = match (presence.someone_home, return_expected_ms) {
+        (Some(false), Some(ret_ms)) if now_ms <= ret_ms.saturating_add(PREHEAT_AFTER_MS) => {
+            ret_ms.checked_sub(boiler_preheat_before_ms)
+        }
+        _ => None,
+    };
+    if let Some(preheat_start_ms) = preheat_start_ms {
         if let Ok(local) = crate::clock::paris_datetime(preheat_start_ms) {
             sensor = sensor.with_attribute("preheat_start", local.to_rfc3339());
         }
@@ -4601,7 +4611,8 @@ mod tests {
     }
 
     /// `preheat_start` is formatted as ISO-8601 Europe/Paris when
-    /// `return_expected_ms` is valid.
+    /// `return_expected_ms` is valid, the house is empty and the return is
+    /// not past its post-return grace window.
     #[test]
     fn decision_sensor_preheat_start_is_paris_iso8601() {
         let now = day_ms(); // 2026-01-15T12:00:00Z = 13:00 Paris (UTC+1)
@@ -4628,6 +4639,7 @@ mod tests {
             false,
             Some(return_ms),
             boiler_preheat_ms,
+            now,
         );
 
         let preheat_start = sensor
@@ -4641,6 +4653,75 @@ mod tests {
         assert_eq!(parsed.timestamp_millis(), expected_start_ms);
         // Winter Paris is UTC+1: the offset must be +01:00.
         assert!(preheat_start.ends_with("+01:00"), "got {preheat_start}");
+    }
+
+    /// `preheat_start` is omitted while the house is present, even with a
+    /// valid future return (the stale-date bug observed live).
+    #[test]
+    fn decision_sensor_omits_preheat_start_when_present() {
+        let now = day_ms();
+        let sensor = build_decision_sensor(
+            HeatingReason::Idle,
+            None,
+            super::Targets {
+                salon: Some(19.0),
+                bedroom: Some(17.0),
+            },
+            super::PresenceContext {
+                someone_home: Some(true),
+                forced: false,
+                forced_since_ms: None,
+                tier: Some(AbsenceTier::Present),
+            },
+            Some("none"),
+            false,
+            false,
+            Some(now + 2 * 60 * MIN_MS),
+            60 * MIN_MS,
+            now,
+        );
+        assert!(!sensor.attributes.contains_key("preheat_start"));
+    }
+
+    /// `preheat_start` is omitted once the return is past its post-return
+    /// grace window (`now_ms > ret_ms + PREHEAT_AFTER_MS`), still emitted at
+    /// the exact boundary (`<=`), and never emitted when the presence is
+    /// unknown.
+    #[test]
+    fn decision_sensor_omits_preheat_start_when_return_expired() {
+        let return_ms = day_ms() - 60 * MIN_MS;
+        let boiler_preheat_ms = 60 * MIN_MS;
+        let sensor_at = |someone_home: Option<bool>, now_ms: i64| {
+            build_decision_sensor(
+                HeatingReason::PreheatingReturn,
+                None,
+                super::Targets {
+                    salon: Some(19.0),
+                    bedroom: Some(17.0),
+                },
+                super::PresenceContext {
+                    someone_home,
+                    forced: false,
+                    forced_since_ms: None,
+                    tier: Some(AbsenceTier::PreheatingReturn),
+                },
+                Some("none"),
+                false,
+                false,
+                Some(return_ms),
+                boiler_preheat_ms,
+                now_ms,
+            )
+        };
+        // Expired: now > return + PREHEAT_AFTER_MS (2 h).
+        let expired = sensor_at(Some(false), return_ms + super::PREHEAT_AFTER_MS + 1);
+        assert!(!expired.attributes.contains_key("preheat_start"));
+        // Exact boundary: now == return + PREHEAT_AFTER_MS still emits.
+        let boundary = sensor_at(Some(false), return_ms + super::PREHEAT_AFTER_MS);
+        assert!(boundary.attributes.contains_key("preheat_start"));
+        // Unknown presence: never emits, whatever the return.
+        let unknown = sensor_at(None, return_ms);
+        assert!(!unknown.attributes.contains_key("preheat_start"));
     }
 
     /// `preheat_start` is omitted when `return_expected_ms` is `None`.
@@ -4664,6 +4745,7 @@ mod tests {
             false,
             None, // no return expected
             180 * MIN_MS,
+            day_ms(),
         );
         assert!(!sensor.attributes.contains_key("preheat_start"));
     }
@@ -4690,6 +4772,7 @@ mod tests {
             false,
             None,
             180 * MIN_MS,
+            day_ms(),
         );
         assert!(!sensor.attributes.contains_key("blocked_until_ms"));
         assert!(!sensor.attributes.contains_key("absence_tier"));
@@ -4726,6 +4809,7 @@ mod tests {
             false,
             None,
             180 * MIN_MS,
+            day_ms(),
         );
         assert!(!sensor.attributes.contains_key("salon_target"));
         assert!(!sensor.attributes.contains_key("bedroom_target"));
@@ -4753,6 +4837,7 @@ mod tests {
             false,
             None,
             180 * MIN_MS,
+            day_ms(),
         );
         assert_eq!(
             sensor
@@ -4792,6 +4877,7 @@ mod tests {
                 false,
                 None,
                 180 * MIN_MS,
+                day_ms(),
             );
             assert_eq!(
                 sensor

@@ -31,6 +31,18 @@ pub fn evaluate(
     let aeration = aeration::evaluate(snapshot, &mut next, now_ms);
     let telemetry =
         telemetry::evaluate_with_metrics(snapshot, &mut next, now_ms, config.corrected_metrics);
+    // UI thermal resets are consumed before the Lot 2 context is built so
+    // the same tick observes the clean state (the context reads the models
+    // for the adaptive preheat plan).
+    for event in events {
+        match event {
+            DomainEvent::ResetThermalSalon => next.thermal.reset_room(thermal::ThermalRoom::Salon),
+            DomainEvent::ResetThermalChambre => {
+                next.thermal.reset_room(thermal::ThermalRoom::Chambre)
+            }
+            _ => {}
+        }
+    }
     // Lot 2: pre-compute the coordinated thermal context (adaptive preheat
     // plan, models, simulation weather) before the heating pass consumes it.
     let thermal_context = thermal::build_context(snapshot, &next, now_ms, config);
@@ -723,5 +735,67 @@ mod tests {
         assert_eq!(diffs[0].ha_live_value, None);
         // No rust target: never diverged, whatever HA says.
         assert!(salon_shadow_diffs(None, 19.0).is_empty());
+    }
+
+    #[test]
+    fn lot5_reset_thermal_events_reset_the_targeted_room_only() {
+        use crate::domain::types::DomainEvent;
+
+        let now_ms = 1_700_000_000_000;
+        let snapshot = WorldSnapshot {
+            bedroom_temperature: SensorReading::Valid(20.0),
+            salon_temperature: SensorReading::Valid(19.0),
+            outside_temperature: SensorReading::Valid(5.0),
+            burner: SensorReading::Valid(false),
+            dhw_charging: SensorReading::Valid(false),
+            ..WorldSnapshot::default()
+        };
+        let mut state = learned_salon_state();
+        state.thermal.chambre.windows_ingested = 42;
+        // `last_alert_ms` survives the not-watching clear, so it is the
+        // observable marker of an untouched room across one engine tick.
+        state.thermal.no_effect.salon.last_alert_ms = Some(7);
+        state.thermal.no_effect.chambre.last_alert_ms = Some(8);
+
+        // Salon reset: the salon learner, watch and tracker are cleaned
+        // while the chambre is untouched.
+        let output = evaluate(
+            &snapshot,
+            &state,
+            now_ms,
+            &DomainConfig::default(),
+            &[DomainEvent::ResetThermalSalon],
+        );
+        assert_eq!(output.state.thermal.salon.windows_ingested, 0);
+        assert_eq!(output.state.thermal.salon.selected, None);
+        assert!(!output.state.thermal.salon.learned());
+        assert_eq!(output.state.thermal.no_effect.salon.since_ms, None);
+        assert_eq!(output.state.thermal.no_effect.salon.last_alert_ms, None);
+        assert_eq!(output.state.thermal.chambre.windows_ingested, 42);
+        assert_eq!(
+            output.state.thermal.no_effect.chambre.last_alert_ms,
+            Some(8)
+        );
+        // The reset is visible in the same tick's sensors: no solved salon
+        // model means no `h` attribute on the salon model sensor.
+        let salon_sensor = output
+            .sensors
+            .iter()
+            .find(|sensor| sensor.entity_id == "sensor.hestia_salon_thermal_model")
+            .expect("salon model sensor");
+        assert!(!salon_sensor.attributes.contains_key("h"));
+
+        // Chambre reset: symmetric, the learned salon survives.
+        let output = evaluate(
+            &snapshot,
+            &state,
+            now_ms,
+            &DomainConfig::default(),
+            &[DomainEvent::ResetThermalChambre],
+        );
+        assert_eq!(output.state.thermal.chambre.windows_ingested, 0);
+        assert_eq!(output.state.thermal.no_effect.chambre.last_alert_ms, None);
+        assert!(output.state.thermal.salon.learned());
+        assert_eq!(output.state.thermal.no_effect.salon.last_alert_ms, Some(7));
     }
 }

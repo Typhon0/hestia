@@ -36,14 +36,14 @@ exclude_re = [
   # production lines above 311 ever shift, these mutants reappear as missed
   # (fail-visible) instead of silently excluding unrelated mutants.
   'src/domain/heating\.rs:311:(13|24):',
-  # Lot 2 triage (heating.rs:1070, was 918 before Lot 3): `None if demands.frost => VICARE_FLOOR_C`
+  # Lot 2 triage (heating.rs:1071, was 1070 before Lot 5, was 918 before Lot 3): `None if demands.frost => VICARE_FLOOR_C`
   # with the guard mutated to `true` is unreachable. calculate_vicare_target
   # enters the any_demand branch only when a room demands heat, and with both
   # targets None a demand is possible only via frost (room_demand) or an
   # inertia start (which requires a salon target) — so demands.frost is always
   # true on that arm and the mutated guard never changes behavior.
   # Genuinely equivalent mutant; the guard->false sibling remains tested.
-  'src/domain/heating\.rs:1070:21: replace match guard demands\.frost with true',
+  'src/domain/heating\.rs:1071:21: replace match guard demands\.frost with true',
   # Lot 2 triage (trv.rs:111, was 92 before Lot 4): TrvDecision::empty() builds
   # exactly the derived Default (every field None/false/empty) — field-for-field
   # identical, so no test can observe a difference. Genuinely equivalent mutant.
@@ -53,27 +53,27 @@ exclude_re = [
   # is_away() true, which early-returns false before this match is ever
   # reached. Unreachable difference — genuinely equivalent mutant.
   'src/domain/trv\.rs:504:30: replace > with >= in is_returning_home',
-  # Lot 2 triage (trv.rs:1196, was 928 before Lot 4): the first `<` of
+  # Lot 2 triage (trv.rs:1199, was 1196 before Lot 5, was 928 before Lot 4): the first `<` of
   # `now_ms < last || elapsed < ANTICHATTER_MS` mutated to `<=`/`==` never
   # changes the outcome: at now == last the elapsed disjunct (0 < ANTICHATTER)
   # already blocks, and for now < last the saturating subtraction yields a
   # negative elapsed that is still < ANTICHATTER. Genuinely equivalent.
-  'src/domain/trv\.rs:1196:27: replace < with (<=|==) in make_target_command',
-  # Lot 2 triage (trv.rs:1252, was 984 before Lot 4): `now_ms < stored`
+  'src/domain/trv\.rs:1199:27: replace < with (<=|==) in make_target_command',
+  # Lot 2 triage (trv.rs:1255, was 1252 before Lot 5, was 984 before Lot 4): `now_ms < stored`
   # mutated to `<=` in track_since only differs at now == stored, where the
   # reset writes Some(now_ms) == Some(stored) — the identical value.
   # Genuinely equivalent.
-  'src/domain/trv\.rs:1252:32: replace < with <= in track_since',
-  # Lot 2 triage (trv.rs:1446, was 1178 before Lot 4): same masked-disjunct
+  'src/domain/trv\.rs:1255:32: replace < with <= in track_since',
+  # Lot 2 triage (trv.rs:1449, was 1446 before Lot 5, was 1178 before Lot 4): same masked-disjunct
   # structure as trv.rs:1196 for the external-value cooldown
   # (`now_ms < last_sync || elapsed < EXTERNAL_COOLDOWN_MS`). Genuinely
   # equivalent mutants.
-  'src/domain/trv\.rs:1446:19: replace < with (<=|==) in external_temperature_command',
-  # Lot 2 triage (trv.rs:1582, was 1314 before Lot 4): same masked-disjunct
+  'src/domain/trv\.rs:1449:19: replace < with (<=|==) in external_temperature_command',
+  # Lot 2 triage (trv.rs:1585, was 1582 before Lot 5, was 1314 before Lot 4): same masked-disjunct
   # structure for the calibration backward-clock guard (`now_ms < since ||
   # elapsed < CALIBRATION_DELAY_MS`). Genuinely equivalent mutants.
-  'src/domain/trv\.rs:1582:23: replace < with (<=|==) in calibration_alert',
-  # Lot 4 triage (trv.rs:1099): the last two disjuncts of the bypass chain
+  'src/domain/trv\.rs:1585:23: replace < with (<=|==) in calibration_alert',
+  # Lot 4 triage (trv.rs:1102, was 1099 before Lot 5): the last two disjuncts of the bypass chain
   # (`lock_update.force_write`, `exercise_update.force_write`) are redundant —
   # make_target_command recomputes `force_write` from the same two flags and
   # skips the whole gate block (observed-target trust, epsilon, anti-chatter)
@@ -83,7 +83,7 @@ exclude_re = [
   # `force_write` short-circuits the gate block — so no command, state or
   # sensor can observe a difference. Genuinely equivalent mutant.
   # Line-anchored on purpose.
-  'src/domain/trv\.rs:1099:9: replace \|\| with && in build_control',
+  'src/domain/trv\.rs:1102:9: replace \|\| with && in build_control',
   # Lot 2 triage (curve.rs:229): `error.abs() < MIN_SALON_ERROR_C` mutated to
   # `<=` only differs when |target - salon| == fl(0.8) exactly. The proposal
   # gate requires target >= 18.5, so salon = target ∓ fl(0.8) >= 17.7 > 16;
@@ -181,7 +181,7 @@ exclude_re = [
   # numeric_sensor publishes `unknown` — identical to the None arm.
   # Genuinely equivalent mutant.
   'src/domain/gas\.rs:1467:47: replace > with >= in compatibility_sensors',
-  # Lot 2 triage (thermal.rs:505): `theta[0] - theta[1] * t` mutated to `+`
+  # Lot 2 triage (thermal.rs:518, was 505 before Lot 5): `theta[0] - theta[1] * t` mutated to `+`
   # inside `CURVE_CHECK.iter().any(|t| ... <= 0.0)` never changes the
   # predicate: CURVE_CHECK is exactly symmetric ([-20.0, 20.0]), so negating
   # the sign of the c*t term only permutes the two check points —
@@ -191,24 +191,24 @@ exclude_re = [
   # at_minus_twenty (which kills the CURVE_CHECK minus-sign mutant line 75).
   # Line-anchored on purpose: if CURVE_CHECK ever becomes asymmetric, this
   # mutant reappears as missed instead of being silently excluded.
-  'src/domain/thermal\.rs:505:60: replace - with \+ in ThermalFit::solve',
-  # Lot 2 triage (thermal.rs:527): `variance > 0.0` mutated to `>=` in the
+  'src/domain/thermal\.rs:518:60: replace - with \+ in ThermalFit::solve',
+  # Lot 2 triage (thermal.rs:540, was 527 before Lot 5): `variance > 0.0` mutated to `>=` in the
   # t-statistic guard only differs at variance == ±0.0. Reaching that line
   # requires theta[3] > 0.0 (the line-512 guard drops s otherwise) and
   # a44 >= SUN_MIN > 0, which implies weight > 0; variance == 0 then means
   # sigma == 0, and the mutated guard evaluates `theta[3] < SUN_T_MIN *
   # sqrt(0) = 0`, which is false because theta[3] > 0 — same no-drop outcome.
   # NaN variance compares false under both operators. Genuinely equivalent.
-  'src/domain/thermal\.rs:527:29: replace > with >= in ThermalFit::solve',
-  # Lot 2 triage (thermal.rs:594): the pivot-search range `(col + 1)..4`
+  'src/domain/thermal\.rs:540:29: replace > with >= in ThermalFit::solve',
+  # Lot 2 triage (thermal.rs:607, was 594 before Lot 5): the pivot-search range `(col + 1)..4`
   # mutated to `(col * 1)..4` = `col..4` only adds row == col to the search,
   # whose comparison `m[col][col].abs() > m[pivot][col].abs()` with
   # pivot == col is always false (strict inequality: x > x is false, NaN > x
   # is false), so the selected pivot never changes. Verified bit-identical on
   # 3000 random matrices. The `+`->`-` sibling stays tested (usize underflow
   # at col == 0 panics). Genuinely equivalent mutant.
-  'src/domain/thermal\.rs:594:25: replace \+ with \* in gauss_solve',
-  # Lot 2 triage (thermal.rs:618): the back-substitution range `(col + 1)..4`
+  'src/domain/thermal\.rs:607:25: replace \+ with \* in gauss_solve',
+  # Lot 2 triage (thermal.rs:631, was 618 before Lot 5): the back-substitution range `(col + 1)..4`
   # mutated to `col..4` adds iteration k == col, which subtracts
   # m[col][col] * x[col] with x[col] still +0.0 (fresh [0.0; 4], reverse
   # order). Every caller passes ridge-augmented normal-equation matrices whose
@@ -217,5 +217,5 @@ exclude_re = [
   # Only a negative-diagonal matrix fed directly to gauss_solve could
   # distinguish, which no caller or test produces. Verified bit-identical on
   # 3000 random SPD matrices. Genuinely equivalent mutant.
-  'src/domain/thermal\.rs:618:23: replace \+ with \* in gauss_solve',
+  'src/domain/thermal\.rs:631:23: replace \+ with \* in gauss_solve',
 ]

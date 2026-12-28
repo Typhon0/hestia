@@ -186,9 +186,15 @@ Les règles métier chiffrées de chaque machine sont spécifiées dans
   (`EngineState.thermal`) est récursif/en ligne (sommes d'équations
   normales, pas de buffer de fenêtres) et persiste dans `kv_state`.
 - **CLI hors-ligne** : `hestiad report-thermal` lit `kv_state` en lecture
-  seule (modèles + trackers) ; `--replay` rejoue `temp_samples` +
+  seule (modèles + trackers + diagnostics `outdoor_spread`/`sun_seen`/
+  `no_effect`) ; `--replay` rejoue `temp_samples` +
   `binary_intervals` avec un proxy brûleur fusionné (≤ 8 min, hors ECS) —
   approximation hors-ligne labelisée, sans effet sur la base.
+  `hestiad reset-thermal <salon|chambre|all>` acquiert `InstanceLock`
+  (échec rapide si le démon tourne), recharge `engine_state`, applique
+  `ThermalState::reset_room` sur la ou les pièces ciblées, valide
+  (`validate_finite`) et ré-écrit `kv_state` — les événements UI
+  `reset_thermal_*` empruntent le **même** helper dans la boucle du démon.
 - **Purge quotidienne à 03:30 Europe/Paris** : `temp_samples` 7 j,
   `binary_intervals` 90 j, `action_log` 90 j, `shadow_diff_log` 30 j,
   `daily_energy` illimité.

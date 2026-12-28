@@ -182,6 +182,9 @@ pub struct DomainConfig {
     /// 12:00-20:00 Europe/Paris, at most once per 7 days, non-blocking
     /// `5 °C → 20 s → 25 °C → 60 s → normal target` sequence.
     pub trv_exercise_enabled: bool,
+    /// « Heating without effect » watch duration, hours
+    /// (`HESTIA_NO_EFFECT_HOURS`); `0` disables the watch.
+    pub no_effect_hours: u32,
 }
 
 impl Default for DomainConfig {
@@ -201,6 +204,7 @@ impl Default for DomainConfig {
             trv_force_external: false,
             trv_external_refresh_min: 30,
             trv_exercise_enabled: false,
+            no_effect_hours: 2,
         }
     }
 }

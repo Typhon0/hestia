@@ -16,7 +16,7 @@ pub use seed::{latch_first_charge_done_date, seed_from_ha};
 pub use shadow_report::{
     classify_shadow_episodes, report_shadow, DivergenceClass, ShadowEpisode, SHADOW_TRANSIENT_MS,
 };
-pub use thermal_report::report_thermal;
+pub use thermal_report::{report_thermal, reset_thermal, ThermalResetTarget};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -294,6 +294,13 @@ fn alert_domain(alert: &Alert) -> Option<ControlDomain> {
         Some(ControlDomain::Trv)
     } else if key.starts_with("curve_") {
         Some(ControlDomain::Curve)
+    } else if key == "thermal_no_effect_salon" {
+        // Exact keys: the `thermal_` prefix is deliberately unmapped (the
+        // thermal domain emits no regulation commands of its own), so the
+        // no-effect alerts route explicitly to their owning domain.
+        Some(ControlDomain::Heating)
+    } else if key == "thermal_no_effect_chambre" {
+        Some(ControlDomain::Trv)
     } else {
         None
     }
@@ -2567,6 +2574,8 @@ mod tests {
             ("trv_morning_reminder", Some(ControlDomain::Trv)),
             ("trv_sensor_fallback_internal", Some(ControlDomain::Trv)),
             ("curve_shift_drift", Some(ControlDomain::Curve)),
+            ("thermal_no_effect_salon", Some(ControlDomain::Heating)),
+            ("thermal_no_effect_chambre", Some(ControlDomain::Trv)),
             ("vicare_daily_quota_warning", None),
             ("some_future_unmapped_alert", None),
         ];
@@ -2625,6 +2634,38 @@ mod tests {
         assert!(!alert_is_shadow(&heating_alert, &all));
         assert!(!alert_is_shadow(&trv_alert, &all));
         assert!(alert_is_shadow(&unmapped, &all));
+    }
+
+    #[test]
+    fn lot_b_no_effect_alerts_route_to_their_owning_domain() {
+        let salon_alert = Alert::new(
+            "thermal_no_effect_salon",
+            crate::domain::types::Severity::Warning,
+            "t",
+            "m",
+        );
+        let chambre_alert = Alert::new(
+            "thermal_no_effect_chambre",
+            crate::domain::types::Severity::Warning,
+            "t",
+            "m",
+        );
+        // Domain off: shadow (mute on iPhone/Telegram, Discord [SHADOW]).
+        let none = BTreeSet::new();
+        assert!(alert_is_shadow(&salon_alert, &none));
+        assert!(alert_is_shadow(&chambre_alert, &none));
+        // Salon alert lives only when `heating` is enabled; the chambre
+        // alert only when `trv` is enabled — each domain gates its own key.
+        let heating_only = BTreeSet::from([ControlDomain::Heating]);
+        assert!(!alert_is_shadow(&salon_alert, &heating_only));
+        assert!(alert_is_shadow(&chambre_alert, &heating_only));
+        let trv_only = BTreeSet::from([ControlDomain::Trv]);
+        assert!(alert_is_shadow(&salon_alert, &trv_only));
+        assert!(!alert_is_shadow(&chambre_alert, &trv_only));
+        // Full cutover: both live.
+        let all = BTreeSet::from(ControlDomain::ALL);
+        assert!(!alert_is_shadow(&salon_alert, &all));
+        assert!(!alert_is_shadow(&chambre_alert, &all));
     }
 
     // --- Lot 1: thermal forecast + hydration -----------------------------------

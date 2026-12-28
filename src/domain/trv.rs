@@ -604,7 +604,10 @@ struct LockUpdate {
 fn explicit_rearm(events: &[DomainEvent]) -> bool {
     events.iter().any(|event| match event {
         DomainEvent::RearmTrvLock => true,
-        DomainEvent::EcsBoost1h | DomainEvent::EcsBoostCancel => false,
+        DomainEvent::EcsBoost1h
+        | DomainEvent::EcsBoostCancel
+        | DomainEvent::ResetThermalSalon
+        | DomainEvent::ResetThermalChambre => false,
     })
 }
 
