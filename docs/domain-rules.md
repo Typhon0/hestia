@@ -81,6 +81,19 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
     incrémenté uniquement si `boiler_t ≥ 32 °C`, pompe `on`, hors DHW,
     TRV ≥ **24 °C**, chambre et corps de chauffe froids
     (`< max(chb_t + 1,5 ; 18,0 °C)` — seuil corps froid **dynamique**) ;
+  - **garde « démarrage à froid »** (incident 28/12 — faux `trv_valve_locked`
+    à 09:39 sur une maison vide qui se réchauffait normalement, +5,3 °C en
+    3 h 30) : la forme d'anomalie est **supprimée** (`&& !bedroom_is_rising`
+    dans `anomaly_input`) tant que la chambre présente une hausse nette
+    **≥ 0,5 °C** sur les **30 dernières minutes** (`ANOMALY_MIN_RISE_C` /
+    `ANOMALY_RISE_WINDOW_MS`), ancrée sur l'échantillon `chambre` valide le
+    **plus ancien** de la fenêtre (un creux suivi d'un rebond vers la ligne
+    de base ne réarme pas la suspicion) ; échantillons non finis, futurs ou
+    plus vieux que la fenêtre ignorés (âge calculé par `checked_sub`) ;
+    **sans échantillon valide dans la fenêtre** (démarrage à froid du daemon,
+    historique vide), la garde est **inactive** (`false`) et le comportement
+    de sécurité d'avant est **inchangé** — une chambre stable ou qui refroidit
+    continue de verrouiller après 35 min effectives ;
   - une baisse transitoire `< 32 °C` **met en pause** le compteur **sans le
     réinitialiser** ; seul un retour `< 32 °C` **continu ≥ 10 min** (ou la
     fin de la demande de chauffe) le remet à zéro — immunité au clignotement

@@ -69,11 +69,15 @@ const LOW_VOLTAGE_MV: f64 = 2_350.0;
 const CALIBRATION_DELAY_MS: i64 = 15 * 60_000;
 const ALERT_REPEAT_MS: i64 = 24 * 60 * 60_000;
 
+const MINUTE_MS: i64 = 60_000;
+
 const ANOMALY_MIN_TRV_SET_C: f64 = 24.0;
 const ANOMALY_MIN_BOILER_C: f64 = 32.0;
 const ANOMALY_BEDROOM_MARGIN_C: f64 = 0.5;
 const ANOMALY_CURRENT_OFFSET_C: f64 = 1.5;
 const ANOMALY_CURRENT_FLOOR_C: f64 = 18.0;
+const ANOMALY_RISE_WINDOW_MS: i64 = 30 * MINUTE_MS;
+const ANOMALY_MIN_RISE_C: f64 = 0.5;
 const RECOVERY_HOT_MS: i64 = 15 * 60_000;
 const LOCK_HOT_MS: i64 = 35 * 60_000;
 const COLD_RESET_MS: i64 = 10 * 60_000;
@@ -320,7 +324,7 @@ fn evaluate_inner(
         is_returning_home(previous_zone_home, current_zone_home, state, snapshot, away);
     let target = finite_option(bedroom_target);
     let temperature = snapshot.bedroom_temperature.finite();
-    let anomaly = anomaly_input(snapshot, state, target, heating_active);
+    let anomaly = anomaly_input(snapshot, state, target, heating_active, now_ms);
     let lock_update = update_valve_lock(
         snapshot,
         state,
@@ -545,11 +549,40 @@ struct AnomalyInput {
     full: bool,
 }
 
+/// Cold-start guard (incident 28/12: false `trv_valve_locked` during an
+/// empty-house cold start): true when the bedroom shows a net rise of at
+/// least `ANOMALY_MIN_RISE_C` over the last `ANOMALY_RISE_WINDOW_MS`,
+/// anchored on the **earliest** valid `chambre` sample in the window, so a
+/// short dip-then-bounce back to baseline does not reset the suspicion.
+/// Non-finite, future-dated or too-old samples are ignored; with no valid
+/// sample in the window (cold boot, empty history) this returns `false`,
+/// preserving the existing safety behaviour.  The sensor key matches
+/// `aeration::KEY_BEDROOM` (kept local to avoid a cross-module dependency).
+fn bedroom_is_rising(state: &EngineState, current_bedroom: f64, now_ms: i64) -> bool {
+    let anchor = state
+        .temp_samples
+        .iter()
+        .filter(|sample| {
+            sample.sensor_key == "chambre"
+                && sample.temp_c.is_finite()
+                && sample.ts_ms <= now_ms
+                && now_ms
+                    .checked_sub(sample.ts_ms)
+                    .is_some_and(|age| age <= ANOMALY_RISE_WINDOW_MS)
+        })
+        .min_by_key(|sample| sample.ts_ms);
+    match anchor {
+        Some(sample) => current_bedroom - sample.temp_c >= ANOMALY_MIN_RISE_C,
+        None => false,
+    }
+}
+
 fn anomaly_input(
     snapshot: &WorldSnapshot,
     state: &EngineState,
     bedroom_target: Option<f64>,
     heating_active: Option<bool>,
+    now_ms: i64,
 ) -> AnomalyInput {
     let bedroom = snapshot.bedroom_temperature.finite();
     let trv_set = current_target(snapshot, state);
@@ -580,6 +613,7 @@ fn anomaly_input(
                 && set >= ANOMALY_MIN_TRV_SET_C
                 && bedroom < target - ANOMALY_BEDROOM_MARGIN_C
                 && current < (bedroom + ANOMALY_CURRENT_OFFSET_C).max(ANOMALY_CURRENT_FLOOR_C)
+                && !bedroom_is_rising(state, bedroom, now_ms)
         }
         _ => false,
     };
@@ -1734,7 +1768,7 @@ fn state_sensors(
 mod tests {
     use super::{
         evaluate, evaluate_with_config, evaluate_with_puits_normal, state_sensors, TrvDecision,
-        TrvSensorManagerState,
+        TrvSensorManagerState, MINUTE_MS,
     };
     use crate::domain::model::{DomainConfig, EngineState, WorldSnapshot};
     use crate::domain::types::{
@@ -1744,7 +1778,6 @@ mod tests {
     use chrono::TimeZone;
 
     const NOW: i64 = 1_700_000_000_000;
-    const MINUTE_MS: i64 = 60_000;
 
     fn valid<T>(value: T) -> SensorReading<T> {
         SensorReading::Valid(value)
@@ -4625,5 +4658,221 @@ mod tests {
             Some(Confirmation::TrvTarget(5.0))
         ));
         assert!(!command.frost_bypass);
+    }
+
+    // --- Cold-start guard (incident 28/12): bedroom_is_rising ----------------
+
+    use super::bedroom_is_rising;
+    use crate::domain::types::TempSample;
+
+    /// Plain UTC timestamp helper (the guard only reasons about elapsed
+    /// milliseconds, never about local time).
+    fn utc_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> i64 {
+        match chrono::Utc
+            .with_ymd_and_hms(year, month, day, hour, minute, 0)
+            .single()
+        {
+            Some(value) => value.timestamp_millis(),
+            None => panic!("test timestamp must exist"),
+        }
+    }
+
+    /// Builds a state whose `temp_samples` are exactly `samples`. Window and
+    /// threshold literals in these tests are deliberately independent of the
+    /// production constants (`30 * MINUTE_MS`, `0.5`) so that a mutated
+    /// constant cannot move the goalposts.
+    fn rising_state(samples: &[(&str, i64, f64)]) -> EngineState {
+        let mut state = EngineState::default();
+        for (key, ts_ms, temp_c) in samples {
+            state
+                .temp_samples
+                .push(TempSample::new(*key, *ts_ms, *temp_c));
+        }
+        state
+    }
+
+    /// Empty history (cold boot, unit tests without samples): no anchor, so
+    /// the guard is inactive and the pre-guard safety behaviour is preserved.
+    #[test]
+    fn bedroom_is_rising_empty_history_is_false() {
+        let state = EngineState::default();
+        assert!(!bedroom_is_rising(&state, 20.0, NOW));
+    }
+
+    /// Window edge: a sample exactly 30 min old is still inside the window
+    /// (`age <= ANOMALY_RISE_WINDOW_MS`); one 1 ms older is outside.
+    #[test]
+    fn bedroom_is_rising_window_edge_is_inclusive() {
+        let at_edge = rising_state(&[("chambre", NOW - 30 * MINUTE_MS, 13.5)]);
+        assert!(bedroom_is_rising(&at_edge, 14.0, NOW));
+        let one_ms_too_old = rising_state(&[("chambre", NOW - 30 * MINUTE_MS - 1, 13.5)]);
+        assert!(!bedroom_is_rising(&one_ms_too_old, 14.0, NOW));
+        let recent = rising_state(&[("chambre", NOW - 5 * MINUTE_MS, 13.5)]);
+        assert!(bedroom_is_rising(&recent, 14.0, NOW));
+    }
+
+    /// Future-dated samples (backward clock step) are ignored; a sample at
+    /// exactly `now_ms` is valid.
+    #[test]
+    fn bedroom_is_rising_future_samples_are_ignored() {
+        let future = rising_state(&[("chambre", NOW + 1, 13.5)]);
+        assert!(!bedroom_is_rising(&future, 14.0, NOW));
+        let at_now = rising_state(&[("chambre", NOW, 13.5)]);
+        assert!(bedroom_is_rising(&at_now, 14.0, NOW));
+    }
+
+    /// Non-finite sample temperatures are ignored, even when they would be
+    /// the earliest anchor in the window.
+    #[test]
+    fn bedroom_is_rising_non_finite_samples_are_ignored() {
+        let nan_only = rising_state(&[("chambre", NOW - 5 * MINUTE_MS, f64::NAN)]);
+        assert!(!bedroom_is_rising(&nan_only, 14.0, NOW));
+        let nan_earliest = rising_state(&[
+            ("chambre", NOW - 20 * MINUTE_MS, f64::NAN),
+            ("chambre", NOW - 5 * MINUTE_MS, 13.5),
+        ]);
+        assert!(bedroom_is_rising(&nan_earliest, 14.0, NOW));
+    }
+
+    /// Only `chambre` samples anchor the bedroom rise; other sensor keys are
+    /// ignored even when they are earlier.
+    #[test]
+    fn bedroom_is_rising_ignores_other_sensor_keys() {
+        let wrong_key = rising_state(&[("salon", NOW - 5 * MINUTE_MS, 13.5)]);
+        assert!(!bedroom_is_rising(&wrong_key, 14.0, NOW));
+        let wrong_key_earlier = rising_state(&[
+            ("salon", NOW - 20 * MINUTE_MS, 20.0),
+            ("chambre", NOW - 5 * MINUTE_MS, 13.5),
+        ]);
+        assert!(bedroom_is_rising(&wrong_key_earlier, 14.0, NOW));
+    }
+
+    /// Threshold boundary: exactly +0.5 °C counts (`>=`), +0.49 °C does not;
+    /// a flat or cooling room never counts.
+    #[test]
+    fn bedroom_is_rising_threshold_boundary() {
+        let state = rising_state(&[("chambre", NOW - 5 * MINUTE_MS, 13.5)]);
+        // 14.0 - 13.5 == 0.5 exactly (both values exactly representable).
+        assert!(bedroom_is_rising(&state, 14.0, NOW));
+        assert!(!bedroom_is_rising(&state, 13.99, NOW));
+        assert!(bedroom_is_rising(&state, 14.25, NOW));
+        assert!(!bedroom_is_rising(&state, 13.5, NOW));
+        assert!(!bedroom_is_rising(&state, 13.4, NOW));
+    }
+
+    /// The anchor is the EARLIEST valid sample, not the minimum temperature:
+    /// a dip-then-bounce back to baseline must not read as a rise.
+    #[test]
+    fn bedroom_is_rising_dip_then_bounce_is_false() {
+        let state = rising_state(&[
+            ("chambre", NOW - 20 * MINUTE_MS, 16.0),
+            ("chambre", NOW - 10 * MINUTE_MS, 15.4),
+            ("chambre", NOW - 5 * MINUTE_MS, 15.9),
+        ]);
+        // Earliest anchor 16.0 => 15.9 - 16.0 = -0.1. A minimum-temperature
+        // anchor (15.4) would wrongly report +0.5.
+        assert!(!bedroom_is_rising(&state, 15.9, NOW));
+    }
+
+    /// Earliest-sample selection, both directions: the earliest sample in the
+    /// window wins over later ones, whatever their temperatures.
+    #[test]
+    fn bedroom_is_rising_uses_the_earliest_sample_in_the_window() {
+        let earlier_low = rising_state(&[
+            ("chambre", NOW - 20 * MINUTE_MS, 13.5),
+            ("chambre", NOW - 5 * MINUTE_MS, 14.5),
+        ]);
+        assert!(bedroom_is_rising(&earlier_low, 14.0, NOW));
+        let earlier_high = rising_state(&[
+            ("chambre", NOW - 20 * MINUTE_MS, 14.5),
+            ("chambre", NOW - 5 * MINUTE_MS, 13.5),
+        ]);
+        assert!(!bedroom_is_rising(&earlier_high, 14.0, NOW));
+    }
+
+    /// Extreme timestamps (backward clock step, i64 extremes) never panic and
+    /// never anchor: the age computation uses `checked_sub`.
+    #[test]
+    fn bedroom_is_rising_extreme_timestamps_are_safe() {
+        let far_past = rising_state(&[("chambre", i64::MIN, 13.5)]);
+        assert!(!bedroom_is_rising(&far_past, 14.0, NOW));
+        let far_future = rising_state(&[("chambre", i64::MAX, 13.5)]);
+        assert!(!bedroom_is_rising(&far_future, 14.0, NOW));
+    }
+
+    /// Dec 28 incident replay: empty-house cold start, bedroom
+    /// 13.6 → 14.0 → 15.0 → 15.8 °C across 09:00–09:45 UTC (still rising at
+    /// 10:00), boiler ≥ 32 °C, pump on, TRV set 25 °C, TRV internal sensor
+    /// below the 18 °C floor the whole time. Every other anomaly-shape
+    /// condition holds at every tick, so without the cold-start guard the
+    /// shape would accumulate hot time and falsely lock the valve (the
+    /// incident fired at 09:39). With the guard the ≥ 0.5 °C net rise over
+    /// the last 30 min suppresses the shape: the state stays `Normal` at
+    /// every tick and the radiator is never cut to 5 °C.
+    #[test]
+    fn cold_start_rising_bedroom_never_locks_the_valve() {
+        let t0900 = utc_ms(2026, 12, 28, 9, 0);
+        let mut state = EngineState::default();
+        // Overnight pre-history (the daemon samples every cycle): the
+        // cold-soaked house was still near 13 °C before the heating picked up.
+        state.record_temp_sample(TempSample::new("chambre", t0900 - 30 * MINUTE_MS, 13.0));
+        state.record_temp_sample(TempSample::new("chambre", t0900 - 15 * MINUTE_MS, 13.3));
+
+        // (time, bedroom °C, TRV internal °C) — boiler hot (40 °C) throughout.
+        let ticks = [
+            (t0900, 13.6, 13.6),
+            (t0900 + 15 * MINUTE_MS, 14.0, 14.2),
+            (t0900 + 30 * MINUTE_MS, 15.0, 15.0),
+            (t0900 + 45 * MINUTE_MS, 15.8, 15.6),
+            (t0900 + 60 * MINUTE_MS, 16.1, 16.0),
+        ];
+        for (now_ms, bedroom, trv_current) in ticks {
+            let mut snap = anomaly_snapshot();
+            snap.bedroom_temperature = valid(bedroom);
+            snap.trv_current_temperature = valid(trv_current);
+            state.record_temp_sample(TempSample::new("chambre", now_ms, bedroom));
+            let decision = evaluate_anomaly(&snap, &mut state, now_ms, &[]);
+            assert!(
+                matches!(state.valve_lock, ValveLockState::Normal),
+                "rising cold start must stay Normal at {now_ms}, got {:?}",
+                state.valve_lock
+            );
+            assert!(!decision.anomaly_active);
+            assert!(!has_alert(&decision, "trv_valve_locked"));
+            assert!(
+                !has_target(&decision, 5.0),
+                "radiator must never be cut to 5 °C at {now_ms}"
+            );
+        }
+    }
+
+    /// Control replay: a flat-then-cooling bedroom (13.6 → 13.4 °C) shows no
+    /// rise, so the guard stays inactive and the valve still locks after 35
+    /// minutes of effective hot-boiler anomaly — the guard must not neuter
+    /// the safety.
+    #[test]
+    fn flat_or_cooling_bedroom_still_locks_after_35_minutes() {
+        let t0900 = utc_ms(2026, 12, 28, 9, 0);
+        let mut state = EngineState::default();
+        let mut lock_decision = None;
+        for step in 0..24_i64 {
+            let now_ms = t0900 + step * 5 * MINUTE_MS;
+            let bedroom = if step < 6 { 13.6 } else { 13.4 };
+            let mut snap = anomaly_snapshot();
+            snap.bedroom_temperature = valid(bedroom);
+            snap.trv_current_temperature = valid(13.8);
+            state.record_temp_sample(TempSample::new("chambre", now_ms, bedroom));
+            let decision = evaluate_anomaly(&snap, &mut state, now_ms, &[]);
+            if has_alert(&decision, "trv_valve_locked") {
+                lock_decision = Some(decision);
+                break;
+            }
+        }
+        let decision = lock_decision.expect("a flat/cooling room must still lock");
+        assert!(matches!(state.valve_lock, ValveLockState::Locked { .. }));
+        assert!(has_target(&decision, 5.0), "the lock cuts demand to 5 °C");
+        assert!(decision.alerts.iter().any(|alert| {
+            alert.key == "trv_valve_locked" && alert.severity == Severity::Critical
+        }));
     }
 }

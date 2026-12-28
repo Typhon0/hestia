@@ -44,36 +44,43 @@ exclude_re = [
   # true on that arm and the mutated guard never changes behavior.
   # Genuinely equivalent mutant; the guard->false sibling remains tested.
   'src/domain/heating\.rs:1071:21: replace match guard demands\.frost with true',
-  # Lot 2 triage (trv.rs:111, was 92 before Lot 4): TrvDecision::empty() builds
+  # Lot 2 triage (trv.rs:115, was 111 before the 28/12 cold-start guard, was
+  # 92 before Lot 4): TrvDecision::empty() builds
   # exactly the derived Default (every field None/false/empty) — field-for-field
   # identical, so no test can observe a difference. Genuinely equivalent mutant.
-  'src/domain/trv\.rs:111:9: replace TrvDecision::empty',
-  # Lot 2 triage (trv.rs:504, was 426 before Lot 4): `Some(count) => count > 0`
+  'src/domain/trv\.rs:115:9: replace TrvDecision::empty',
+  # Lot 2 triage (trv.rs:508, was 504 before the 28/12 cold-start guard, was
+  # 426 before Lot 4): `Some(count) => count > 0`
   # mutated to `>=` only differs at count == 0, but zone_home == Some(0) forces
   # is_away() true, which early-returns false before this match is ever
   # reached. Unreachable difference — genuinely equivalent mutant.
-  'src/domain/trv\.rs:504:30: replace > with >= in is_returning_home',
-  # Lot 2 triage (trv.rs:1199, was 1196 before Lot 5, was 928 before Lot 4): the first `<` of
+  'src/domain/trv\.rs:508:30: replace > with >= in is_returning_home',
+  # Lot 2 triage (trv.rs:1233, was 1199 before the 28/12 cold-start guard, was
+  # 1196 before Lot 5, was 928 before Lot 4): the first `<` of
   # `now_ms < last || elapsed < ANTICHATTER_MS` mutated to `<=`/`==` never
   # changes the outcome: at now == last the elapsed disjunct (0 < ANTICHATTER)
   # already blocks, and for now < last the saturating subtraction yields a
   # negative elapsed that is still < ANTICHATTER. Genuinely equivalent.
-  'src/domain/trv\.rs:1199:27: replace < with (<=|==) in make_target_command',
-  # Lot 2 triage (trv.rs:1255, was 1252 before Lot 5, was 984 before Lot 4): `now_ms < stored`
+  'src/domain/trv\.rs:1233:27: replace < with (<=|==) in make_target_command',
+  # Lot 2 triage (trv.rs:1289, was 1255 before the 28/12 cold-start guard, was
+  # 1252 before Lot 5, was 984 before Lot 4): `now_ms < stored`
   # mutated to `<=` in track_since only differs at now == stored, where the
   # reset writes Some(now_ms) == Some(stored) — the identical value.
   # Genuinely equivalent.
-  'src/domain/trv\.rs:1255:32: replace < with <= in track_since',
-  # Lot 2 triage (trv.rs:1449, was 1446 before Lot 5, was 1178 before Lot 4): same masked-disjunct
-  # structure as trv.rs:1196 for the external-value cooldown
+  'src/domain/trv\.rs:1289:32: replace < with <= in track_since',
+  # Lot 2 triage (trv.rs:1483, was 1449 before the 28/12 cold-start guard, was
+  # 1446 before Lot 5, was 1178 before Lot 4): same masked-disjunct
+  # structure as trv.rs:1233 for the external-value cooldown
   # (`now_ms < last_sync || elapsed < EXTERNAL_COOLDOWN_MS`). Genuinely
   # equivalent mutants.
-  'src/domain/trv\.rs:1449:19: replace < with (<=|==) in external_temperature_command',
-  # Lot 2 triage (trv.rs:1585, was 1582 before Lot 5, was 1314 before Lot 4): same masked-disjunct
+  'src/domain/trv\.rs:1483:19: replace < with (<=|==) in external_temperature_command',
+  # Lot 2 triage (trv.rs:1619, was 1585 before the 28/12 cold-start guard, was
+  # 1582 before Lot 5, was 1314 before Lot 4): same masked-disjunct
   # structure for the calibration backward-clock guard (`now_ms < since ||
   # elapsed < CALIBRATION_DELAY_MS`). Genuinely equivalent mutants.
-  'src/domain/trv\.rs:1585:23: replace < with (<=|==) in calibration_alert',
-  # Lot 4 triage (trv.rs:1102, was 1099 before Lot 5): the last two disjuncts of the bypass chain
+  'src/domain/trv\.rs:1619:23: replace < with (<=|==) in calibration_alert',
+  # Lot 4 triage (trv.rs:1136, was 1102 before the 28/12 cold-start guard, was
+  # 1099 before Lot 5): the last two disjuncts of the bypass chain
   # (`lock_update.force_write`, `exercise_update.force_write`) are redundant —
   # make_target_command recomputes `force_write` from the same two flags and
   # skips the whole gate block (observed-target trust, epsilon, anti-chatter)
@@ -83,7 +90,7 @@ exclude_re = [
   # `force_write` short-circuits the gate block — so no command, state or
   # sensor can observe a difference. Genuinely equivalent mutant.
   # Line-anchored on purpose.
-  'src/domain/trv\.rs:1102:9: replace \|\| with && in build_control',
+  'src/domain/trv\.rs:1136:9: replace \|\| with && in build_control',
   # Lot 2 triage (curve.rs:229): `error.abs() < MIN_SALON_ERROR_C` mutated to
   # `<=` only differs when |target - salon| == fl(0.8) exactly. The proposal
   # gate requires target >= 18.5, so salon = target ∓ fl(0.8) >= 17.7 > 16;
