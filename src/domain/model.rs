@@ -327,6 +327,17 @@ pub struct EngineState {
     pub binary_intervals: Vec<BinaryInterval>,
     pub last_burner: Option<bool>,
     pub last_dhw_charging: Option<bool>,
+    /// Last timestamp at which the burner level was observed `Valid`. Drives
+    /// the outage-safe gap close in `telemetry::track_level`: a blind gap
+    /// longer than `OBSERVATION_GAP_CLOSE_MS` closes any open interval at
+    /// this timestamp instead of accruing phantom runtime. Integers only, so
+    /// `validate_finite` needs no change; legacy payloads without this key
+    /// deserialize to `None` (zero SQLite migration).
+    #[serde(default)]
+    pub last_burner_valid_ts_ms: Option<i64>,
+    /// Same as `last_burner_valid_ts_ms` for the DHW charging level.
+    #[serde(default)]
+    pub last_dhw_valid_ts_ms: Option<i64>,
     pub short_cycle_since_ms: Option<i64>,
     pub last_short_cycle_alert_ms: Option<i64>,
 
@@ -406,6 +417,8 @@ impl Default for EngineState {
             binary_intervals: Vec::new(),
             last_burner: None,
             last_dhw_charging: None,
+            last_burner_valid_ts_ms: None,
+            last_dhw_valid_ts_ms: None,
             short_cycle_since_ms: None,
             last_short_cycle_alert_ms: None,
             last_dju: None,
@@ -732,6 +745,26 @@ mod tests {
             restored.trv_puits_emergency_since_ms,
             Some(1_700_000_000_000)
         );
+    }
+
+    #[test]
+    fn legacy_engine_state_json_without_valid_ts_defaults_to_none() {
+        // A pre-outage-safety payload has no `last_*_valid_ts_ms` keys: the
+        // fields default to `None` instead of failing the whole `kv_state`
+        // load (zero SQLite migration).
+        let legacy = r#"{"salon_demand": true, "binary_intervals": [], "last_burner": true}"#;
+        let state: EngineState = serde_json::from_str(legacy).expect("legacy JSON must load");
+        assert_eq!(state.last_burner, Some(true));
+        assert_eq!(state.last_burner_valid_ts_ms, None);
+        assert_eq!(state.last_dhw_valid_ts_ms, None);
+        // Roundtrip preserves populated values.
+        let mut state = EngineState::default();
+        state.last_burner_valid_ts_ms = Some(1_700_000_000_000);
+        state.last_dhw_valid_ts_ms = Some(1_700_000_060_000);
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: EngineState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.last_burner_valid_ts_ms, Some(1_700_000_000_000));
+        assert_eq!(restored.last_dhw_valid_ts_ms, Some(1_700_000_060_000));
     }
 
     #[test]

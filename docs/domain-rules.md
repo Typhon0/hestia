@@ -319,6 +319,26 @@ Machine à états : `Off (10 °C)`, `EveningCharge (50 °C)`,
   `dhw_charging` reste `on` après l'arrêt brûleur ; découpage par **jour
   local Europe/Paris** (fin définitive de la désynchro des `history_stats` à
   minuit). Intervalles ouverts persistés (survivant au reboot).
+- **Fermeture sur trou aveugle** (`OBSERVATION_GAP_CLOSE_MS` = **10 min**) :
+  dès qu'aucun niveau `Valid` n'a été observé depuis **> 10 min** (coupure de
+  courant, daemon arrêté, ViCare `unavailable`), tout intervalle ouvert
+  `burner` / `dhw_charging` est fermé à la **dernière observation valide**
+  (`last_*_valid_ts_ms`, jamais au temps de reprise) et le niveau repasse à
+  `None` ; la lecture courante est ensuite traitée normalement (adoptée sans
+  démarrer d'intervalle fantôme ni de durée rétroactive). Un vrai cycle long
+  (lectures `Valid` au moins toutes les minutes) n'est **jamais** coupé ; un
+  redémarrage court (< 10 min, borne exacte exclue) conserve la continuité.
+  Horloge arrière : ni fermeture ni écrasement de `last_*_valid_ts_ms`.
+  La ligne SQLite est fermée au **même timestamp exact** par
+  `sync_interval_store` (y compris quand la lecture courante est invalide).
+- **Réparation automatique au démarrage** (`OUTAGE_REPAIR_MIN_DURATION_MS` =
+  **60 min**) : au boot, tout intervalle retained (aujourd'hui/hier Paris)
+  de **> 60 min** contenant un trou **> 10 min** dans l'union des
+  `temp_samples` (`salon` + `chambre` + `outside`) est tronqué au dernier
+  sample avant le trou, **en mémoire et dans SQLite**, puis persisté
+  immédiatement. Idempotent (2ᵉ run = no-op strict) ; un cycle continu avec
+  samples réguliers n'est jamais touché. Corrige rétroactivement le
+  `daily_energy` du jour concerné dès la première évaluation.
 - **Moyenne extérieure 24 h pondérée par le temps** (fonction en escalier
   ancrée à `now − 24 h`), persistée.
 - **DJU résiliente** : conserve la **dernière moyenne 24 h valide** (jamais

@@ -428,12 +428,15 @@ impl SqliteStore {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Close an open interval by id. Returns `false` when the interval was
-    /// already closed or does not exist. Fails the CHECK constraint when
-    /// `ended_at_ms` precedes the start.
+    /// Close an open interval by id, or truncate an existing end to an earlier
+    /// timestamp (boot auto-repair of outage-corrupted rows). Returns `false`
+    /// when the interval does not exist or already ends at or before
+    /// `ended_at_ms`. Fails the CHECK constraint when `ended_at_ms` precedes
+    /// the start.
     pub fn interval_close(&self, id: i64, ended_at_ms: i64) -> Result<bool, StoreError> {
         let updated = self.conn.execute(
-            "UPDATE binary_intervals SET ended_at_ms = ?2 WHERE id = ?1 AND ended_at_ms IS NULL",
+            "UPDATE binary_intervals SET ended_at_ms = ?2 \
+             WHERE id = ?1 AND (ended_at_ms IS NULL OR ended_at_ms > ?2)",
             params![id, ended_at_ms],
         )?;
         Ok(updated > 0)

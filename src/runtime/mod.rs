@@ -33,6 +33,7 @@ use crate::clock::{next_local_occurrence, paris_date, paris_datetime, Clock, Sys
 use crate::config::Config;
 use crate::domain::engine::{self, EngineOutput};
 use crate::domain::model::{EngineState, WorldSnapshot};
+use crate::domain::telemetry;
 use crate::domain::types::{
     Alert, ControlDomain, DomainEvent, HourlyForecastPoint, IntervalKind, SensorValue,
     ValveLockState,
@@ -398,6 +399,10 @@ impl Daemon {
         // previous vs next inside one evaluation, so hydrating here emits no
         // spurious rewrites on the first tick.
         hydrate_temp_samples(&store, &mut state, now).await?;
+        // Boot auto-repair: truncate outage-corrupted binary intervals (in
+        // memory and in SQLite) before the first evaluation recomputes the
+        // daily energy from them.
+        repair_outage_intervals(&store, &mut state, now).await?;
         let (forecast_tx, forecast_rx) = mpsc::channel(1);
         Ok(Self {
             config,
@@ -970,6 +975,111 @@ impl Daemon {
     }
 }
 
+/// Boot auto-repair of outage-corrupted binary intervals.
+///
+/// A power cut or a sustained telemetry outage can leave a `burner` /
+/// `dhw_charging` interval spanning a blind gap (the Dec 29 2026 cut left
+/// `15:02:14 → 21:38:45`, inflating the day by ~57 kWh). For every retained
+/// interval (overlapping today/yesterday Paris) longer than
+/// [`telemetry::OUTAGE_REPAIR_MIN_DURATION_MS`], the union of `temp_samples`
+/// timestamps of the continuously-recorded sensors proves whether telemetry
+/// stayed alive: a gap `> `[`telemetry::OBSERVATION_GAP_CLOSE_MS`] truncates
+/// the interval (in memory and in SQLite) at the last sample before the gap.
+///
+/// Idempotent: truncation always cuts at the first gap, leaving a continuous
+/// prefix, so a second run finds nothing to repair. A real continuous long
+/// winter cycle keeps samples at least every minute and is never touched.
+async fn repair_outage_intervals(
+    store: &StoreActor,
+    state: &mut EngineState,
+    now_ms: i64,
+) -> Result<usize> {
+    let Some(cutoff) = telemetry::retention_cutoff_ms(now_ms) else {
+        return Ok(0);
+    };
+    let candidates: Vec<(usize, IntervalKind, i64, i64)> = state
+        .binary_intervals
+        .iter()
+        .enumerate()
+        .filter_map(|(index, interval)| {
+            let effective_end = interval.ended_at_ms.unwrap_or(now_ms);
+            (effective_end > cutoff
+                && effective_end.saturating_sub(interval.started_at_ms)
+                    > telemetry::OUTAGE_REPAIR_MIN_DURATION_MS)
+                .then_some((index, interval.kind, interval.started_at_ms, effective_end))
+        })
+        .collect();
+    let mut repaired = 0;
+    for (index, kind, started_at_ms, effective_end) in candidates {
+        // Liveness proof: the union of the three continuously-recorded
+        // sensors, so one sensor dropping briefly while the boiler/HA stayed
+        // alive cannot fabricate a gap. `temp_between` is half-open, hence
+        // `effective_end + 1` to include a sample exactly at the end.
+        let mut sample_ts_ms: Vec<i64> = Vec::new();
+        for key in ["salon", "chambre", "outside"] {
+            let samples = store
+                .temp_between(key, started_at_ms, effective_end.saturating_add(1))
+                .await
+                .with_context(|| format!("load temp_samples for {key}"))?;
+            sample_ts_ms.extend(samples.iter().map(|sample| sample.ts_ms));
+        }
+        sample_ts_ms.sort_unstable();
+        sample_ts_ms.dedup();
+        let Some(new_end_ms) =
+            telemetry::gap_truncated_end(started_at_ms, effective_end, &sample_ts_ms)
+        else {
+            continue;
+        };
+        let was_open = state.binary_intervals[index].ended_at_ms.is_none();
+        state.binary_intervals[index].ended_at_ms = Some(new_end_ms);
+        if was_open {
+            // The interval was still open: the tracked level and its
+            // last-valid timestamp referred to the corrupted span.
+            match kind {
+                IntervalKind::Burner => {
+                    state.last_burner = None;
+                    state.last_burner_valid_ts_ms = None;
+                }
+                IntervalKind::DhwCharging => {
+                    state.last_dhw_charging = None;
+                    state.last_dhw_valid_ts_ms = None;
+                }
+            }
+        }
+        // Matching SQLite row: `intervals_between` is half-open
+        // `[start_ms, end_ms)`, so query `[started, started + 1)` and filter
+        // on the exact start timestamp.
+        let rows = store
+            .intervals_between(Some(kind), started_at_ms, started_at_ms.saturating_add(1))
+            .await
+            .context("load matching binary interval row")?;
+        for row in rows
+            .iter()
+            .filter(|row| row.kind == kind && row.started_at_ms == started_at_ms)
+        {
+            store
+                .interval_close(row.id, new_end_ms)
+                .await
+                .context("repair binary interval row")?;
+        }
+        repaired += 1;
+        tracing::info!(
+            kind = ?kind,
+            started_at_ms,
+            old_end_ms = effective_end,
+            new_end_ms,
+            removed_min = (effective_end - new_end_ms) as f64 / 60_000.0,
+            "repaired outage-corrupted binary interval"
+        );
+    }
+    if repaired > 0 {
+        // Persist immediately so the repair survives even an immediate
+        // shutdown before the first regular evaluation.
+        persist_state(store, state, now_ms).await?;
+    }
+    Ok(repaired)
+}
+
 async fn sync_interval_store(
     store: &StoreActor,
     state: &EngineState,
@@ -981,6 +1091,19 @@ async fn sync_interval_store(
         .open_interval(kind)
         .await
         .context("open interval read")?;
+    // The in-memory geometry is authoritative for the exact closing
+    // timestamp: an outage gap-close or a boot repair may have ended the
+    // matching interval earlier than now_ms.
+    let closed_end = open.as_ref().and_then(|open| {
+        state
+            .binary_intervals
+            .iter()
+            .rev()
+            .find(|interval| {
+                interval.kind == open.kind && interval.started_at_ms == open.started_at_ms
+            })
+            .and_then(|interval| interval.ended_at_ms)
+    });
     match (current, open) {
         (Some(true), None) => {
             let started_at_ms = state
@@ -996,13 +1119,25 @@ async fn sync_interval_store(
                     .context("start binary interval")?;
             }
         }
-        (Some(false), Some(_)) => {
+        (Some(false), Some(open)) => {
             store
-                .interval_close_open(kind, now_ms)
+                .interval_close(open.id, closed_end.unwrap_or(now_ms))
                 .await
                 .context("close binary interval")?;
         }
-        (Some(true), Some(_)) | (Some(false), None) | (None, _) => {}
+        (None, Some(open)) => {
+            // A brief invalid blip (< OBSERVATION_GAP_CLOSE_MS) leaves the
+            // interval open in memory: keep the SQLite row open too. Only a
+            // confirmed in-memory close may close the row, at the exact
+            // in-memory timestamp.
+            if let Some(ended_at_ms) = closed_end {
+                store
+                    .interval_close(open.id, ended_at_ms)
+                    .await
+                    .context("close binary interval")?;
+            }
+        }
+        (Some(true), Some(_)) | (Some(false), None) | (None, None) => {}
     }
     Ok(())
 }
@@ -2087,6 +2222,165 @@ mod tests {
         let rows = store.intervals_between(None, 0, 2_000).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].started_at_ms, 500);
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repair_outage_intervals_truncates_dec29_in_state_and_sqlite_idempotently() {
+        let store = StoreActor::open(":memory:").unwrap();
+        let start = paris_ms("2026-12-29", "15:02:14");
+        let last_valid = paris_ms("2026-12-29", "15:04:54");
+        let old_end = paris_ms("2026-12-29", "21:38:45");
+        let now = paris_ms("2026-12-30", "12:00:00");
+
+        // Corrupted closed interval in memory and in SQLite: the Dec 29 row
+        // was closed at 21:38:45 when Valid(false) finally arrived.
+        let mut corrupted = BinaryInterval::new(IntervalKind::Burner, start);
+        corrupted.end(old_end);
+        let mut state = EngineState::default();
+        state.binary_intervals.push(corrupted.clone());
+        store.interval_insert(corrupted, "test").await.unwrap();
+
+        // Liveness samples: continuous up to 15:04:54, then 21:34:01.
+        for ts in [start, start + 60_000, last_valid] {
+            store
+                .temp_insert(TempSample::new("salon", ts, 19.0))
+                .await
+                .unwrap();
+        }
+        store
+            .temp_insert(TempSample::new(
+                "salon",
+                paris_ms("2026-12-29", "21:34:01"),
+                19.0,
+            ))
+            .await
+            .unwrap();
+
+        let repaired = repair_outage_intervals(&store, &mut state, now)
+            .await
+            .unwrap();
+        assert_eq!(repaired, 1);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(last_valid));
+
+        let rows = store
+            .intervals_between(Some(IntervalKind::Burner), start, start + 1)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ended_at_ms, Some(last_valid));
+
+        // The repaired state was persisted immediately.
+        assert!(store.kv_get(ENGINE_STATE_KEY).await.unwrap().is_some());
+
+        // Strictly idempotent: a second run is a no-op.
+        let repaired = repair_outage_intervals(&store, &mut state, now)
+            .await
+            .unwrap();
+        assert_eq!(repaired, 0);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(last_valid));
+        let rows = store
+            .intervals_between(Some(IntervalKind::Burner), start, start + 1)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].ended_at_ms, Some(last_valid));
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repair_outage_intervals_keeps_continuous_ninety_minute_cycle() {
+        let store = StoreActor::open(":memory:").unwrap();
+        let start = paris_ms("2026-12-30", "10:00:00");
+        let end = paris_ms("2026-12-30", "11:30:00");
+        let now = paris_ms("2026-12-30", "12:00:00");
+
+        let mut interval = BinaryInterval::new(IntervalKind::Burner, start);
+        interval.end(end);
+        let mut state = EngineState::default();
+        state.binary_intervals.push(interval.clone());
+        store.interval_insert(interval, "test").await.unwrap();
+
+        // Samples every 60 s across the whole cycle, on two sensors.
+        let mut ts = start;
+        while ts <= end {
+            store
+                .temp_insert(TempSample::new("salon", ts, 19.0))
+                .await
+                .unwrap();
+            store
+                .temp_insert(TempSample::new("outside", ts, 5.0))
+                .await
+                .unwrap();
+            ts += 60_000;
+        }
+
+        let repaired = repair_outage_intervals(&store, &mut state, now)
+            .await
+            .unwrap();
+        assert_eq!(repaired, 0);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(end));
+        let rows = store
+            .intervals_between(Some(IntervalKind::Burner), start, start + 1)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].ended_at_ms, Some(end));
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_interval_store_closes_at_in_memory_end_when_current_unknown() {
+        // Matching in-memory interval already closed at 700 (e.g. by an
+        // outage gap-close): the open SQLite row must close at 700, not at
+        // now_ms, even when the current reading is unknown.
+        let store = StoreActor::open(":memory:").unwrap();
+        let id = store
+            .interval_start(IntervalKind::Burner, 500)
+            .await
+            .unwrap();
+        let mut state = EngineState::default();
+        let mut interval = BinaryInterval::new(IntervalKind::Burner, 500);
+        interval.end(700);
+        state.binary_intervals.push(interval);
+
+        sync_interval_store(&store, &state, IntervalKind::Burner, None, 1_000)
+            .await
+            .unwrap();
+
+        assert!(store
+            .open_interval(IntervalKind::Burner)
+            .await
+            .unwrap()
+            .is_none());
+        let rows = store
+            .intervals_between(Some(IntervalKind::Burner), 0, 2_000)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].ended_at_ms, Some(700));
+        store.shutdown().await.unwrap();
+
+        // Still-open in-memory interval (brief < 10 min blip): the row stays
+        // open when the current reading is unknown.
+        let store = StoreActor::open(":memory:").unwrap();
+        store
+            .interval_start(IntervalKind::Burner, 500)
+            .await
+            .unwrap();
+        let mut state = EngineState::default();
+        state
+            .binary_intervals
+            .push(BinaryInterval::new(IntervalKind::Burner, 500));
+
+        sync_interval_store(&store, &state, IntervalKind::Burner, None, 1_000)
+            .await
+            .unwrap();
+
+        assert!(store
+            .open_interval(IntervalKind::Burner)
+            .await
+            .unwrap()
+            .is_some());
         store.shutdown().await.unwrap();
     }
 

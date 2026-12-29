@@ -71,6 +71,15 @@ const SHORT_CYCLE_STARTS_PER_HOUR: u64 = 6;
 const SHORT_CYCLE_SUSTAIN_MS: i64 = 15 * 60_000;
 const SHORT_CYCLE_ANTIREPEAT_MS: i64 = 2 * 3_600_000;
 const DHW_OFF_GUARD_MS: i64 = 10 * 60_000;
+/// Blind-observation gap beyond which an open burner/DHW interval is closed
+/// at the last valid observation (power cut, daemon down, ViCare
+/// `unavailable`) instead of accruing phantom runtime. A real cycle keeps
+/// receiving `Valid` readings at least every minute, so it never trips this.
+pub const OBSERVATION_GAP_CLOSE_MS: i64 = 10 * 60_000;
+/// Minimum duration of an interval considered by the boot auto-repair
+/// (`runtime::repair_outage_intervals`): only intervals longer than this can
+/// be outage-corrupted, which keeps short legitimate cycles out of scope.
+pub const OUTAGE_REPAIR_MIN_DURATION_MS: i64 = 60 * 60_000;
 /// Global health: short-cycle signal (legacy health sensor used >= 5 starts/h
 /// or the short-cycle status).
 const HEALTH_SHORT_CYCLE_STARTS: u64 = 5;
@@ -320,14 +329,46 @@ pub fn evaluate_with_metrics(
 ///   is adopted into `last_*` without inventing a start timestamp.
 /// - A transition closes any open interval of the kind before opening a new
 ///   one, so at most one open interval per kind exists.
+/// - Outage safety: a blind observation gap longer than
+///   [`OBSERVATION_GAP_CLOSE_MS`] closes any open interval at the last
+///   `Valid` observation (never at the reconnect time), so a power cut or a
+///   sustained ViCare outage cannot inflate the accrued runtime. The level
+///   is then reset to `None` and the current reading is processed normally:
+///   a `Valid` reading is adopted cleanly, without inventing a start or
+///   retroactive runtime.
 fn track_level(
     reading: &SensorReading<bool>,
     state: &mut EngineState,
     kind: IntervalKind,
     now_ms: i64,
 ) {
+    // The cutoff is the last `Valid` reading of this kind, falling back to
+    // the previous evaluation timestamp for legacy persisted states that
+    // predate valid-ts tracking. `engine::evaluate` sets
+    // `last_evaluation_ms` after the domain pass, so it always holds the
+    // previous tick's timestamp here (persisted across restarts).
+    let cutoff = valid_ts_of(state, kind).or(state.last_evaluation_ms);
+    let tracked_on = level_of(state, kind) == Some(true)
+        || state
+            .binary_intervals
+            .iter()
+            .any(|interval| interval.kind == kind && interval.ended_at_ms.is_none());
+    if tracked_on {
+        if let Some(cutoff) = cutoff {
+            // `now_ms >= cutoff` guards the backward-clock case explicitly;
+            // `saturating_sub` alone would already yield 0 there.
+            if now_ms >= cutoff && now_ms.saturating_sub(cutoff) > OBSERVATION_GAP_CLOSE_MS {
+                close_open_intervals_clamped(state, kind, cutoff);
+                set_level(state, kind, None);
+                set_valid_ts(state, kind, None);
+            }
+        }
+    }
     let current = match reading.valid() {
         Some(value) => *value,
+        // Invalid readings never advance the last-valid timestamp, so a
+        // sustained outage closes the open interval as soon as the gap
+        // exceeds OBSERVATION_GAP_CLOSE_MS.
         None => return,
     };
     match level_of(state, kind) {
@@ -343,6 +384,69 @@ fn track_level(
             set_level(state, kind, Some(current));
         }
     }
+    // Backward-clock safe: a `now_ms` older than the persisted last-valid
+    // timestamp never overwrites it.
+    if valid_ts_of(state, kind).is_none_or(|prev| now_ms >= prev) {
+        set_valid_ts(state, kind, Some(now_ms));
+    }
+}
+
+/// Last timestamp at which the kind's level was observed `Valid`.
+fn valid_ts_of(state: &EngineState, kind: IntervalKind) -> Option<i64> {
+    match kind {
+        IntervalKind::Burner => state.last_burner_valid_ts_ms,
+        IntervalKind::DhwCharging => state.last_dhw_valid_ts_ms,
+    }
+}
+
+/// Persists the last-valid timestamp for the kind.
+fn set_valid_ts(state: &mut EngineState, kind: IntervalKind, value: Option<i64>) {
+    match kind {
+        IntervalKind::Burner => state.last_burner_valid_ts_ms = value,
+        IntervalKind::DhwCharging => state.last_dhw_valid_ts_ms = value,
+    }
+}
+
+/// Closes every open interval of `kind` at `cutoff_ms`, clamped to each
+/// interval's start so a cutoff predating the start never creates a
+/// negative-length interval.
+fn close_open_intervals_clamped(state: &mut EngineState, kind: IntervalKind, cutoff_ms: i64) {
+    for interval in state.binary_intervals.iter_mut() {
+        if interval.kind == kind && interval.ended_at_ms.is_none() {
+            interval.ended_at_ms = Some(cutoff_ms.max(interval.started_at_ms));
+        }
+    }
+}
+
+/// Find the first blind gap `> OBSERVATION_GAP_CLOSE_MS` inside
+/// `[start_ms, end_ms]` using ascending `sample_ts_ms` (defensively
+/// filtered to `[start_ms, end_ms]` and sorted, so unsorted caller input is
+/// handled cleanly). Returns `Some(truncated_end_ms)` guaranteed
+/// `start_ms <= truncated_end_ms < end_ms`, or `None` when telemetry stayed
+/// continuous (never clips a real long winter cycle).
+pub fn gap_truncated_end(start_ms: i64, end_ms: i64, sample_ts_ms: &[i64]) -> Option<i64> {
+    if end_ms <= start_ms {
+        return None;
+    }
+    let mut samples: Vec<i64> = sample_ts_ms
+        .iter()
+        .copied()
+        .filter(|ts| *ts >= start_ms && *ts <= end_ms)
+        .collect();
+    samples.sort_unstable();
+    let mut prev = start_ms;
+    for ts in samples {
+        if ts.saturating_sub(prev) > OBSERVATION_GAP_CLOSE_MS {
+            return Some(prev);
+        }
+        if ts > prev {
+            prev = ts;
+        }
+    }
+    if end_ms.saturating_sub(prev) > OBSERVATION_GAP_CLOSE_MS {
+        return Some(prev);
+    }
+    None
 }
 
 /// Migration hardening: an open interval must imply "level currently ON". If a
@@ -456,6 +560,13 @@ fn paris_day_frame(now_ms: i64) -> Option<(String, String, i64)> {
         .earliest()?
         .timestamp_millis();
     Some((today, yesterday, start_ms))
+}
+
+/// Start of yesterday (Europe/Paris) for `now_ms`: the retention cutoff
+/// below which intervals are pruned. Exposed for the runtime boot repair,
+/// which scans the intervals overlapping today and yesterday.
+pub fn retention_cutoff_ms(now_ms: i64) -> Option<i64> {
+    paris_day_frame(now_ms).map(|(_, _, cutoff)| cutoff)
 }
 
 /// Start of the next Paris calendar day after `ms`.
@@ -1404,16 +1515,37 @@ mod tests {
             t0 - 60_000,
         );
         evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        // Keepalive evaluations every 5 min: real telemetry is continuous,
+        // so no blind gap > 10 min may ever open (outage gap-close guard).
+        evaluate(
+            &snapshot(valid(true), valid(false)),
+            &mut state,
+            t0 + 300_000,
+        );
         evaluate(
             &snapshot(valid(true), valid(true)),
             &mut state,
             t0 + 600_000,
         );
+        for step in 1..=3 {
+            evaluate(
+                &snapshot(valid(true), valid(true)),
+                &mut state,
+                t0 + 600_000 + step * 300_000,
+            );
+        }
         evaluate(
             &snapshot(valid(true), valid(false)),
             &mut state,
             t0 + 1_800_000,
         );
+        for step in 1..=5 {
+            evaluate(
+                &snapshot(valid(true), valid(false)),
+                &mut state,
+                t0 + 1_800_000 + step * 300_000,
+            );
+        }
         let decision = evaluate(
             &snapshot(valid(false), valid(false)),
             &mut state,
@@ -1502,6 +1634,15 @@ mod tests {
             start - 60_000,
         );
         evaluate(&snapshot(valid(true), valid(false)), &mut state, start);
+        // Keepalive evaluations every 5 min across midnight: continuous
+        // telemetry, so the outage gap-close never fires.
+        for step in 1..=3 {
+            evaluate(
+                &snapshot(valid(true), valid(false)),
+                &mut state,
+                start + step * 300_000,
+            );
+        }
         let decision = evaluate(&snapshot(valid(false), valid(false)), &mut state, end);
 
         let today = "2026-01-16";
@@ -1597,6 +1738,16 @@ mod tests {
             start - 60_000,
         );
         evaluate(&snapshot(valid(true), valid(false)), &mut state, start);
+        // Keepalive evaluations every 5 min of real elapsed time across the
+        // DST jump: continuous telemetry, so the outage gap-close never
+        // fires. `end` is exactly `start + 3_600_000` real ms.
+        for step in 1..12 {
+            evaluate(
+                &snapshot(valid(true), valid(false)),
+                &mut state,
+                start + step * 300_000,
+            );
+        }
         let decision = evaluate(&snapshot(valid(false), valid(false)), &mut state, end);
 
         // Wall clock says 2 h, but the missing hour never existed: 3600 s real.
@@ -2812,5 +2963,491 @@ mod tests {
         let state = EngineState::default();
         let sensors = history_sensors(&state, None, now);
         assert!(sensors.iter().all(|sensor| sensor.value == "unavailable"));
+    }
+
+    // --- Outage-safe energy tracking (power cut 29/12) ----------------------
+    // Boundary literals below are hard-coded (600_000 ms = 10 min) on purpose:
+    // they must stay independent of the constants under test.
+
+    #[test]
+    fn outage_constants_are_pinned() {
+        // Hard literals: kills any mutant on the constant definitions.
+        assert_eq!(OBSERVATION_GAP_CLOSE_MS, 600_000);
+        assert_eq!(OUTAGE_REPAIR_MIN_DURATION_MS, 3_600_000);
+    }
+
+    #[test]
+    fn outage_power_cut_replay_closes_at_last_valid_observation() {
+        // Exact Dec 29 2026 replay: burner ON at 15:02:14, last valid sample
+        // at 15:04:54, power cut, `Unavailable` at 20:59:52, `Valid(false)`
+        // at 21:38:45. The interval must close at 15:04:54 (160 s), never
+        // accrue the 396.5 min of the blind gap.
+        let at = |hour, minute, second| paris_ms(2026, 12, 29, hour, minute, second);
+        let t_start = at(15, 2, 14);
+        let t_last_valid = at(15, 4, 54);
+        let t_unavailable = at(20, 59, 52);
+        let t_off = at(21, 38, 45);
+        let mut state = EngineState::default();
+
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            at(15, 0, 0),
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t_start);
+        evaluate(
+            &snapshot(valid(true), valid(false)),
+            &mut state,
+            t_last_valid,
+        );
+        // Power cut: no evaluation between 15:04:54 and 20:59:52.
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t_unavailable,
+        );
+
+        assert_eq!(state.binary_intervals.len(), 1);
+        let interval = &state.binary_intervals[0];
+        assert_eq!(interval.started_at_ms, t_start);
+        assert_eq!(interval.ended_at_ms, Some(t_last_valid));
+        assert_eq!(state.last_burner, None);
+        assert_eq!(state.last_burner_valid_ts_ms, None);
+        let entry = day_entry(&state, "2026-12-29");
+        assert_close(entry.total_burner_s, 160.0);
+
+        // Reconnect reads OFF: adopted cleanly, no new interval and no
+        // retroactive runtime (still 160 s, never 396.5 min = 23 790 s).
+        let _ = evaluate(&snapshot(valid(false), valid(false)), &mut state, t_off);
+        assert_eq!(state.binary_intervals.len(), 1);
+        assert_eq!(state.last_burner, Some(false));
+        let entry = day_entry(&state, "2026-12-29");
+        assert_close(entry.total_burner_s, 160.0);
+    }
+
+    #[test]
+    fn outage_reconnect_with_valid_true_adopts_level_without_retroactive_runtime() {
+        let t0 = t(10, 0, 0);
+        let mut state = EngineState::default();
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        let t_last = t0 + 120_000;
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t_last);
+
+        // Reconnect with Valid(true) after a blind gap > 10 min.
+        let t_reconnect = t_last + 11 * 60_000;
+        let decision = evaluate(
+            &snapshot(valid(true), valid(false)),
+            &mut state,
+            t_reconnect,
+        );
+
+        // The old interval closed at the last valid observation...
+        assert_eq!(state.binary_intervals.len(), 1);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(t_last));
+        // ...and the reconnecting Valid(true) is adopted with NO new
+        // interval: no phantom start, no retroactive runtime.
+        assert_eq!(state.last_burner, Some(true));
+        assert_eq!(state.last_burner_valid_ts_ms, Some(t_reconnect));
+        assert!(matches!(
+            decision.daily,
+            Some(ref d) if (d.total_burner_s - 120.0).abs() < 1e-9
+        ));
+
+        // A second sustained outage on the adopted level (no open interval)
+        // still resets the level to None once the gap exceeds 10 min.
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t_reconnect + 11 * 60_000,
+        );
+        assert_eq!(state.last_burner, None);
+        assert_eq!(state.last_burner_valid_ts_ms, None);
+        assert_eq!(state.binary_intervals.len(), 1);
+    }
+
+    #[test]
+    fn outage_sustained_unavailable_closes_at_ten_minutes_plus_one_ms() {
+        let t0 = t(10, 0, 0);
+        let mut state = EngineState::default();
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        // Last valid observation is exactly t0.
+        assert_eq!(state.last_burner_valid_ts_ms, Some(t0));
+
+        // Exactly 10 min blind (600_000 ms): still open, strict > boundary.
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t0 + 600_000,
+        );
+        assert_eq!(state.binary_intervals[0].ended_at_ms, None);
+        assert_eq!(state.last_burner, Some(true));
+        // Invalid readings never advanced the last-valid timestamp.
+        assert_eq!(state.last_burner_valid_ts_ms, Some(t0));
+
+        // 10 min + 1 ms: closes at the last valid timestamp.
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t0 + 600_001,
+        );
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(t0));
+        assert_eq!(state.last_burner, None);
+        assert_eq!(state.last_burner_valid_ts_ms, None);
+
+        // Sustained outage: further invalid readings change nothing.
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t0 + 900_000,
+        );
+        assert_eq!(state.binary_intervals.len(), 1);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(t0));
+    }
+
+    #[test]
+    fn outage_real_ninety_minute_cycle_stays_open_and_accrues_fully() {
+        let t0 = t(8, 0, 0);
+        let mut state = EngineState::default();
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+
+        // A real long winter cycle: Valid(true) every 60 s for 90 min.
+        let mut decision = None;
+        for minute in 1..=90_i64 {
+            decision = Some(evaluate(
+                &snapshot(valid(true), valid(false)),
+                &mut state,
+                t0 + minute * 60_000,
+            ));
+        }
+        let decision = decision.expect("at least one evaluation");
+
+        assert_eq!(state.binary_intervals.len(), 1);
+        assert_eq!(
+            state.binary_intervals[0].ended_at_ms, None,
+            "a real continuous cycle is never clipped"
+        );
+        assert_eq!(state.last_burner_valid_ts_ms, Some(t0 + 90 * 60_000));
+        assert!(matches!(
+            decision.daily,
+            Some(ref d) if (d.total_burner_s - 90.0 * 60.0).abs() < 1e-9
+        ));
+    }
+
+    #[test]
+    fn outage_short_restart_keeps_seamless_continuity() {
+        let t0 = t(10, 0, 0);
+        // 40 s restart (e.g. rebuild): transparent continuity.
+        let mut state = EngineState::default();
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        let decision = evaluate(
+            &snapshot(valid(true), valid(false)),
+            &mut state,
+            t0 + 40_000,
+        );
+        assert_eq!(state.binary_intervals.len(), 1);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, None);
+        assert!(matches!(
+            decision.daily,
+            Some(ref d) if (d.total_burner_s - 40.0).abs() < 1e-9
+        ));
+
+        // Exactly 10 min restart: the boundary is NOT a close (strict >).
+        let mut state = EngineState::default();
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        let decision = evaluate(
+            &snapshot(valid(true), valid(false)),
+            &mut state,
+            t0 + 600_000,
+        );
+        assert_eq!(
+            state.binary_intervals[0].ended_at_ms, None,
+            "exactly 10 min must not close"
+        );
+        assert!(matches!(
+            decision.daily,
+            Some(ref d) if (d.total_burner_s - 600.0).abs() < 1e-9
+        ));
+    }
+
+    #[test]
+    fn outage_backward_clock_neither_closes_nor_overwrites_valid_ts() {
+        let t0 = t(10, 0, 0);
+        let mut state = EngineState::default();
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        let t_later = t0 + 120_000;
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t_later);
+        assert_eq!(state.last_burner_valid_ts_ms, Some(t_later));
+
+        // Clock jumps back before the last valid observation.
+        let t_back = t0 + 60_000;
+        let _ = evaluate(&snapshot(valid(true), valid(false)), &mut state, t_back);
+        assert_eq!(
+            state.binary_intervals[0].ended_at_ms, None,
+            "backward clock must not close"
+        );
+        assert_eq!(
+            state.last_burner_valid_ts_ms,
+            Some(t_later),
+            "backward clock must not overwrite the newer valid ts"
+        );
+        // Invalid reading on a backward clock: still no close.
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t_back,
+        );
+        assert_eq!(state.binary_intervals[0].ended_at_ms, None);
+        assert_eq!(state.last_burner_valid_ts_ms, Some(t_later));
+    }
+
+    #[test]
+    fn outage_gap_close_clamps_cutoff_to_interval_start() {
+        let t0 = t(10, 0, 0);
+        // Legacy persisted state: open interval started at t0, no valid-ts
+        // tracking yet, last evaluation long before the start (clock skew).
+        let mut state = state_with(Some(true), Some(false));
+        state
+            .binary_intervals
+            .push(BinaryInterval::new(IntervalKind::Burner, t0));
+        state.last_evaluation_ms = Some(t0 - 20 * 60_000);
+
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t0 + 60_000,
+        );
+        // cutoff = last_evaluation_ms (t0 - 20 min), gap = 21 min > 10 min:
+        // close, but clamped to the interval start — never negative length.
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(t0));
+        assert_eq!(state.last_burner, None);
+        assert_eq!(state.last_burner_valid_ts_ms, None);
+    }
+
+    #[test]
+    fn outage_gap_close_fires_on_open_interval_even_when_level_not_on() {
+        let t0 = t(10, 0, 0);
+        // Dangling persisted state: open interval while the level reads OFF.
+        let mut state = state_with(Some(false), Some(false));
+        state
+            .binary_intervals
+            .push(BinaryInterval::new(IntervalKind::Burner, t0));
+        state.last_burner_valid_ts_ms = Some(t0);
+
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t0 + 11 * 60_000,
+        );
+        // Closed at the last valid observation (t0), not at the evaluation
+        // time — the open-interval disjunct alone must trigger the close.
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(t0));
+    }
+
+    #[test]
+    fn outage_gap_close_applies_to_dhw_charging_too() {
+        let t0 = t(10, 0, 0);
+        let mut state = EngineState::default();
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(false), valid(true)), &mut state, t0);
+        assert_eq!(state.last_dhw_valid_ts_ms, Some(t0));
+
+        // Both readings invalid: the DHW gap-close must fire while the burner
+        // side (level OFF, no open interval) is left strictly untouched.
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, SensorReading::Unavailable),
+            &mut state,
+            t0 + 600_001,
+        );
+        assert_eq!(state.binary_intervals.len(), 1);
+        assert_eq!(state.binary_intervals[0].kind, IntervalKind::DhwCharging);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(t0));
+        assert_eq!(state.last_dhw_charging, None);
+        assert_eq!(state.last_dhw_valid_ts_ms, None);
+        // Burner untouched: still OFF with its own valid ts unadvanced.
+        assert_eq!(state.last_burner, Some(false));
+        assert_eq!(state.last_burner_valid_ts_ms, Some(t0));
+    }
+
+    #[test]
+    fn outage_same_timestamp_reevaluation_does_not_close() {
+        let t0 = t(10, 0, 0);
+        let mut state = EngineState::default();
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        // Second evaluation at the exact same timestamp (event-driven double
+        // tick): cutoff == now, gap = 0 — must not close.
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t0,
+        );
+        assert_eq!(state.binary_intervals[0].ended_at_ms, None);
+        assert_eq!(state.last_burner, Some(true));
+        assert_eq!(state.last_burner_valid_ts_ms, Some(t0));
+    }
+
+    #[test]
+    fn outage_untracked_level_without_open_interval_is_left_alone() {
+        let t0 = t(10, 0, 0);
+        // Level unknown and no open interval: nothing to close, and the
+        // persisted valid ts must not be cleared by a spurious gap-close.
+        let mut state = state_with(None, Some(false));
+        state.last_burner_valid_ts_ms = Some(t0);
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t0 + 11 * 60_000,
+        );
+        assert_eq!(state.last_burner_valid_ts_ms, Some(t0));
+        assert_eq!(state.last_burner, None);
+        assert!(state.binary_intervals.is_empty());
+    }
+
+    #[test]
+    fn outage_gap_close_only_touches_open_intervals_of_the_kind() {
+        let t0 = t(10, 0, 0);
+        let mut state = EngineState::default();
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 - 60_000,
+        );
+        // First cycle: closed interval ending at t0 + 60 s.
+        evaluate(&snapshot(valid(true), valid(false)), &mut state, t0);
+        evaluate(
+            &snapshot(valid(false), valid(false)),
+            &mut state,
+            t0 + 60_000,
+        );
+        // Second cycle: open interval, last valid observation at t0 + 120 s.
+        evaluate(
+            &snapshot(valid(true), valid(false)),
+            &mut state,
+            t0 + 120_000,
+        );
+
+        // Blind gap > 10 min, then Unavailable: only the open interval
+        // closes, at the last valid observation; the closed one is untouched.
+        let _ = evaluate(
+            &snapshot(SensorReading::Unavailable, valid(false)),
+            &mut state,
+            t0 + 120_000 + 11 * 60_000,
+        );
+        assert_eq!(state.binary_intervals.len(), 2);
+        assert_eq!(state.binary_intervals[0].ended_at_ms, Some(t0 + 60_000));
+        assert_eq!(state.binary_intervals[1].ended_at_ms, Some(t0 + 120_000));
+    }
+
+    #[test]
+    fn gap_truncated_end_boundaries() {
+        // end <= start: never truncates.
+        assert_eq!(gap_truncated_end(1_000, 1_000, &[]), None);
+        assert_eq!(gap_truncated_end(1_000, 500, &[750]), None);
+        // Gap at the very start (first sample too late, or no sample at all).
+        assert_eq!(gap_truncated_end(0, 1_200_000, &[660_000]), Some(0));
+        assert_eq!(gap_truncated_end(0, 1_200_000, &[]), Some(0));
+        // Continuous telemetry: no truncation (real long cycle never clipped).
+        let continuous: Vec<i64> = (0..=90).map(|minute| minute * 60_000).collect();
+        assert_eq!(gap_truncated_end(0, 90 * 60_000, &continuous), None);
+        // Exact 10 min gap: NOT a blind gap (strict >).
+        assert_eq!(gap_truncated_end(0, 1_200_000, &[0, 600_000]), None);
+        assert_eq!(gap_truncated_end(0, 600_000, &[]), None);
+        // 10 min + 1 ms: truncates at the last observed sample.
+        assert_eq!(gap_truncated_end(0, 1_200_000, &[0, 600_001]), Some(0));
+        assert_eq!(gap_truncated_end(0, 600_001, &[]), Some(0));
+        // Samples beyond the window are inert: a far-future sample must not
+        // fabricate a gap when the window itself is short.
+        assert_eq!(gap_truncated_end(0, 600_000, &[0, 1_200_000]), None);
+        assert_eq!(gap_truncated_end(0, 600_000, &[1_200_000]), None);
+    }
+
+    #[test]
+    fn gap_truncated_end_dec29_middle_gap_and_unsorted_samples() {
+        let at = |hour, minute, second| paris_ms(2026, 12, 29, hour, minute, second);
+        let start = at(15, 2, 14);
+        let end = at(21, 38, 45);
+        let last_before_cut = at(15, 4, 54);
+        let first_after_cut = at(21, 34, 1);
+
+        // Exact Dec 29 case: samples up to 15:04:54 (160 s = 5 × 32 s), then
+        // nothing until 21:34:01 — a 389 min blind gap.
+        let mut samples: Vec<i64> = (0..=5).map(|k| start + k * 32_000).collect();
+        samples.push(first_after_cut);
+        assert_eq!(
+            gap_truncated_end(start, end, &samples),
+            Some(last_before_cut)
+        );
+
+        // Unsorted input plus out-of-range samples: filtered and sorted.
+        let messy = [
+            first_after_cut,
+            start - 5_000,
+            end + 5_000,
+            last_before_cut,
+            start,
+        ];
+        assert_eq!(gap_truncated_end(start, end, &messy), Some(last_before_cut));
+
+        // Gap at the end: continuous samples, then silence past 10 min.
+        let tail_gap_end = last_before_cut + 11 * 60_000;
+        assert_eq!(
+            gap_truncated_end(start, tail_gap_end, &[start, last_before_cut]),
+            Some(last_before_cut)
+        );
+        // Continuous samples up to the end: no truncation.
+        assert_eq!(
+            gap_truncated_end(start, last_before_cut, &[start, last_before_cut]),
+            None
+        );
+    }
+
+    #[test]
+    fn retention_cutoff_is_yesterday_paris_midnight() {
+        assert_eq!(
+            retention_cutoff_ms(paris_ms(2026, 12, 30, 12, 0, 0)),
+            Some(paris_ms(2026, 12, 29, 0, 0, 0))
+        );
+        assert_eq!(
+            retention_cutoff_ms(paris_ms(2026, 12, 29, 0, 30, 0)),
+            Some(paris_ms(2026, 12, 28, 0, 0, 0))
+        );
     }
 }

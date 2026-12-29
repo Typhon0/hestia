@@ -114,14 +114,25 @@ exclude_re = [
   # `!error.is_finite() || error.abs() < MIN_SALON_ERROR_C` (0.0 < 0.8), so
   # the direction select never observes it — genuinely equivalent mutant.
   'src/domain/curve\.rs:240:30: replace > with >= in slope_proposal',
-  # Lot 2 triage (telemetry.rs:514): the DHW window filter `end > start`
+  # Lot 2 triage (telemetry.rs:625, was 514 before the 29/12 outage-safety
+  # change): the DHW window filter `end > start`
   # mutated to `>=` additionally admits zero-length DHW windows (end == start).
   # Every zero-length window is clipped away in burner_coverage:
   # clipped_start = max(s, burner_start) >= s >= min(s, burner_end) =
   # clipped_end, so `clipped_end > clipped_start` is always false and the
   # window never reaches the coverage lists. No aggregate, sensor or decision
   # can observe it — genuinely equivalent mutant.
-  'src/domain/telemetry\.rs:514:37: replace > with >= in aggregate_by_paris_date',
+  'src/domain/telemetry\.rs:625:37: replace > with >= in aggregate_by_paris_date',
+  # Outage-safe triage (telemetry.rs:442): `if ts > prev { prev = ts; }` in
+  # gap_truncated_end mutated to `>=` differs only at ts == prev, where the
+  # mutated branch writes the value already in `prev`. Samples are sorted
+  # ascending and filtered to [start_ms, end_ms], and prev only ever takes
+  # values from samples or start_ms, so ts >= prev holds for every iterated
+  # ts; at ts == prev every subsequent read of prev (gap check, after-loop
+  # check) observes the identical value. No return value can observe a
+  # difference on any input — genuinely equivalent mutant (same class as
+  # trv.rs:1361). Line-anchored on purpose.
+  'src/domain/telemetry\.rs:442:15: replace > with >= in gap_truncated_end',
   # Lot 2 triage (mold.rs:85/86): in dew_point_c the guard disjuncts
   # `!temp_c.is_finite()`, `!room_rh_pct.is_finite()` and `room_rh_pct <= 0.0`
   # mutated from `||` to `&&` only admit inputs where exactly one condition

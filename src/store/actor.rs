@@ -139,6 +139,13 @@ impl StoreActor {
             .await
     }
 
+    /// Close an open interval row by id, or truncate an existing end to an
+    /// earlier timestamp; see [`SqliteStore::interval_close`].
+    pub async fn interval_close(&self, id: i64, ended_at_ms: i64) -> Result<bool, StoreError> {
+        self.run(move |store| store.interval_close(id, ended_at_ms))
+            .await
+    }
+
     pub async fn open_interval(
         &self,
         kind: IntervalKind,
