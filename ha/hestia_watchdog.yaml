@@ -29,10 +29,11 @@ input_datetime:
     icon: mdi:heart-pulse
 
 input_boolean:
-  # Interrupteur maître du watchdog — DÉFAUT OFF (activé en Phase 3e seulement).
+  # Interrupteur maître du watchdog — activé en Phase 3e seulement.
+  # Pas d'initial: HA restaure l'état persisté (évite que le watchdog retombe
+  # à off après une coupure de courant ou un redémarrage HA, incident 29/12).
   hestia_watchdog_active:
     name: "Hestia watchdog actif"
-    initial: off
     icon: mdi:shield-check
   # Passé à on par le watchdog ; OBSERVÉ par hestiad qui suspend alors toute
   # écriture jusqu'à reprise propre (heartbeat frais + resync + acquittement).

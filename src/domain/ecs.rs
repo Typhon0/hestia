@@ -697,15 +697,16 @@ fn normal_schedule(input: &EvalInput, state: &mut EngineState) -> Schedule {
 }
 
 /// This is the sole SetDhwTarget emission point, guaranteeing at most one DHW
-/// write per evaluation. Missing/non-finite HA values never suppress a needed
-/// deterministic target write, and no legacy C5 entity is written here.
+/// write per evaluation. Like heating, trv and curve, a missing/unavailable or
+/// non-finite observed target suppresses the write so an offline ViCare entity
+/// never burns the daily write quota every in-flight TTL (incident 29/12).
+/// No legacy C5 entity is written here.
 fn push_target_command(input: &EvalInput, schedule: Schedule, decision: &mut EcsDecision) {
-    let target_c = f64::from(schedule.target_c);
-    let unchanged = match input.current_target_c {
-        Some(current) => (current - target_c).abs() <= TARGET_EPSILON_C,
-        None => false,
+    let Some(current) = input.current_target_c else {
+        return;
     };
-    if unchanged {
+    let target_c = f64::from(schedule.target_c);
+    if (current - target_c).abs() <= TARGET_EPSILON_C {
         return;
     }
     let command = Command::new(
@@ -772,7 +773,7 @@ fn fault_conditions_hold(input: &EvalInput, dhw_burner_h_today: Option<f64>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::evaluate;
+    use super::{empty_decision, evaluate, push_target_command, EvalInput, LocalFrame, Schedule};
     use crate::domain::model::{EngineState, WorldSnapshot};
     use crate::domain::types::{
         Alert, CommandAction, ControlDomain, DomainEvent, EcsState, SensorReading, Severity,
@@ -1745,5 +1746,118 @@ mod tests {
         assert_eq!(target(&decision), 50.0);
         assert!(dhw_targets(&decision).is_empty());
         assert!(dhw_target_reasons(&decision).is_empty());
+    }
+
+    // ---- Incident 29/12: an offline ViCare entity must not burn the write quota ----
+
+    /// EvalInput built through the production constructor with a controlled
+    /// `dhw_target` reading (white-box access for `push_target_command`).
+    fn input_with_dhw_target(reading: SensorReading<f64>) -> EvalInput {
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_target = reading;
+        let frame =
+            LocalFrame::at(paris_ms("2026-01-05", "12:00:00")).expect("valid local test frame");
+        EvalInput::new(&snapshot, frame, false, None)
+    }
+
+    #[test]
+    fn unavailable_or_non_finite_dhw_target_emits_no_set_dhw_target() {
+        // Incident 29/12: while ViCare is offline the observed target reads
+        // Unavailable/Unknown/non-finite. No SetDhwTarget may be emitted in
+        // any schedule mode, while the desired target (ecs_target sensor) and
+        // the state machine keep working normally.
+        for reading in [
+            SensorReading::Unavailable,
+            SensorReading::Unknown,
+            SensorReading::Valid(f64::NAN),
+        ] {
+            let mut snapshot = base_snapshot();
+            snapshot.dhw_target = reading;
+
+            // Outside the evening window: schedule target 10 °C.
+            let mut state = EngineState::default();
+            let decision = run_at(&snapshot, &mut state, "2026-01-05", "12:00:00", &[]);
+            assert_eq!(target(&decision), 10.0);
+            assert!(dhw_targets(&decision).is_empty());
+
+            // Normal evening window: schedule target 50 °C.
+            let mut state = EngineState::default();
+            let decision = run_at(&snapshot, &mut state, "2026-01-05", "19:30:00", &[]);
+            assert_eq!(target(&decision), 50.0);
+            assert!(dhw_targets(&decision).is_empty());
+
+            // Manual boost: schedule target 50 °C, timer mirror and state kept.
+            let mut state = EngineState::default();
+            let decision = run_at(
+                &snapshot,
+                &mut state,
+                "2026-01-05",
+                "12:00:00",
+                &[DomainEvent::EcsBoost1h],
+            );
+            assert_eq!(target(&decision), 50.0);
+            assert!(matches!(state.ecs_state, EcsState::BoostActive { .. }));
+            assert!(has_timer_command(&decision, true));
+            assert!(dhw_targets(&decision).is_empty());
+
+            // Sunday legionella: schedule target 60 °C, state machine kept.
+            let mut state = EngineState::default();
+            let decision = run_at(&snapshot, &mut state, "2026-01-04", "19:00:00", &[]);
+            assert_eq!(target(&decision), 60.0);
+            assert!(matches!(state.ecs_state, EcsState::AntiLegionellaActive));
+            assert!(dhw_targets(&decision).is_empty());
+        }
+    }
+
+    #[test]
+    fn finite_dhw_target_reading_resumes_the_write_immediately() {
+        // The first finite reading back applies the expected target on the
+        // very next evaluation, without waiting for any timer.
+        let mut snapshot = base_snapshot();
+        snapshot.dhw_target = SensorReading::Unavailable;
+        let mut state = EngineState::default();
+        let offline = run_at(&snapshot, &mut state, "2026-01-05", "12:00:00", &[]);
+        assert_eq!(target(&offline), 10.0);
+        assert!(dhw_targets(&offline).is_empty());
+
+        snapshot.dhw_target = valid(50.0);
+        let back = run_at(&snapshot, &mut state, "2026-01-05", "12:00:00", &[]);
+        assert_eq!(target(&back), 10.0);
+        assert_eq!(dhw_targets(&back), vec![10.0]);
+    }
+
+    #[test]
+    fn set_dhw_target_epsilon_boundary_skips_at_exactly_point_zero_five() {
+        // Mirrors heating.rs `target_command_epsilon_boundary_at_exactly_point_zero_five`.
+        // With the schedule target at 0 °C the f64 subtraction is exact, so
+        // |current - target| == TARGET_EPSILON_C is reachable and must skip
+        // (inclusive boundary) while a larger difference must write. For the
+        // production targets 10/50/60 °C an exact 0.05 difference is not
+        // representable: fl(0.05) is an odd multiple of 2^-56, whereas every
+        // exact difference near those targets is a multiple of 2^-49 or
+        // coarser — hence the white-box schedule target 0 here.
+        for (current, expect_write) in [(0.04_f64, false), (0.05_f64, false), (0.06_f64, true)] {
+            let input = input_with_dhw_target(valid(current));
+            let mut decision = empty_decision();
+            push_target_command(
+                &input,
+                Schedule::new(0, "epsilon boundary test"),
+                &mut decision,
+            );
+            let expected = if expect_write { vec![0.0] } else { Vec::new() };
+            assert_eq!(dhw_targets(&decision), expected, "current={current}");
+        }
+
+        // End-to-end at a production target: 10.04 °C observed vs the 10 °C
+        // schedule skips (difference below epsilon), 10.06 °C writes.
+        for (current, expect_write) in [(10.04_f64, false), (10.06_f64, true)] {
+            let mut snapshot = base_snapshot();
+            snapshot.dhw_target = valid(current);
+            let mut state = EngineState::default();
+            let decision = run_at(&snapshot, &mut state, "2026-01-05", "12:00:00", &[]);
+            assert_eq!(target(&decision), 10.0);
+            let expected = if expect_write { vec![10.0] } else { Vec::new() };
+            assert_eq!(dhw_targets(&decision), expected, "current={current}");
+        }
     }
 }

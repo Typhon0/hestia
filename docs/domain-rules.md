@@ -272,6 +272,15 @@ Machine à états : `Off (10 °C)`, `EveningCharge (50 °C)`,
 - **`timer.hot_water_boost`** : miroir visuel Lovelace uniquement
   (`timer.start`/`timer.cancel` appelés par `hestiad`) — **jamais** lu comme
   entrée de commande. SQLite est la seule source de vérité du boost.
+- **`SetDhwTarget` exige une lecture finie de la cible observée** :
+  `number.vitrocrossal_300_cu3a_dhw_temperature` (`snapshot.dhw_target`) doit
+  être `Valid` **et finie**, sinon aucune écriture n'est émise — aligné sur
+  le chauffage / TRV / courbe. Une entité ViCare `unavailable` ne brûle plus
+  le quota d'écritures quotidien à chaque expiration du TTL `in_flight`
+  (incident 29/12) ; la cible désirée (`ecs.target_c`, sujet shadow
+  `ecs_target`) et les états internes (horaire, boost, légionelle) restent
+  calculés normalement, et la première lecture finie revenue applique la
+  consigne attendue au tick suivant.
 
 ## 5. Aération (`aeration.rs`)
 

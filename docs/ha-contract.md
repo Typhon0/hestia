@@ -343,7 +343,9 @@ télémétrie, pas le read-back de sa propre publication.
 - **`sensor.hestia_heartbeat` (MQTT)** : publié pour la **supervision UI
   uniquement**, jamais utilisé par le watchdog.
 - **Watchdog HA** (`ha/hestia_watchdog.yaml`, package autonome) :
-  `input_boolean.hestia_watchdog_active` (défaut **off**) ;
+  `input_boolean.hestia_watchdog_active` n'a **pas d'`initial:`** : HA
+  restaure l'état persisté après un redémarrage ou une coupure de courant
+  (incident 29/12) — **off** uniquement à la première création de l'entité ;
   `hestia_degraded_mode` n'a **pas d'`initial:`** et survit donc à un reboot
   HA. Si le heartbeat est silencieux **> 300 s**, `unavailable`/`unknown`/
   `none`/vide, ou futur de **> 60 s**, évaluation sur `time_pattern: "/15"`
