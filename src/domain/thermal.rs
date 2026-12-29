@@ -2431,6 +2431,7 @@ fn update_no_effect(
     sun_fn: &dyn Fn(i64) -> f64,
     now_ms: i64,
     room: RoomId,
+    puits_salon_context: bool,
 ) -> Option<Alert> {
     // --- Watching conditions ---------------------------------------------
     let model = if learner.learned() {
@@ -2542,13 +2543,22 @@ fn update_no_effect(
     }
     watch.alerted = true;
     watch.last_alert_ms = Some(now_ms);
+    // Contextual suffix (incident 29/12): while the chambre puits heat dump
+    // emergency latch is engaged it diverts heat to the bedroom and can starve
+    // the salon — appended factually, with no threshold or trigger change.
+    // Only ever passed `true` for the salon watch.
+    let puits_suffix = if puits_salon_context {
+        " (délestage puits chambre actif)"
+    } else {
+        ""
+    };
     Some(Alert::new(
         format!("thermal_no_effect_{}", room.as_str()),
         Severity::Warning,
         format!("Chauffage sans effet ({})", room_label_fr(room)),
         format!(
-            "La chauffe tourne à pleine puissance depuis {:.0} min sans effet : pièce {:.1} °C (cible {:.1} °C), hausse réelle {:.2} °C contre {:.2} °C attendus (extérieur moyen {:.1} °C). Vérifier l'hydraulique (purge, circulateur, vanne).",
-            elapsed_min, room_temp, target, actual_rise, expected_rise, mean_out
+            "La chauffe tourne à pleine puissance depuis {:.0} min sans effet : pièce {:.1} °C (cible {:.1} °C), hausse réelle {:.2} °C contre {:.2} °C attendus (extérieur moyen {:.1} °C). Vérifier l'hydraulique (purge, circulateur, vanne).{}",
+            elapsed_min, room_temp, target, actual_rise, expected_rise, mean_out, puits_suffix
         ),
     ))
 }
@@ -2604,6 +2614,11 @@ pub fn evaluate(
     // --- « Heating without effect » watch (active even in shadow) ----------
     // Independent of the TRV regulation: the salon watch is the first
     // hydraulic protection, the chambre watch the future Lot 5 base.
+    // The trv pass runs earlier in the engine pass, so the puits emergency
+    // latch is already up to date for this tick: when engaged it diverts heat
+    // to the chambre and the salon alert says so (suffix only, no threshold
+    // change). Never passed for the chambre watch.
+    let puits_salon_context = state.trv_puits_emergency_active;
     let no_effect_alerts = [
         update_no_effect(
             &mut state.thermal.no_effect.salon,
@@ -2614,6 +2629,7 @@ pub fn evaluate(
             &*context.sun_fn,
             now_ms,
             RoomId::Salon,
+            puits_salon_context,
         ),
         update_no_effect(
             &mut state.thermal.no_effect.chambre,
@@ -2624,6 +2640,7 @@ pub fn evaluate(
             &*context.sun_fn,
             now_ms,
             RoomId::Chambre,
+            false,
         ),
     ];
 
@@ -7785,6 +7802,7 @@ mod tests {
                     &no_sun,
                     start_ms + k as i64 * 10 * 60_000,
                     room,
+                    false,
                 )
             })
             .collect()
@@ -8013,6 +8031,7 @@ mod tests {
             &no_sun,
             t0 + 12 * 10 * 60_000,
             RoomId::Salon,
+            false,
         ));
         assert_eq!(alerts[12], None, "half the expected rise is enough");
         assert!(!watch.alerted);
@@ -8039,6 +8058,7 @@ mod tests {
             &no_sun,
             t0 + 12 * 10 * 60_000,
             RoomId::Salon,
+            false,
         ));
         assert!(alerts[12].is_some(), "a tenth of the expected rise alerts");
     }
@@ -8061,6 +8081,7 @@ mod tests {
                 &no_sun,
                 t0,
                 RoomId::Salon,
+                false,
             )
         };
         // Disabled config: never watches.
@@ -8080,7 +8101,8 @@ mod tests {
                 2,
                 &no_sun,
                 t0,
-                RoomId::Salon
+                RoomId::Salon,
+                false,
             ),
             None
         );
@@ -8153,7 +8175,8 @@ mod tests {
                 2,
                 &no_sun,
                 t0,
-                RoomId::Salon
+                RoomId::Salon,
+                false,
             ),
             None
         );
@@ -8168,7 +8191,8 @@ mod tests {
                 2,
                 &no_sun,
                 t0 + 10 * 60_000,
-                RoomId::Salon
+                RoomId::Salon,
+                false,
             ),
             None
         );
@@ -8184,7 +8208,8 @@ mod tests {
                 2,
                 &no_sun,
                 t0 + 20 * 60_000,
-                RoomId::Salon
+                RoomId::Salon,
+                false,
             ),
             None
         );
@@ -8202,7 +8227,8 @@ mod tests {
                 2,
                 &no_sun,
                 t0 + 30 * 60_000,
-                RoomId::Salon
+                RoomId::Salon,
+                false,
             ),
             None
         );
@@ -8227,6 +8253,7 @@ mod tests {
                 &no_sun,
                 now_ms,
                 RoomId::Salon,
+                false,
             )
         };
         // Start, accumulate one interval, then a 21-minute gap: reset.
@@ -8290,7 +8317,8 @@ mod tests {
                 2,
                 &no_sun,
                 alert_at + 10 * 60_000,
-                RoomId::Salon
+                RoomId::Salon,
+                false,
             ),
             None
         );
@@ -8326,6 +8354,7 @@ mod tests {
                 &no_sun,
                 now_ms,
                 RoomId::Salon,
+                false,
             );
             if alert.is_some() {
                 fired_at = Some(now_ms);
@@ -8428,6 +8457,7 @@ mod tests {
                 &no_sun,
                 now_ms,
                 RoomId::Salon,
+                false,
             )
         };
         assert_eq!(tick(&mut watch, t0), None);
@@ -8456,6 +8486,7 @@ mod tests {
                 &no_sun,
                 now_ms,
                 RoomId::Salon,
+                false,
             )
         };
         assert_eq!(tick(&mut watch, t0, 5.0), None);
@@ -8500,6 +8531,7 @@ mod tests {
             &no_sun,
             now,
             RoomId::Salon,
+            false,
         );
         assert!(
             alert.is_some(),
@@ -8526,6 +8558,7 @@ mod tests {
                 &no_sun,
                 t0 + k * 10 * 60_000,
                 RoomId::Salon,
+                false,
             );
             if k < 12 {
                 assert_eq!(alert, None, "tick {k}");
@@ -8559,6 +8592,145 @@ mod tests {
         assert_eq!(alert.key, "thermal_no_effect_chambre");
         assert_eq!(alert.severity, Severity::Warning);
         assert!(alert.title.contains("Chambre"));
+    }
+
+    /// The salon no-effect alert carries the contextual suffix while the
+    /// chambre puits heat dump emergency latch is engaged (incident 29/12:
+    /// the dump diverted heat to the bedroom and the salon stagnated).
+    #[test]
+    fn no_effect_salon_alert_carries_the_puits_context_suffix() {
+        let learner = learned_learner();
+        let mut watch = RoomNoEffectState::default();
+        let alerts = drive_watch(
+            &mut watch,
+            &learner,
+            START_MS,
+            11,
+            16.0,
+            5.0,
+            Some(19.0),
+            2,
+            RoomId::Salon,
+        );
+        assert!(alerts.iter().all(Option::is_none));
+        let alert = update_no_effect(
+            &mut watch,
+            &learner,
+            &full_heat_obs(16.0, 5.0),
+            Some(19.0),
+            2,
+            &no_sun,
+            START_MS + 12 * 10 * 60_000,
+            RoomId::Salon,
+            true,
+        )
+        .expect("the salon no-effect alert fires at 2 h");
+        assert_eq!(alert.key, "thermal_no_effect_salon");
+        assert!(
+            alert.message.contains(" (délestage puits chambre actif)"),
+            "suffix missing: {}",
+            alert.message
+        );
+    }
+
+    /// Without the puits latch the message keeps its exact historical shape:
+    /// no suffix on either room.
+    #[test]
+    fn no_effect_alert_without_puits_context_has_no_suffix() {
+        let learner = learned_learner();
+        for (room, key) in [
+            (RoomId::Salon, "thermal_no_effect_salon"),
+            (RoomId::Chambre, "thermal_no_effect_chambre"),
+        ] {
+            let mut watch = RoomNoEffectState::default();
+            let alerts = drive_watch(
+                &mut watch,
+                &learner,
+                START_MS,
+                11,
+                16.0,
+                5.0,
+                Some(19.0),
+                2,
+                room,
+            );
+            assert!(alerts.iter().all(Option::is_none));
+            let alert = update_no_effect(
+                &mut watch,
+                &learner,
+                &full_heat_obs(16.0, 5.0),
+                Some(19.0),
+                2,
+                &no_sun,
+                START_MS + 12 * 10 * 60_000,
+                room,
+                false,
+            )
+            .expect("the no-effect alert fires at 2 h");
+            assert_eq!(alert.key, key);
+            assert!(
+                !alert.message.contains("délestage puits chambre actif"),
+                "unexpected suffix: {}",
+                alert.message
+            );
+        }
+    }
+
+    /// Integration through `evaluate`: with the puits emergency latch
+    /// engaged (the trv pass runs earlier in the engine pass), the salon
+    /// alert carries the suffix and the chambre alert never does — the
+    /// call site passes `false` for the chambre watch.
+    #[test]
+    fn evaluate_suffixes_only_the_salon_alert_when_puits_emergency_is_active() {
+        let mut state = EngineState {
+            thermal: ThermalState {
+                salon: learned_learner(),
+                chambre: learned_learner(),
+                ..ThermalState::default()
+            },
+            trv_puits_emergency_active: true,
+            ..EngineState::default()
+        };
+        let mut snap = base_snapshot();
+        snap.salon_temperature = valid(16.0);
+        snap.bedroom_temperature = valid(16.0);
+        snap.outside_temperature = valid(5.0);
+        let config = DomainConfig::default();
+        let heating = heating_decision();
+        let aeration = AerationDecision::default();
+        let mut last = None;
+        for k in 0..=12 {
+            let now_ms = START_MS + k * 10 * 60_000;
+            let context = build_context(&snap, &state, now_ms, &config);
+            last = Some(evaluate(
+                &snap, &mut state, now_ms, &config, &heating, &aeration, &context,
+            ));
+        }
+        let decision = last.expect("at least one tick ran");
+        let salon_alert = decision
+            .alerts
+            .iter()
+            .find(|alert| alert.key == "thermal_no_effect_salon")
+            .expect("the salon no-effect alert fires at 2 h");
+        assert!(
+            salon_alert
+                .message
+                .contains(" (délestage puits chambre actif)"),
+            "salon suffix missing: {}",
+            salon_alert.message
+        );
+        let chambre_alert = decision
+            .alerts
+            .iter()
+            .find(|alert| alert.key == "thermal_no_effect_chambre")
+            .expect("the chambre no-effect alert fires at 2 h");
+        assert!(
+            !chambre_alert
+                .message
+                .contains("délestage puits chambre actif"),
+            "chambre must never carry the suffix: {}",
+            chambre_alert.message
+        );
     }
 
     #[test]

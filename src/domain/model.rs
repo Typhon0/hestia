@@ -240,6 +240,15 @@ pub struct EngineState {
     pub trv_last_external_value: Option<i64>,
     pub trv_last_eval_ms: Option<i64>,
     pub trv_last_recovery_ms: Option<i64>,
+    /// Puits heat-dump emergency latch (anti-yoyo, incident 29/12): entered at
+    /// `starts_last_hour >= 5`, exited only at `<= 3` after a 15 min minimum
+    /// hold, cleared immediately when the puits gates stop being eligible.
+    /// Bool/int only, so `validate_finite` needs no change; legacy payloads
+    /// without these keys deserialize to defaults (zero SQLite migration).
+    #[serde(default)]
+    pub trv_puits_emergency_active: bool,
+    #[serde(default)]
+    pub trv_puits_emergency_since_ms: Option<i64>,
     #[serde(default)]
     pub last_trv_battery_pct: Option<f64>,
     pub valve_lock: ValveLockState,
@@ -361,6 +370,8 @@ impl Default for EngineState {
             trv_last_external_value: None,
             trv_last_eval_ms: None,
             trv_last_recovery_ms: None,
+            trv_puits_emergency_active: false,
+            trv_puits_emergency_since_ms: None,
             last_trv_battery_pct: None,
             valve_lock: ValveLockState::Normal,
             curve_last_shift_change_ms: None,
@@ -700,6 +711,27 @@ mod tests {
         let restored: EngineState = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.trv_exercise, state.trv_exercise);
         assert!(restored.trv_exercise.active());
+    }
+
+    #[test]
+    fn legacy_engine_state_json_without_puits_emergency_deserializes_cleanly() {
+        // A pre-anti-yoyo payload has no `trv_puits_emergency_*` keys: the
+        // fields default instead of failing the whole `kv_state` load.
+        let legacy = r#"{"salon_demand": true, "binary_intervals": []}"#;
+        let state: EngineState = serde_json::from_str(legacy).expect("legacy JSON must load");
+        assert!(!state.trv_puits_emergency_active);
+        assert_eq!(state.trv_puits_emergency_since_ms, None);
+        // Roundtrip preserves a populated emergency latch.
+        let mut state = EngineState::default();
+        state.trv_puits_emergency_active = true;
+        state.trv_puits_emergency_since_ms = Some(1_700_000_000_000);
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: EngineState = serde_json::from_str(&json).unwrap();
+        assert!(restored.trv_puits_emergency_active);
+        assert_eq!(
+            restored.trv_puits_emergency_since_ms,
+            Some(1_700_000_000_000)
+        );
     }
 
     #[test]

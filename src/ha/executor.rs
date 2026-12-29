@@ -989,12 +989,18 @@ fn observation_aliases(command: &Command, request: &ServiceRequest) -> Vec<Strin
     let mut aliases = vec![request.entity_id.clone()];
     match &command.action {
         CommandAction::SetVicareHeatingTarget(_) => {
-            aliases.push(VICARE_TARGET_ENTITY.to_owned());
-            aliases.push(VICARE_CLIMATE_ENTITY.to_owned());
+            // Only the entity actually decoded into `snapshot.vicare_temperature`
+            // (decoder.rs: `climate...heating.attributes.temperature`) may release
+            // `in_flight`: an earlier `state_changed` echo on the written number
+            // entity cleared it while the climate attribute still lagged, causing
+            // a duplicate write on the next evaluation (17/17 pairs in prod).
+            return vec![VICARE_CLIMATE_ENTITY.to_owned()];
         }
         CommandAction::SetDhwTarget(_) => {
-            aliases.push(DHW_TARGET_ENTITY.to_owned());
-            aliases.push(DHW_WATER_HEATER_ENTITY.to_owned());
+            // Same single-entity rule: the decoder reads `snapshot.dhw_target`
+            // from `number...dhw_temperature` only, so the water-heater echo
+            // must not release `in_flight` either.
+            return vec![DHW_TARGET_ENTITY.to_owned()];
         }
         CommandAction::SetVicareMode(_) => {
             aliases.push(VICARE_MODE_ENTITY.to_owned());
@@ -1451,9 +1457,16 @@ mod tests {
             Outcome::Ok
         );
 
+        // The written number entity is NOT a confirmation alias anymore: its
+        // early echo must keep `in_flight` armed (it is not the entity the
+        // decoder reads back into `snapshot.vicare_temperature`).
         assert!(!executor.observe(VICARE_TARGET_ENTITY, "20.9", NOW + 1000));
+        assert!(!executor.observe(VICARE_TARGET_ENTITY, 21.0, NOW + 1500));
         assert_eq!(executor.in_flight_len(), 1);
-        assert!(executor.observe(VICARE_TARGET_ENTITY, 21.0, NOW + 2000));
+        // Only the climate entity releases `in_flight`, and only once converged.
+        assert!(!executor.observe(VICARE_CLIMATE_ENTITY, "20.9", NOW + 1750));
+        assert_eq!(executor.in_flight_len(), 1);
+        assert!(executor.observe(VICARE_CLIMATE_ENTITY, 21.0, NOW + 2000));
         assert_eq!(executor.in_flight_len(), 0);
 
         assert_eq!(
@@ -1463,6 +1476,29 @@ mod tests {
             Outcome::Ok
         );
         assert_eq!(ws.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn dhw_observation_clears_only_on_the_decoded_number_entity() {
+        let ws = Arc::new(FakeTransport::new());
+        let executor = make_executor(all_domains(), 200, 105, &ws, None);
+        assert_eq!(
+            executor
+                .execute(command(CommandAction::SetDhwTarget(52.0)), &snapshot(), NOW)
+                .await,
+            Outcome::Ok
+        );
+
+        // The water-heater entity is NOT a confirmation alias: its echo must
+        // keep `in_flight` armed (the decoder reads `snapshot.dhw_target` from
+        // the number entity only).
+        assert!(!executor.observe(DHW_WATER_HEATER_ENTITY, 52.0, NOW + 1000));
+        assert_eq!(executor.in_flight_len(), 1);
+        // The decoded number entity releases `in_flight` only once converged.
+        assert!(!executor.observe(DHW_TARGET_ENTITY, "51.5", NOW + 1500));
+        assert_eq!(executor.in_flight_len(), 1);
+        assert!(executor.observe(DHW_TARGET_ENTITY, 52.0, NOW + 2000));
+        assert_eq!(executor.in_flight_len(), 0);
     }
 
     #[tokio::test]

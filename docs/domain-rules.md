@@ -76,6 +76,27 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
   - **urgence** : ≥ **5 allumages brûleur/h** → ouverture forcée (conservé) ;
   - **normal** : **désactivé par défaut**
     (`HESTIA_PUITS_NORMAL_ENABLED=false`, décision D-Q5a), configurable.
+  - **Anti-yoyo (incident 29/12)** : l'urgence est un **verrou persistant**
+    (`trv_puits_emergency_active` / `trv_puits_emergency_since_ms` dans
+    `EngineState`, `#[serde(default)]`, zéro migration SQLite) — entrée à
+    `starts_last_hour ≥ 5`, sortie uniquement à `starts_last_hour ≤ 3`
+    **et** après un maintien minimal de **15 min** (`PUITS_MIN_HOLD_MS`,
+    sûr au recul d'horloge : `now_ms < since` ou `since` absent compte
+    comme maintien écoulé) ; toute inéligibilité (hors fenêtre
+    **[08:00, 21:30)** Paris, absence, verrou, aération) **efface
+    immédiatement** le verrou. Fini l'oscillation 5 ↔ 4 de la fenêtre
+    glissante 60 min qui yoyoait le TRV 14 ↔ 25 °C en < 20 min.
+  - **Plafond dynamique** : `puits_limits(target)` = `open =
+    min(cible + 1,5 ; 19,0 °C)`, `closed = open − 0,5 °C` (hystérésis
+    exacte **0,5 °C** ; repli **19,0 / 18,5 °C** si cible `None`) —
+    ex. cible 16,0 °C → **17,5 / 17,0 °C**, cible 17,0 °C →
+    **18,5 / 18,0 °C**. Vanne ouverte : ferme à `≥ open` ; vanne fermée :
+    rouvre à `< closed`.
+  - **`large_delta` neutralisé** pendant le puits **et** sur le tick de
+    sortie (`emergency_exited`) : ni l'ouverture ni la fermeture liée au
+    puits ne court-circuitent l'anti-battement **20 min**. **Inchangés** :
+    `frost`, `locked`, `aeration_active`, `lock_update.force_write` et
+    `exercise_update.force_write` bypassent **toujours** l'anti-battement.
 - **Sécurité radiateur bloqué** (incident 19–20/12) :
   - compteur `accumulated_hot_ms` = temps **effectif** chaudière chaude :
     incrémenté uniquement si `boiler_t ≥ 32 °C`, pompe `on`, hors DHW,
@@ -336,6 +357,18 @@ Machine à états : `Off (10 °C)`, `EveningCharge (50 °C)`,
   `binary_sensor.vitrocrossal_300_cu3a_dhw_circulation_pump` est
   explicitement **blacklistée** du désérialiseur — aucun effet, aucun log
   thermique, même en cas de bascule sauvage on/off.
+- **Confirmation `in_flight` mono-entité (incident 29/12 — doubles
+  écritures ViCare 17/17 paires)** : `SetVicareHeatingTarget` n'est
+  confirmée que par **`climate.vitrocrossal_300_cu3a_heating`** (seule
+  entité lue par le décodeur pour `snapshot.vicare_temperature`, attribut
+  `temperature`) et `SetDhwTarget` que par
+  **`number.vitrocrossal_300_cu3a_dhw_temperature`** (lue pour
+  `snapshot.dhw_target`) — l'echo `state_changed` de l'entité écrite sœur
+  (`number...normal_temperature`,
+  `water_heater...domestic_hot_water`) ne libère **plus** `in_flight` :
+  fini la double écriture à +21..+85 s pendant que l'attribut climatiseur
+  accuse encore du retard (détail des services en
+  [ha-contract.md](ha-contract.md) §3).
 
 ## 8. Modèle thermique auto-appris & suivi du préchauffage (`thermal.rs`)
 
@@ -544,6 +577,13 @@ par inertie dans la bande d'hystérésis. Le mode est choisi par
   `alert_domain()` explicite : `thermal_no_effect_salon` → `Heating`,
   `thermal_no_effect_chambre` → `Trv` (sans cette entrée, le préfixe
   `thermal_` non mappé laisserait l'alerte en shadow permanent).
+  **Suffixe contextuel (incident 29/12)** : si le verrou d'urgence du
+  puits chambre est engagé (`state.trv_puits_emergency_active`, déjà à
+  jour car la passe TRV précède la passe thermique dans
+  `engine::evaluate`), le message de `thermal_no_effect_salon` est
+  suffixé de ` (délestage puits chambre actif)` — **aucun changement de
+  seuil ni de déclenchement**, et **jamais** pour
+  `thermal_no_effect_chambre`.
 - **Lot 5 — reset thermique** : helper partagé
   `ThermalState::reset_room(ThermalRoom::{Salon,Chambre})` (learner +
   `no_effect` + tracker de la pièce, rien d'autre) utilisé par **deux**

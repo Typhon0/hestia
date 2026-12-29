@@ -64,6 +64,15 @@ const PUITS_OPEN_LIMIT_C: f64 = 19.0;
 const PUITS_CLOSED_LIMIT_C: f64 = 18.5;
 const PUITS_WINDOW_START_MIN: u32 = 8 * 60;
 const PUITS_WINDOW_END_MIN: u32 = 21 * 60 + 30;
+/// Anti-yoyo (incident 29/12): the emergency exits only at or below this
+/// start count, not at the entry threshold — the sliding 60 min window made
+/// `starts_last_hour` oscillate 5 ↔ 4 and yoyo the TRV 14 ↔ 25 °C.
+const PUITS_EMERGENCY_EXIT_STARTS: u64 = 3;
+/// Minimum time the emergency stays latched before it can exit (backward-clock
+/// safe: a clock jump backwards cannot pin the emergency forever).
+const PUITS_MIN_HOLD_MS: i64 = 15 * MINUTE_MS;
+/// Dynamic puits ceiling: `min(target + 1.5 °C, PUITS_OPEN_LIMIT_C)`.
+const PUITS_TARGET_OFFSET_C: f64 = 1.5;
 
 const LOW_VOLTAGE_MV: f64 = 2_350.0;
 const CALIBRATION_DELAY_MS: i64 = 15 * 60_000;
@@ -1046,10 +1055,69 @@ struct ControlDecision {
     command: Option<Command>,
 }
 
+/// Dynamic puits demand limits `(open, closed)`: the heat dump opens below
+/// `min(target + PUITS_TARGET_OFFSET_C, PUITS_OPEN_LIMIT_C)` and the hysteresis
+/// band is exactly `PUITS_OPEN_LIMIT_C - PUITS_CLOSED_LIMIT_C` (0.5 °C) wide,
+/// so a `None` target keeps the historical fixed 19.0/18.5 °C limits.
+/// Examples: `Some(16.0) -> (17.5, 17.0)`, `Some(17.0) -> (18.5, 18.0)`,
+/// `Some(19.0) -> (19.0, 18.5)`, `None -> (19.0, 18.5)`.
+fn puits_limits(target: Option<f64>) -> (f64, f64) {
+    let open = match target {
+        Some(t) => (t + PUITS_TARGET_OFFSET_C).min(PUITS_OPEN_LIMIT_C),
+        None => PUITS_OPEN_LIMIT_C,
+    };
+    let closed = open - (PUITS_OPEN_LIMIT_C - PUITS_CLOSED_LIMIT_C);
+    (open, closed)
+}
+
+/// Puits emergency latch (anti-yoyo, incident 29/12): enters when
+/// `starts_last_hour >= PUITS_EMERGENCY_STARTS` and exits only when
+/// `starts_last_hour <= PUITS_EMERGENCY_EXIT_STARTS` **and** the minimum hold
+/// `PUITS_MIN_HOLD_MS` has elapsed — the sliding 60 min window alone made the
+/// start count oscillate across a single threshold and yoyo the TRV.
+///
+/// Returns `(active, exited)`: `exited` is true only on the tick the latch
+/// releases (including an ineligibility clear while active), so the caller can
+/// keep the `large_delta` anti-chatter bypass suppressed for the
+/// return-to-normal write. Any ineligibility (outside the Paris window, away,
+/// locked, aeration) clears the latch immediately. The hold check is
+/// backward-clock safe: a `None` timestamp or `now_ms < since` counts as
+/// elapsed so a clock jump cannot pin the emergency forever.
+fn update_puits_emergency(
+    state: &mut EngineState,
+    starts_last_hour: u64,
+    now_ms: i64,
+    eligible: bool,
+) -> (bool, bool) {
+    let was_active = state.trv_puits_emergency_active;
+    if !eligible {
+        state.trv_puits_emergency_active = false;
+        state.trv_puits_emergency_since_ms = None;
+        return (false, was_active);
+    }
+    if !was_active {
+        if starts_last_hour >= PUITS_EMERGENCY_STARTS {
+            state.trv_puits_emergency_active = true;
+            state.trv_puits_emergency_since_ms = Some(now_ms);
+            return (true, false);
+        }
+        return (false, false);
+    }
+    let hold_elapsed = state
+        .trv_puits_emergency_since_ms
+        .is_none_or(|since| now_ms < since || now_ms.saturating_sub(since) >= PUITS_MIN_HOLD_MS);
+    if starts_last_hour <= PUITS_EMERGENCY_EXIT_STARTS && hold_elapsed {
+        state.trv_puits_emergency_active = false;
+        state.trv_puits_emergency_since_ms = None;
+        return (false, true);
+    }
+    (true, false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_control(
     snapshot: &WorldSnapshot,
-    state: &EngineState,
+    state: &mut EngineState,
     now_ms: i64,
     target: Option<f64>,
     temperature: Option<f64>,
@@ -1069,11 +1137,9 @@ fn build_control(
     let currently_open = state.trv_open_demand;
     let (mut desired_target, mut demand) =
         normal_control(target, temperature, currently_open, aeration_active, frost);
-    let emergency = starts_last_hour >= PUITS_EMERGENCY_STARTS
-        && in_puits_window(now_ms)
-        && !away
-        && !locked
-        && !aeration_active;
+    let eligible = in_puits_window(now_ms) && !away && !locked && !aeration_active;
+    let (emergency, emergency_exited) =
+        update_puits_emergency(state, starts_last_hour, now_ms, eligible);
     let normal_puits = puits_normal_enabled
         && heating_active == Some(true)
         && !away
@@ -1082,12 +1148,13 @@ fn build_control(
     let puits_active = emergency || normal_puits;
 
     if lock_update.force_target.is_none() && puits_active && !frost && !aeration_active {
+        let (puits_open_limit, puits_closed_limit) = puits_limits(target);
         match temperature {
             Some(value) => {
                 let limit = if currently_open {
-                    PUITS_OPEN_LIMIT_C
+                    puits_open_limit
                 } else {
-                    PUITS_CLOSED_LIMIT_C
+                    puits_closed_limit
                 };
                 demand = value < limit;
                 desired_target = Some(if demand {
@@ -1128,10 +1195,15 @@ fn build_control(
     };
     // Suspicion alone is not a lock: ordinary anti-chatter still applies
     // until a locked/forced safety transition requires an immediate write.
+    // `large_delta` never bypasses the anti-chatter while the puits heat dump
+    // is active or just exited: during a heat dump the bedroom is guaranteed
+    // to sit above its target, so the bypass would defeat the 20 min
+    // anti-chatter on every puits write (incident 29/12 yoyo). Frost, lock,
+    // aeration and forced writes always keep their bypass.
     let bypass = frost
         || locked
         || aeration_active
-        || large_delta
+        || (large_delta && !puits_active && !emergency_exited)
         || lock_update.force_write
         || exercise_update.force_write;
     let reason = if lock_update.force_target.is_some() {
@@ -2107,6 +2179,469 @@ mod tests {
                 "at {hour:02}:{minute:02}"
             );
         }
+    }
+
+    /// Dynamic puits limits, pinned in hardcoded literals (never via the
+    /// constants themselves, so mutating a constant moves only one side).
+    #[test]
+    fn puits_limits_are_dynamic_with_half_degree_hysteresis() {
+        assert_eq!(super::puits_limits(Some(16.0)), (17.5, 17.0));
+        assert_eq!(super::puits_limits(Some(17.0)), (18.5, 18.0));
+        assert_eq!(super::puits_limits(Some(19.0)), (19.0, 18.5));
+        // The cap binds above 17.5 °C of target.
+        assert_eq!(super::puits_limits(Some(20.0)), (19.0, 18.5));
+        // No target: historical fixed limits.
+        assert_eq!(super::puits_limits(None), (19.0, 18.5));
+        // Fractional target: the offset applies before the cap.
+        assert_eq!(super::puits_limits(Some(16.5)), (18.0, 17.5));
+    }
+
+    /// Emergency latch state machine, pinned in hardcoded literals: entry at
+    /// exactly 5 starts, exit only at <= 3 starts after exactly 900_000 ms.
+    #[test]
+    fn puits_emergency_latch_hysteresis_and_hold_are_exact() {
+        let mut state = EngineState::default();
+        // Below the entry threshold: stays inactive, no timestamp.
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 4, 1_000_000, true),
+            (false, false)
+        );
+        assert!(!state.trv_puits_emergency_active);
+        assert_eq!(state.trv_puits_emergency_since_ms, None);
+        // Entry at exactly 5 starts.
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 5, 1_000_000, true),
+            (true, false)
+        );
+        assert!(state.trv_puits_emergency_active);
+        assert_eq!(state.trv_puits_emergency_since_ms, Some(1_000_000));
+        // 4 starts (the Dec 29 oscillation) never exits, even after the hold.
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 4, 1_900_000, true),
+            (true, false)
+        );
+        assert!(state.trv_puits_emergency_active);
+        // 3 starts but hold short by 1 ms: stays active.
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 3, 1_899_999, true),
+            (true, false)
+        );
+        assert!(state.trv_puits_emergency_active);
+        // 3 starts and hold exactly elapsed: clean exit, reported once.
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 3, 1_900_000, true),
+            (false, true)
+        );
+        assert!(!state.trv_puits_emergency_active);
+        assert_eq!(state.trv_puits_emergency_since_ms, None);
+        // Once exited, 4 starts does not re-enter (entry needs >= 5).
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 4, 1_901_000, true),
+            (false, false)
+        );
+        // Re-entry at 5 starts restarts the hold from the new timestamp.
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 5, 2_000_000, true),
+            (true, false)
+        );
+        assert_eq!(state.trv_puits_emergency_since_ms, Some(2_000_000));
+    }
+
+    /// The hold check is backward-clock safe: `now_ms < since` (or a missing
+    /// timestamp) counts as elapsed so a clock jump cannot pin the emergency.
+    #[test]
+    fn puits_emergency_hold_is_backward_clock_safe() {
+        let mut state = EngineState::default();
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 5, 1_000_000, true),
+            (true, false)
+        );
+        // Clock jumps back before `since`: hold counts as elapsed, so a low
+        // start count exits instead of pinning the emergency forever.
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 3, 500_000, true),
+            (false, true)
+        );
+        assert!(!state.trv_puits_emergency_active);
+        // Exactly at `since` the hold has just started (elapsed 0): no exit
+        // even at a low start count — pins the strict `now_ms < since`.
+        let mut state = EngineState {
+            trv_puits_emergency_active: true,
+            trv_puits_emergency_since_ms: Some(1_000_000),
+            ..EngineState::default()
+        };
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 3, 1_000_000, true),
+            (true, false)
+        );
+        assert!(state.trv_puits_emergency_active);
+        // A missing `since` timestamp also counts as hold elapsed.
+        let mut state = EngineState {
+            trv_puits_emergency_active: true,
+            trv_puits_emergency_since_ms: None,
+            ..EngineState::default()
+        };
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 3, 500_000, true),
+            (false, true)
+        );
+        // ...but a high start count still keeps the emergency active.
+        let mut state = EngineState {
+            trv_puits_emergency_active: true,
+            trv_puits_emergency_since_ms: None,
+            ..EngineState::default()
+        };
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 4, 500_000, true),
+            (true, false)
+        );
+        assert!(state.trv_puits_emergency_active);
+    }
+
+    /// Any ineligibility clears the latch immediately and reports the exit
+    /// (so the caller suppresses the `large_delta` bypass on that tick).
+    #[test]
+    fn puits_emergency_clears_immediately_when_not_eligible() {
+        let mut state = EngineState {
+            trv_puits_emergency_active: true,
+            trv_puits_emergency_since_ms: Some(1_000_000),
+            ..EngineState::default()
+        };
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 5, 2_000_000, false),
+            (false, true)
+        );
+        assert!(!state.trv_puits_emergency_active);
+        assert_eq!(state.trv_puits_emergency_since_ms, None);
+        // Ineligible while inactive: no-op, no exit reported, and no entry
+        // even at 5 starts.
+        let mut state = EngineState::default();
+        assert_eq!(
+            super::update_puits_emergency(&mut state, 5, 2_000_000, false),
+            (false, false)
+        );
+        assert!(!state.trv_puits_emergency_active);
+        assert_eq!(state.trv_puits_emergency_since_ms, None);
+    }
+
+    /// Exact Dec 29 08:43 → 09:05 UTC replay (incident: 5 bascules 14 ↔ 25 °C
+    /// in 22 min): `starts_last_hour` oscillates 5 → 4 → 5 → 4 → 5 while the
+    /// bedroom sits at 17.3 °C for a 16.0 °C target. The latch must stay
+    /// engaged the whole time and no 14 ↔ 25 °C yoyo may occur.
+    #[test]
+    fn puits_emergency_replay_dec29_oscillating_starts_never_yoyos() {
+        let mut snap = snapshot();
+        snap.bedroom_temperature = valid(17.3);
+        snap.trv_temperature = valid(16.0);
+        let mut state = EngineState::default();
+        // (Paris time, starts_last_hour) — the exact incident oscillation.
+        let ticks = [
+            (paris_ms(8, 43), 5u64),
+            (paris_ms(8, 44), 4),
+            (paris_ms(8, 50), 5),
+            (paris_ms(8, 51), 4),
+            (paris_ms(8, 58), 5),
+            (paris_ms(9, 5), 4),
+        ];
+        let mut writes = Vec::new();
+        for (now_ms, starts) in ticks {
+            let decision = evaluate(
+                &snap,
+                &mut state,
+                now_ms,
+                Some(16.0),
+                Some(true),
+                false,
+                starts,
+                &[],
+            );
+            assert!(
+                state.trv_puits_emergency_active,
+                "latch must hold at starts={starts}"
+            );
+            for command in &decision.commands {
+                if let CommandAction::SetTrvTarget(value) = command.action {
+                    writes.push(value);
+                    // Simulate the executor confirmation + HA echo so the
+                    // next tick observes the write (production loop).
+                    state.trv_last_set_ms = Some(now_ms);
+                    state.trv_last_target_c = Some(value);
+                    snap.trv_temperature = valid(value);
+                }
+            }
+        }
+        // A single write on the first tick: bedroom 17.3 °C is above the
+        // dynamic closed limit 17.0 °C (target 16.0 + 1.5 °C cap, 0.5 °C
+        // hysteresis), so the valve stays closed at 14.0 °C. Every later tick
+        // has already converged — in particular no 25 °C reopening, where the
+        // old fixed 18.5 °C limit plus the large_delta bypass yoyoed 14 ↔ 25.
+        assert_eq!(writes, vec![14.0]);
+        assert!(!state.trv_open_demand);
+    }
+
+    /// Each puits gate closing on an active latch clears it on the very next
+    /// tick: away, locked, aeration, and outside the [08:00, 21:30) window.
+    #[test]
+    fn puits_emergency_exits_immediately_when_gates_close() {
+        let active_state = || EngineState {
+            trv_puits_emergency_active: true,
+            trv_puits_emergency_since_ms: Some(paris_ms(8, 0)),
+            ..EngineState::default()
+        };
+        let mut snap = snapshot();
+        snap.bedroom_temperature = valid(18.0);
+
+        // Away.
+        let mut state = active_state();
+        snap.zone_home = valid(0);
+        evaluate(
+            &snap,
+            &mut state,
+            paris_ms(12, 0),
+            Some(16.0),
+            Some(true),
+            false,
+            5,
+            &[],
+        );
+        assert!(!state.trv_puits_emergency_active, "away clears the latch");
+        assert_eq!(state.trv_puits_emergency_since_ms, None);
+
+        // Locked (physical security switch).
+        let mut state = active_state();
+        snap.zone_home = valid(1);
+        snap.security_valve_locked = valid(true);
+        evaluate(
+            &snap,
+            &mut state,
+            paris_ms(12, 0),
+            Some(16.0),
+            Some(true),
+            false,
+            5,
+            &[],
+        );
+        assert!(!state.trv_puits_emergency_active, "lock clears the latch");
+        assert_eq!(state.trv_puits_emergency_since_ms, None);
+
+        // Aeration.
+        let mut state = active_state();
+        snap.security_valve_locked = valid(false);
+        evaluate(
+            &snap,
+            &mut state,
+            paris_ms(12, 0),
+            Some(16.0),
+            Some(true),
+            true,
+            5,
+            &[],
+        );
+        assert!(
+            !state.trv_puits_emergency_active,
+            "aeration clears the latch"
+        );
+        assert_eq!(state.trv_puits_emergency_since_ms, None);
+
+        // Outside the Paris window (21:30 is exclusive, 07:59 too early).
+        for now_ms in [paris_ms(21, 30), paris_ms(7, 59)] {
+            let mut state = active_state();
+            evaluate(
+                &snap,
+                &mut state,
+                now_ms,
+                Some(16.0),
+                Some(true),
+                false,
+                5,
+                &[],
+            );
+            assert!(
+                !state.trv_puits_emergency_active,
+                "window exit clears the latch"
+            );
+            assert_eq!(state.trv_puits_emergency_since_ms, None);
+        }
+    }
+
+    /// `large_delta` must not bypass the anti-chatter while the puits heat
+    /// dump is active: during a dump the bedroom is guaranteed to sit above
+    /// its target, so the bypass would defeat the 20 min anti-chatter on
+    /// every puits write (incident 29/12). A start count of 4 keeps the
+    /// latch engaged even after the 15 min hold.
+    #[test]
+    fn large_delta_does_not_bypass_antichatter_during_puits() {
+        let mut snap = snapshot();
+        snap.bedroom_temperature = valid(18.0);
+        snap.trv_temperature = valid(25.0);
+        let mut state = EngineState {
+            trv_open_demand: true,
+            trv_last_set_ms: Some(paris_ms(8, 43)),
+            trv_last_target_c: Some(25.0),
+            trv_puits_emergency_active: true,
+            trv_puits_emergency_since_ms: Some(paris_ms(8, 43)),
+            ..EngineState::default()
+        };
+        // 08:48 — 5 min after the last write, starts=4: bedroom 18.0 °C is
+        // above the dynamic open limit 17.5 °C, so the puits wants to close
+        // to 14.0 °C, but the large hot delta must NOT bypass the anti-chatter.
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms(8, 48),
+            Some(16.0),
+            Some(true),
+            false,
+            4,
+            &[],
+        );
+        assert_eq!(decision.desired_target, Some(14.0));
+        assert!(
+            !has_target(&decision, 14.0),
+            "anti-chatter must hold during puits"
+        );
+        assert!(state.trv_puits_emergency_active);
+        // 09:04 — 21 min after the last write and still starts=4 (past the
+        // 15 min hold): the latch holds and the closing write goes through.
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms(9, 4),
+            Some(16.0),
+            Some(true),
+            false,
+            4,
+            &[],
+        );
+        assert!(state.trv_puits_emergency_active, "starts=4 never exits");
+        assert!(has_target(&decision, 14.0));
+    }
+
+    /// On the emergency exit tick the return-to-normal write must respect the
+    /// anti-chatter too (`emergency_exited` keeps `large_delta` suppressed),
+    /// while normal control keeps its `large_delta` bypass afterwards.
+    #[test]
+    fn large_delta_stays_suppressed_on_the_puits_exit_tick() {
+        let mut snap = snapshot();
+        snap.bedroom_temperature = valid(17.3);
+        snap.trv_temperature = valid(25.0);
+        let mut state = EngineState {
+            trv_open_demand: true,
+            trv_last_set_ms: Some(paris_ms(8, 30)),
+            trv_last_target_c: Some(25.0),
+            trv_puits_emergency_active: true,
+            trv_puits_emergency_since_ms: Some(paris_ms(8, 30)),
+            ..EngineState::default()
+        };
+        // 08:46 — 16 min hold elapsed, starts dropped to 3: the latch exits.
+        // Normal control wants the closed target 14.0 °C (bedroom 17.3 > 16.0)
+        // but the last write is only 16 min old: no immediate slam-back.
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms(8, 46),
+            Some(16.0),
+            Some(true),
+            false,
+            3,
+            &[],
+        );
+        assert!(!state.trv_puits_emergency_active, "latch exited");
+        assert_eq!(state.trv_puits_emergency_since_ms, None);
+        assert_eq!(decision.desired_target, Some(14.0));
+        assert!(
+            !has_target(&decision, 14.0),
+            "exit tick must respect the anti-chatter"
+        );
+        // 08:47 — still inside the 20 min anti-chatter but now in normal
+        // control: the large hot delta bypasses it again (pre-existing
+        // behaviour outside puits), so the return write fires.
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms(8, 47),
+            Some(16.0),
+            Some(true),
+            false,
+            3,
+            &[],
+        );
+        assert!(has_target(&decision, 14.0));
+    }
+
+    /// Safety bypasses are preserved while the puits latch is engaged:
+    /// frost, the physical lock switch and aeration always bypass the
+    /// anti-chatter, even inside the 20 min window.
+    #[test]
+    fn frost_lock_and_aeration_keep_their_bypass_during_puits() {
+        let active_state = || EngineState {
+            trv_last_set_ms: Some(paris_ms(8, 43)),
+            trv_last_target_c: Some(25.0),
+            trv_puits_emergency_active: true,
+            trv_puits_emergency_since_ms: Some(paris_ms(8, 43)),
+            ..EngineState::default()
+        };
+        let mut snap = snapshot();
+        snap.bedroom_temperature = valid(18.0);
+        snap.trv_temperature = valid(25.0);
+
+        // Frost: opens to 25 °C immediately despite the recent 14.0 °C write.
+        let mut state = active_state();
+        state.trv_last_target_c = Some(14.0);
+        snap.trv_temperature = valid(14.0);
+        snap.frost_protection = valid(true);
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms(8, 48),
+            Some(16.0),
+            Some(true),
+            false,
+            5,
+            &[],
+        );
+        assert!(has_target(&decision, 25.0), "frost bypasses during puits");
+
+        // Physical lock switch: the latch clears (ineligible) and the write
+        // still bypasses the anti-chatter via `locked` alone — the large hot
+        // delta is suppressed on this exit tick, so only `locked` can explain
+        // the write.
+        let mut state = active_state();
+        snap.frost_protection = valid(false);
+        snap.trv_temperature = valid(25.0);
+        snap.security_valve_locked = valid(true);
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms(8, 48),
+            Some(16.0),
+            Some(true),
+            false,
+            5,
+            &[],
+        );
+        assert!(!state.trv_puits_emergency_active);
+        assert!(has_target(&decision, 14.0), "locked bypasses during puits");
+
+        // Aeration: same isolation — the latch clears and only
+        // `aeration_active` keeps the bypass alive on the exit tick.
+        let mut state = active_state();
+        snap.security_valve_locked = valid(false);
+        let decision = evaluate(
+            &snap,
+            &mut state,
+            paris_ms(8, 48),
+            Some(16.0),
+            Some(true),
+            true,
+            5,
+            &[],
+        );
+        assert!(!state.trv_puits_emergency_active);
+        assert!(
+            has_target(&decision, 14.0),
+            "aeration bypasses during puits"
+        );
     }
 
     #[test]
@@ -3502,11 +4037,12 @@ mod tests {
         assert!(matches!(state.valve_lock, ValveLockState::Normal));
     }
 
-    /// The puits demand limit comparison is strict at exactly 18.5 C (closed).
+    /// The puits demand limit comparison is strict at exactly the dynamic
+    /// closed limit (18.5 C for target 18.0 C: min(18.0 + 1.5, 19.0) - 0.5).
     #[test]
     fn puits_demand_limit_boundary_is_strict() {
         let mut snap = snapshot();
-        snap.bedroom_temperature = valid(18.5); // == PUITS_CLOSED_LIMIT_C
+        snap.bedroom_temperature = valid(18.5); // == closed limit for target 18.0
         let mut state = EngineState::default();
         let decision = evaluate(
             &snap,
