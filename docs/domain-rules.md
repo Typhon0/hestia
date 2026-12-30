@@ -86,12 +86,12 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
     **[08:00, 21:30)** Paris, absence, verrou, aération) **efface
     immédiatement** le verrou. Fini l'oscillation 5 ↔ 4 de la fenêtre
     glissante 60 min qui yoyoait le TRV 14 ↔ 25 °C en < 20 min.
-  - **Plafond dynamique** : `puits_limits(target)` = `open =
-    min(cible + 1,5 ; 19,0 °C)`, `closed = open − 0,5 °C` (hystérésis
-    exacte **0,5 °C** ; repli **19,0 / 18,5 °C** si cible `None`) —
-    ex. cible 16,0 °C → **17,5 / 17,0 °C**, cible 17,0 °C →
-    **18,5 / 18,0 °C**. Vanne ouverte : ferme à `≥ open` ; vanne fermée :
-    rouvre à `< closed`.
+  - **Limites fixes** (incident 30/12 : le plafond dynamique `cible + 1,5 °C`
+    réduisait la surface de décharge et aggravait les cycles courts chaudière
+    — 62 départs / 6,4 min en moyenne le 30/12 — il est reverté) : `open`
+    = **19,0 °C**, `closed` = **18,5 °C** (hystérésis exacte **0,5 °C**),
+    quelle que soit la cible. Vanne ouverte : ferme à `≥ 19,0 °C` ; vanne
+    fermée : rouvre à `< 18,5 °C`.
   - **`large_delta` neutralisé** pendant le puits **et** sur le tick de
     sortie (`emergency_exited`) : ni l'ouverture ni la fermeture liée au
     puits ne court-circuitent l'anti-battement **20 min**. **Inchangés** :

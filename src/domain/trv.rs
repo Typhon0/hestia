@@ -71,8 +71,6 @@ const PUITS_EMERGENCY_EXIT_STARTS: u64 = 3;
 /// Minimum time the emergency stays latched before it can exit (backward-clock
 /// safe: a clock jump backwards cannot pin the emergency forever).
 const PUITS_MIN_HOLD_MS: i64 = 15 * MINUTE_MS;
-/// Dynamic puits ceiling: `min(target + 1.5 °C, PUITS_OPEN_LIMIT_C)`.
-const PUITS_TARGET_OFFSET_C: f64 = 1.5;
 
 const LOW_VOLTAGE_MV: f64 = 2_350.0;
 const CALIBRATION_DELAY_MS: i64 = 15 * 60_000;
@@ -1055,21 +1053,6 @@ struct ControlDecision {
     command: Option<Command>,
 }
 
-/// Dynamic puits demand limits `(open, closed)`: the heat dump opens below
-/// `min(target + PUITS_TARGET_OFFSET_C, PUITS_OPEN_LIMIT_C)` and the hysteresis
-/// band is exactly `PUITS_OPEN_LIMIT_C - PUITS_CLOSED_LIMIT_C` (0.5 °C) wide,
-/// so a `None` target keeps the historical fixed 19.0/18.5 °C limits.
-/// Examples: `Some(16.0) -> (17.5, 17.0)`, `Some(17.0) -> (18.5, 18.0)`,
-/// `Some(19.0) -> (19.0, 18.5)`, `None -> (19.0, 18.5)`.
-fn puits_limits(target: Option<f64>) -> (f64, f64) {
-    let open = match target {
-        Some(t) => (t + PUITS_TARGET_OFFSET_C).min(PUITS_OPEN_LIMIT_C),
-        None => PUITS_OPEN_LIMIT_C,
-    };
-    let closed = open - (PUITS_OPEN_LIMIT_C - PUITS_CLOSED_LIMIT_C);
-    (open, closed)
-}
-
 /// Puits emergency latch (anti-yoyo, incident 29/12): enters when
 /// `starts_last_hour >= PUITS_EMERGENCY_STARTS` and exits only when
 /// `starts_last_hour <= PUITS_EMERGENCY_EXIT_STARTS` **and** the minimum hold
@@ -1148,13 +1131,17 @@ fn build_control(
     let puits_active = emergency || normal_puits;
 
     if lock_update.force_target.is_none() && puits_active && !frost && !aeration_active {
-        let (puits_open_limit, puits_closed_limit) = puits_limits(target);
         match temperature {
             Some(value) => {
+                // Fixed 19.0/18.5 °C limits (incident 30/12: the dynamic
+                // target + 1.5 °C cap shrank the heat-dump surface and
+                // worsened boiler short-cycles — 62 starts / 6.4 min avg).
+                // The anti-yoyo latch and the large_delta suppression keep
+                // this wide band from yoyoing.
                 let limit = if currently_open {
-                    puits_open_limit
+                    PUITS_OPEN_LIMIT_C
                 } else {
-                    puits_closed_limit
+                    PUITS_CLOSED_LIMIT_C
                 };
                 demand = value < limit;
                 desired_target = Some(if demand {
@@ -2181,19 +2168,84 @@ mod tests {
         }
     }
 
-    /// Dynamic puits limits, pinned in hardcoded literals (never via the
-    /// constants themselves, so mutating a constant moves only one side).
+    /// Fixed puits limits (incident 30/12: the dynamic target + 1.5 °C cap
+    /// was reverted), pinned in hardcoded literals (never via the constants
+    /// themselves, so mutating a constant moves only one side): the heat dump
+    /// uses 19.0/18.5 °C whatever the bedroom target.
     #[test]
-    fn puits_limits_are_dynamic_with_half_degree_hysteresis() {
-        assert_eq!(super::puits_limits(Some(16.0)), (17.5, 17.0));
-        assert_eq!(super::puits_limits(Some(17.0)), (18.5, 18.0));
-        assert_eq!(super::puits_limits(Some(19.0)), (19.0, 18.5));
-        // The cap binds above 17.5 °C of target.
-        assert_eq!(super::puits_limits(Some(20.0)), (19.0, 18.5));
-        // No target: historical fixed limits.
-        assert_eq!(super::puits_limits(None), (19.0, 18.5));
-        // Fractional target: the offset applies before the cap.
-        assert_eq!(super::puits_limits(Some(16.5)), (18.0, 17.5));
+    fn puits_limits_are_fixed_at_19_0_and_18_5_regardless_of_target() {
+        // Valve closed: reopens only below the fixed closed limit 18.5 °C —
+        // at exactly 18.5 °C it stays closed, for any target.
+        for (target, closed) in [(16.0_f64, 14.0_f64), (18.0, 16.0)] {
+            let mut snap = snapshot();
+            snap.bedroom_temperature = valid(18.5);
+            let mut state = EngineState::default();
+            let at_limit = evaluate(
+                &snap,
+                &mut state,
+                paris_ms(12, 0),
+                Some(target),
+                Some(true),
+                false,
+                5,
+                &[],
+            );
+            assert_eq!(at_limit.desired_target, Some(closed), "target {target}");
+            assert!(!state.trv_open_demand, "target {target}");
+
+            snap.bedroom_temperature = valid(18.4);
+            let mut state = EngineState::default();
+            let below = evaluate(
+                &snap,
+                &mut state,
+                paris_ms(12, 0),
+                Some(target),
+                Some(true),
+                false,
+                5,
+                &[],
+            );
+            assert_eq!(below.desired_target, Some(25.0), "target {target}");
+            assert!(state.trv_open_demand, "target {target}");
+        }
+        // Valve open: closes only at or above the fixed open limit 19.0 °C —
+        // at exactly 19.0 °C it closes, below it stays open.
+        let mut snap = snapshot();
+        snap.bedroom_temperature = valid(19.0);
+        let mut state = EngineState {
+            trv_open_demand: true,
+            ..EngineState::default()
+        };
+        let at_limit = evaluate(
+            &snap,
+            &mut state,
+            paris_ms(12, 0),
+            Some(16.0),
+            Some(true),
+            false,
+            5,
+            &[],
+        );
+        assert_eq!(at_limit.desired_target, Some(14.0));
+        assert!(!state.trv_open_demand);
+
+        snap.bedroom_temperature = valid(18.9);
+        let mut state = EngineState {
+            trv_open_demand: true,
+            ..EngineState::default()
+        };
+        let below = evaluate(
+            &snap,
+            &mut state,
+            paris_ms(12, 0),
+            Some(16.0),
+            Some(true),
+            false,
+            5,
+            &[],
+        );
+        assert_eq!(below.desired_target, Some(25.0));
+        assert!(state.trv_open_demand);
     }
 
     /// Emergency latch state machine, pinned in hardcoded literals: entry at
@@ -2370,13 +2422,14 @@ mod tests {
                 }
             }
         }
-        // A single write on the first tick: bedroom 17.3 °C is above the
-        // dynamic closed limit 17.0 °C (target 16.0 + 1.5 °C cap, 0.5 °C
-        // hysteresis), so the valve stays closed at 14.0 °C. Every later tick
-        // has already converged — in particular no 25 °C reopening, where the
-        // old fixed 18.5 °C limit plus the large_delta bypass yoyoed 14 ↔ 25.
-        assert_eq!(writes, vec![14.0]);
-        assert!(!state.trv_open_demand);
+        // A single write on the first tick: bedroom 17.3 °C is below the
+        // fixed closed limit 18.5 °C, so the heat dump opens to 25.0 °C.
+        // Every later tick has already converged (17.3 °C stays below the
+        // fixed open limit 19.0 °C, the valve held open by the latch) —
+        // zero yoyo 14 ↔ 25, which the large_delta bypass alone used to
+        // cause on every oscillation of the sliding start count.
+        assert_eq!(writes, vec![25.0]);
+        assert!(state.trv_open_demand);
     }
 
     /// Each puits gate closing on an active latch clears it on the very next
@@ -2472,7 +2525,7 @@ mod tests {
     #[test]
     fn large_delta_does_not_bypass_antichatter_during_puits() {
         let mut snap = snapshot();
-        snap.bedroom_temperature = valid(18.0);
+        snap.bedroom_temperature = valid(19.5);
         snap.trv_temperature = valid(25.0);
         let mut state = EngineState {
             trv_open_demand: true,
@@ -2482,8 +2535,8 @@ mod tests {
             trv_puits_emergency_since_ms: Some(paris_ms(8, 43)),
             ..EngineState::default()
         };
-        // 08:48 — 5 min after the last write, starts=4: bedroom 18.0 °C is
-        // above the dynamic open limit 17.5 °C, so the puits wants to close
+        // 08:48 — 5 min after the last write, starts=4: bedroom 19.5 °C is
+        // above the fixed open limit 19.0 °C, so the puits wants to close
         // to 14.0 °C, but the large hot delta must NOT bypass the anti-chatter.
         let decision = evaluate(
             &snap,
@@ -4037,12 +4090,12 @@ mod tests {
         assert!(matches!(state.valve_lock, ValveLockState::Normal));
     }
 
-    /// The puits demand limit comparison is strict at exactly the dynamic
-    /// closed limit (18.5 C for target 18.0 C: min(18.0 + 1.5, 19.0) - 0.5).
+    /// The puits demand limit comparison is strict at exactly the fixed
+    /// closed limit (18.5 C, whatever the target).
     #[test]
     fn puits_demand_limit_boundary_is_strict() {
         let mut snap = snapshot();
-        snap.bedroom_temperature = valid(18.5); // == closed limit for target 18.0
+        snap.bedroom_temperature = valid(18.5); // == fixed closed limit
         let mut state = EngineState::default();
         let decision = evaluate(
             &snap,
