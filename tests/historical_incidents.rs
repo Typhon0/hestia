@@ -337,6 +337,7 @@ fn anomaly_snapshot(now: i64) -> hestia::domain::model::WorldSnapshot {
     snapshot.trv_current_temperature = valid(14.5);
     snapshot.bedroom_temperature = valid(13.4);
     snapshot.boiler_temperature = valid(40.0);
+    snapshot.burner = valid(true);
     snapshot.zone_home = valid(1);
     snapshot.absence_forced = valid(false);
     snapshot.trv_battery = valid(100.0);
@@ -350,8 +351,8 @@ fn t17_auto_recovery_is_nonblocking_and_hot_time_survives_short_cold_pauses() {
     let snapshot = anomaly_snapshot(now);
     let mut state = EngineState {
         valve_lock: ValveLockState::Suspecting {
-            anomaly_since_ms: now - 900_000,
-            accumulated_hot_ms: 899_000,
+            anomaly_since_ms: now - 2_100_000,
+            accumulated_hot_ms: 2_099_000,
             last_hot_boiler_ms: Some(now - 1_000),
             last_recovery_ms: None,
         },
@@ -419,6 +420,7 @@ fn t17_auto_recovery_is_nonblocking_and_hot_time_survives_short_cold_pauses() {
     };
     let mut cold_snapshot = snapshot.clone();
     cold_snapshot.boiler_temperature = valid(30.0);
+    cold_snapshot.burner = valid(false);
     let _ = trv::evaluate(
         &cold_snapshot,
         &mut paused,
@@ -435,7 +437,7 @@ fn t17_auto_recovery_is_nonblocking_and_hot_time_survives_short_cold_pauses() {
         last_hot_boiler_ms, ..
     } = &mut paused.valve_lock
     {
-        *last_hot_boiler_ms = Some(now - 660_000);
+        *last_hot_boiler_ms = Some(now - 960_000);
     }
     let _ = trv::evaluate(
         &cold_snapshot,
@@ -658,8 +660,8 @@ fn t06_stuck_radiator_locks_without_timed_rearm_and_rearms_on_physical_proof() {
     snapshot.trv_battery = valid(20.0);
     let mut state = EngineState {
         valve_lock: ValveLockState::Suspecting {
-            anomaly_since_ms: now - 35 * 60_000,
-            accumulated_hot_ms: 2_099_000,
+            anomaly_since_ms: now - 70 * 60_000,
+            accumulated_hot_ms: 4_199_000,
             last_hot_boiler_ms: Some(now - 1_000),
             last_recovery_ms: Some(now - 3_600_000),
         },

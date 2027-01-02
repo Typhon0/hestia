@@ -317,9 +317,11 @@ pub enum CycleHealth {
 
 /// Persistent safety state for the bedroom radiator valve.
 ///
-/// `accumulated_hot_ms` counts effective hot-boiler time, not wall-clock time.
-/// `AutoRecovering` is intentionally non-blocking: the runtime schedules a
-/// wake-up at the resume timestamp instead of blocking a worker for twenty seconds.
+/// `accumulated_hot_ms` counts effective hot-boiler-and-burner-on time (only
+/// samples with boiler ≥ 32 °C AND burner on increment it), not wall-clock
+/// time. `AutoRecovering` is intentionally non-blocking: the runtime schedules
+/// a wake-up at the resume timestamp instead of blocking a worker for twenty
+/// seconds.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ValveLockState {

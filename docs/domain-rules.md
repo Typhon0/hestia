@@ -111,32 +111,46 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
     puits ne court-circuitent l'anti-battement **20 min**. **Inchangés** :
     `frost`, `locked`, `aeration_active`, `lock_update.force_write` et
     `exercise_update.force_write` bypassent **toujours** l'anti-battement.
-- **Sécurité radiateur bloqué** (incident 19–20/12) :
-  - compteur `accumulated_hot_ms` = temps **effectif** chaudière chaude :
-    incrémenté uniquement si `boiler_t ≥ 32 °C`, pompe `on`, hors DHW,
+- **Sécurité radiateur bloqué** (incident 19–20/12, durci le 02/01/2027 —
+  incident 01–02/01/2027 : 16/16 événements `valve-lock safety` étaient des
+  **faux positifs**, éliminés par la condition `burner == on` et les seuils
+  relevés ; gap anti-cycle-court maximal mesuré : **11,0 min OFF**) :
+  - compteur `accumulated_hot_ms` = temps **effectif** chaudière chaude
+    **et brûleur allumé** : incrémenté uniquement si `boiler_t ≥ 32 °C`
+    **ET** `burner == on` (logique de Kleene à 3 valeurs : `Unavailable` /
+    `Unknown` sur le brûleur **ou** la chaudière **met en pause** le compteur
+    sans l'incrémenter ni le réinitialiser), pompe `on`, hors DHW,
     TRV ≥ **24 °C**, chambre et corps de chauffe froids
     (`< max(chb_t + 1,5 ; 18,0 °C)` — seuil corps froid **dynamique**) ;
   - **garde « démarrage à froid »** (incident 28/12 — faux `trv_valve_locked`
     à 09:39 sur une maison vide qui se réchauffait normalement, +5,3 °C en
     3 h 30) : la forme d'anomalie est **supprimée** (`&& !bedroom_is_rising`
     dans `anomaly_input`) tant que la chambre présente une hausse nette
-    **≥ 0,5 °C** sur les **30 dernières minutes** (`ANOMALY_MIN_RISE_C` /
-    `ANOMALY_RISE_WINDOW_MS`), ancrée sur l'échantillon `chambre` valide le
-    **plus ancien** de la fenêtre (un creux suivi d'un rebond vers la ligne
-    de base ne réarme pas la suspicion) ; échantillons non finis, futurs ou
-    plus vieux que la fenêtre ignorés (âge calculé par `checked_sub`) ;
+    **≥ 0,4 °C** sur les **30 dernières minutes** (`ANOMALY_MIN_RISE_C` /
+    `ANOMALY_RISE_WINDOW_MS`, avec tolérance IEEE-754 `ANOMALY_RISE_EPSILON_C`
+    = 1e-9 : les vraies paires Aqara +0,4 °C comme 16,0 → 16,4 soustraient à
+    0,3999999999999986 < 0,4_f64 — sans epsilon ~40 % des vraies hausses
+    +0,4 °C seraient silencieusement rejetées), ancrée sur l'échantillon
+    `chambre` valide le **plus ancien** de la fenêtre (un creux suivi d'un
+    rebond vers la ligne de base ne réarme pas la suspicion) ; échantillons
+    non finis, futurs ou plus vieux que la fenêtre ignorés (âge calculé par
+    `checked_sub`) ;
     **sans échantillon valide dans la fenêtre** (démarrage à froid du daemon,
     historique vide), la garde est **inactive** (`false`) et le comportement
     de sécurité d'avant est **inchangé** — une chambre stable ou qui refroidit
-    continue de verrouiller après 35 min effectives ;
-  - une baisse transitoire `< 32 °C` **met en pause** le compteur **sans le
-    réinitialiser** ; seul un retour `< 32 °C` **continu ≥ 10 min** (ou la
-    fin de la demande de chauffe) le remet à zéro — immunité au clignotement
-    de `boiler_t` ;
-  - **auto-rattrapage non bloquant à 15 min effectives** (900 000 ms, max
-    **1×/h**) : état `AutoRecovering`, séquence **5 °C → 20 s → 25 °C**
-    pilotée par `resume_at_ms` (**zéro `sleep`** dans la boucle) ;
-  - **verrouillage à 35 min effectives** (2 100 000 ms) : état `Locked`,
+    continue de verrouiller après 70 min effectives ;
+  - une baisse transitoire `< 32 °C` **ou** un brûleur `off` **met en pause**
+    le compteur **sans le réinitialiser** ; seul un retour `< 32 °C` **ou**
+    brûleur `off` **continu ≥ 15 min** (`COLD_RESET_MS`, ou la fin de la
+    demande de chauffe) le remet à zéro — immunité au clignotement de
+    `boiler_t` et aux cycles courts brûleur ;
+  - **auto-rattrapage non bloquant à 35 min effectives** (`RECOVERY_HOT_MS`
+    = 2 100 000 ms, max **1×/h**) : état `AutoRecovering`, séquence
+    **5 °C → 20 s → 25 °C** pilotée par `resume_at_ms` (**zéro `sleep`**
+    dans la boucle) — fenêtre de **35 min** pour prouver que la chambre se
+    réchauffe avant tout verrouillage ;
+  - **verrouillage à 70 min effectives** (`LOCK_HOT_MS` = 4 200 000 ms,
+    soit 35 min de plus que le seuil d'auto-rattrapage) : état `Locked`,
     appel chambre coupé, miroir `input_boolean.securite_vanne_chambre_bloquee`
     écrit pour le dashboard et le rollback ;
   - **réarmement bloqué en absence** (pas de réarmement temporisé sauvage) ;

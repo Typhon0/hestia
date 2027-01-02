@@ -46,51 +46,65 @@ exclude_re = [
   # true on that arm and the mutated guard never changes behavior.
   # Genuinely equivalent mutant; the guard->false sibling remains tested.
   'src/domain/heating\.rs:1079:21: replace match guard demands\.frost with true',
-  # Lot 2 triage (trv.rs:122, was 124 before the 30/12 fixed-limits revert, was
-  # 115 before the 29/12 puits anti-yoyo, was 111 before the 28/12 cold-start
-  # guard, was 92 before Lot 4): TrvDecision::empty() builds
+  # Lot 2 triage (trv.rs:126, was 123 before the 02/01/2027 IEEE-754 rise
+  # epsilon, was 122 before the 02/01/2027 valve-lock false-positive fix,
+  # was 124 before the 30/12 fixed-limits revert, was 115 before the 29/12
+  # puits anti-yoyo, was 111 before the 28/12 cold-start guard, was 92
+  # before Lot 4): TrvDecision::empty() builds
   # exactly the derived Default (every field None/false/empty) — field-for-field
   # identical, so no test can observe a difference. Genuinely equivalent mutant.
-  'src/domain/trv\.rs:122:9: replace TrvDecision::empty',
-  # Lot 2 triage (trv.rs:515, was 517 before the 30/12 fixed-limits revert, was
-  # 508 before the 29/12 puits anti-yoyo, was 504 before the 28/12 cold-start
-  # guard, was 426 before Lot 4): `Some(count) => count > 0`
+  'src/domain/trv\.rs:126:9: replace TrvDecision::empty',
+  # Lot 2 triage (trv.rs:519, was 516 before the 02/01/2027 IEEE-754 rise
+  # epsilon, was 515 before the 02/01/2027 valve-lock false-positive fix,
+  # was 517 before the 30/12 fixed-limits revert, was 508 before the 29/12
+  # puits anti-yoyo, was 504 before the 28/12 cold-start guard, was 426
+  # before Lot 4): `Some(count) => count > 0`
   # mutated to `>=` only differs at count == 0, but zone_home == Some(0) forces
   # is_away() true, which early-returns false before this match is ever
   # reached. Unreachable difference — genuinely equivalent mutant.
-  'src/domain/trv\.rs:515:30: replace > with >= in is_returning_home',
-  # Lot 2 triage (trv.rs:1292, was 1305 before the 30/12 fixed-limits revert,
+  'src/domain/trv\.rs:519:30: replace > with >= in is_returning_home',
+  # Lot 2 triage (trv.rs:1314, was 1309 before the 02/01/2027 IEEE-754 rise
+  # epsilon, was 1292 before the 02/01/2027 valve-lock false-positive fix,
+  # was 1305 before the 30/12 fixed-limits revert,
   # was 1233 before the 29/12 puits anti-yoyo, was 1199 before the 28/12
   # cold-start guard, was 1196 before Lot 5, was 928 before Lot 4): the first `<` of
   # `now_ms < last || elapsed < ANTICHATTER_MS` mutated to `<=`/`==` never
   # changes the outcome: at now == last the elapsed disjunct (0 < ANTICHATTER)
   # already blocks, and for now < last the saturating subtraction yields a
   # negative elapsed that is still < ANTICHATTER. Genuinely equivalent.
-  'src/domain/trv\.rs:1292:27: replace < with (<=|==) in make_target_command',
-  # Lot 2 triage (trv.rs:1348, was 1361 before the 30/12 fixed-limits revert,
+  'src/domain/trv\.rs:1314:27: replace < with (<=|==) in make_target_command',
+  # Lot 2 triage (trv.rs:1370, was 1365 before the 02/01/2027 IEEE-754 rise
+  # epsilon, was 1348 before the 02/01/2027 valve-lock false-positive fix,
+  # was 1361 before the 30/12 fixed-limits revert,
   # was 1289 before the 29/12 puits anti-yoyo, was 1255 before the 28/12
   # cold-start guard, was 1252 before Lot 5, was 984 before Lot 4):
   # `now_ms < stored`
   # mutated to `<=` in track_since only differs at now == stored, where the
   # reset writes Some(now_ms) == Some(stored) — the identical value.
   # Genuinely equivalent.
-  'src/domain/trv\.rs:1348:32: replace < with <= in track_since',
-  # Lot 2 triage (trv.rs:1542, was 1555 before the 30/12 fixed-limits revert,
+  'src/domain/trv\.rs:1370:32: replace < with <= in track_since',
+  # Lot 2 triage (trv.rs:1564, was 1559 before the 02/01/2027 IEEE-754 rise
+  # epsilon, was 1542 before the 02/01/2027 valve-lock false-positive fix,
+  # was 1555 before the 30/12 fixed-limits revert,
   # was 1483 before the 29/12 puits anti-yoyo, was 1449 before the 28/12
   # cold-start guard, was 1446 before Lot 5, was 1178 before Lot 4): same
   # masked-disjunct
-  # structure as trv.rs:1292 for the external-value cooldown
+  # structure as trv.rs:1314 for the external-value cooldown
   # (`now_ms < last_sync || elapsed < EXTERNAL_COOLDOWN_MS`). Genuinely
   # equivalent mutants.
-  'src/domain/trv\.rs:1542:19: replace < with (<=|==) in external_temperature_command',
-  # Lot 2 triage (trv.rs:1678, was 1691 before the 30/12 fixed-limits revert,
+  'src/domain/trv\.rs:1564:19: replace < with (<=|==) in external_temperature_command',
+  # Lot 2 triage (trv.rs:1700, was 1695 before the 02/01/2027 IEEE-754 rise
+  # epsilon, was 1678 before the 02/01/2027 valve-lock false-positive fix,
+  # was 1691 before the 30/12 fixed-limits revert,
   # was 1619 before the 29/12 puits anti-yoyo, was 1585 before the 28/12
   # cold-start guard, was 1582 before Lot 5, was 1314 before Lot 4): same
   # masked-disjunct
   # structure for the calibration backward-clock guard (`now_ms < since ||
   # elapsed < CALIBRATION_DELAY_MS`). Genuinely equivalent mutants.
-  'src/domain/trv\.rs:1678:23: replace < with (<=|==) in calibration_alert',
-  # Lot 4 triage (trv.rs:1195, was 1208 before the 30/12 fixed-limits revert,
+  'src/domain/trv\.rs:1700:23: replace < with (<=|==) in calibration_alert',
+  # Lot 4 triage (trv.rs:1217, was 1212 before the 02/01/2027 IEEE-754 rise
+  # epsilon, was 1195 before the 02/01/2027 valve-lock false-positive fix,
+  # was 1208 before the 30/12 fixed-limits revert,
   # was 1136 before the 29/12 puits anti-yoyo, was 1102 before the 28/12
   # cold-start guard, was 1099 before Lot 5): the last two
   # disjuncts of the bypass chain
@@ -105,7 +119,7 @@ exclude_re = [
   # the `(large_delta && !puits_active && !emergency_exited)` disjunct earlier
   # in the chain, which does not affect this argument. Genuinely equivalent
   # mutant. Line-anchored on purpose.
-  'src/domain/trv\.rs:1195:9: replace \|\| with && in build_control',
+  'src/domain/trv\.rs:1217:9: replace \|\| with && in build_control',
   # Lot 2 triage (curve.rs:229): `error.abs() < MIN_SALON_ERROR_C` mutated to
   # `<=` only differs when |target - salon| == fl(0.8) exactly. The proposal
   # gate requires target >= 18.5, so salon = target ∓ fl(0.8) >= 17.7 > 16;

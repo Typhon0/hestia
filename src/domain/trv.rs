@@ -84,10 +84,14 @@ const ANOMALY_BEDROOM_MARGIN_C: f64 = 0.5;
 const ANOMALY_CURRENT_OFFSET_C: f64 = 1.5;
 const ANOMALY_CURRENT_FLOOR_C: f64 = 18.0;
 const ANOMALY_RISE_WINDOW_MS: i64 = 30 * MINUTE_MS;
-const ANOMALY_MIN_RISE_C: f64 = 0.5;
-const RECOVERY_HOT_MS: i64 = 15 * 60_000;
-const LOCK_HOT_MS: i64 = 35 * 60_000;
-const COLD_RESET_MS: i64 = 10 * 60_000;
+const ANOMALY_MIN_RISE_C: f64 = 0.4;
+/// IEEE-754 tolerance: real +0.4 °C pairs (e.g. 16.0 → 16.4) subtract to
+/// 0.3999999999999986 < 0.4_f64 — relax the threshold to not reject them.
+const ANOMALY_RISE_EPSILON_C: f64 = 1e-9;
+const RECOVERY_HOT_MS: i64 = 35 * MINUTE_MS;
+const LOCK_HOT_MINUTES: i64 = 70;
+const LOCK_HOT_MS: i64 = LOCK_HOT_MINUTES * MINUTE_MS;
+const COLD_RESET_MS: i64 = 15 * MINUTE_MS;
 const RECOVERY_RESUME_MS: i64 = 20_000;
 const RECOVERY_INTERVAL_MS: i64 = 60 * 60_000;
 const RECOVERY_CLOSED_TARGET_C: f64 = 5.0;
@@ -549,9 +553,14 @@ fn in_puits_window(now_ms: i64) -> bool {
 
 #[derive(Debug, Clone, Copy)]
 struct AnomalyInput {
-    /// All non-boiler conditions.  Keeping this separate from `hot` lets a
-    /// short cold boiler pause retain the existing suspicion.
+    /// All non-boiler/burner conditions.  Keeping this separate from `hot`
+    /// lets a short cold boiler or burner-off pause retain the existing
+    /// suspicion.
     shape: bool,
+    /// Kleene 3-valued "effective hot": `Some(true)` only when the boiler is
+    /// at or above 32 °C AND the burner is on; `Some(false)` when either is
+    /// definitively cold/off; `None` when either reading is unavailable
+    /// (pauses the counter without incrementing or resetting).
     hot: Option<bool>,
     full: bool,
 }
@@ -579,7 +588,9 @@ fn bedroom_is_rising(state: &EngineState, current_bedroom: f64, now_ms: i64) -> 
         })
         .min_by_key(|sample| sample.ts_ms);
     match anchor {
-        Some(sample) => current_bedroom - sample.temp_c >= ANOMALY_MIN_RISE_C,
+        Some(sample) => {
+            current_bedroom - sample.temp_c >= ANOMALY_MIN_RISE_C - ANOMALY_RISE_EPSILON_C
+        }
         None => false,
     }
 }
@@ -605,7 +616,13 @@ fn anomaly_input(
         | Some(VicareMode::Standby)
         | None => true,
     };
-    let hot = boiler.map(|value| value >= ANOMALY_MIN_BOILER_C);
+    let hot_boiler = boiler.map(|value| value >= ANOMALY_MIN_BOILER_C);
+    let burner_on = snapshot.burner.valid().copied();
+    let hot = match (hot_boiler, burner_on) {
+        (Some(true), Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        _ => None,
+    };
     let shape = match (
         heating_active,
         bedroom_target,
@@ -688,10 +705,13 @@ fn physical_rearm(snapshot: &WorldSnapshot, previous_battery_pct: Option<f64>) -
 
 /// Advance the persistent valve safety state without sleeping or doing I/O.
 ///
-/// Invariants: only boiler samples at or above 32°C add effective hot time;
-/// a cold gap shorter than ten minutes retains it, while a continuous gap at
-/// or above ten minutes clears it.  Auto-recovery is a timestamped,
-/// non-blocking state, and `Locked` has no wall-clock rearm path.
+/// Invariants: only samples with the boiler at or above 32°C AND the burner
+/// on add effective hot time (Kleene 3-valued logic: an unavailable boiler
+/// or burner pauses the counter without incrementing or resetting it); a
+/// cold/off gap shorter than fifteen minutes retains it, while a continuous
+/// gap at or above fifteen minutes clears it.  Auto-recovery is a
+/// timestamped, non-blocking state, and `Locked` has no wall-clock rearm
+/// path.
 #[allow(clippy::too_many_arguments)]
 fn update_valve_lock(
     snapshot: &WorldSnapshot,
@@ -802,7 +822,9 @@ fn advance_valve_lock(
             if accumulated >= LOCK_HOT_MS {
                 state.valve_lock = ValveLockState::Locked {
                     locked_at_ms: now_ms,
-                    reason: "35 minutes of effective hot-boiler anomaly".to_owned(),
+                    reason: format!(
+                        "{LOCK_HOT_MINUTES} minutes of effective hot-boiler and burner anomaly"
+                    ),
                 };
                 update.force_target = Some(RECOVERY_CLOSED_TARGET_C);
                 update.force_write = true;
@@ -1740,7 +1762,7 @@ fn collect_alerts(
             "trv_valve_locked",
             Severity::Critical,
             "Bedroom TRV locked",
-            "Effective hot-boiler anomaly reached 35 minutes; bedroom demand is cut",
+            "Effective hot-boiler and burner anomaly reached 70 minutes; bedroom demand is cut",
         ));
     }
     if update.return_reminder
@@ -1865,6 +1887,7 @@ mod tests {
         snapshot.trv_hvac_state = valid("off".to_owned());
         snapshot.window_detection = valid(false);
         snapshot.boiler_temperature = valid(20.0);
+        snapshot.burner = valid(false);
         snapshot.circulation_pump = valid(false);
         snapshot.dhw_charging = valid(false);
         snapshot.frost_protection = valid(false);
@@ -1963,6 +1986,7 @@ mod tests {
         snapshot.trv_temperature = valid(25.0);
         snapshot.trv_current_temperature = valid(17.0);
         snapshot.boiler_temperature = valid(40.0);
+        snapshot.burner = valid(true);
         snapshot.circulation_pump = valid(true);
         snapshot.dhw_charging = valid(false);
         snapshot
@@ -2710,12 +2734,12 @@ mod tests {
             _ => panic!("anomaly should enter Suspecting"),
         }
 
-        let recovery_time = NOW + 15 * MINUTE_MS;
+        let recovery_time = NOW + 35 * MINUTE_MS;
         let recovery = evaluate_anomaly(&snapshot, &mut state, recovery_time, &[]);
         assert!(has_target(&recovery, 5.0));
         let resume_at = match &state.valve_lock {
             ValveLockState::AutoRecovering { resume_at_ms, .. } => *resume_at_ms,
-            _ => panic!("15 effective hot minutes should enter AutoRecovering"),
+            _ => panic!("35 effective hot minutes should enter AutoRecovering"),
         };
         assert_eq!(resume_at, recovery_time + 20_000);
 
@@ -2740,13 +2764,14 @@ mod tests {
     }
 
     #[test]
-    fn continuous_cold_for_ten_minutes_resets_effective_hot_time() {
+    fn continuous_cold_for_fifteen_minutes_resets_effective_hot_time() {
         let mut snapshot = anomaly_snapshot();
         let mut state = EngineState::default();
         evaluate_anomaly(&snapshot, &mut state, NOW, &[]);
         evaluate_anomaly(&snapshot, &mut state, NOW + 10 * MINUTE_MS, &[]);
 
         snapshot.boiler_temperature = valid(20.0);
+        snapshot.burner = valid(false);
         evaluate_anomaly(&snapshot, &mut state, NOW + 11 * MINUTE_MS, &[]);
         match &state.valve_lock {
             ValveLockState::Suspecting {
@@ -2755,7 +2780,7 @@ mod tests {
             _ => panic!("short cold pause must retain Suspecting"),
         }
 
-        evaluate_anomaly(&snapshot, &mut state, NOW + 21 * MINUTE_MS, &[]);
+        evaluate_anomaly(&snapshot, &mut state, NOW + 25 * MINUTE_MS, &[]);
         match &state.valve_lock {
             ValveLockState::Suspecting {
                 accumulated_hot_ms, ..
@@ -2769,14 +2794,20 @@ mod tests {
         let snapshot = anomaly_snapshot();
         let mut state = EngineState::default();
         state.valve_lock = ValveLockState::Suspecting {
-            anomaly_since_ms: NOW - 35 * MINUTE_MS,
-            accumulated_hot_ms: 35 * MINUTE_MS,
+            anomaly_since_ms: NOW - 69 * MINUTE_MS,
+            accumulated_hot_ms: 69 * MINUTE_MS,
             last_hot_boiler_ms: Some(NOW - MINUTE_MS),
             last_recovery_ms: Some(NOW - 2 * 60 * MINUTE_MS),
         };
         state.trv_last_eval_ms = Some(NOW - MINUTE_MS);
         let locked = evaluate_anomaly(&snapshot, &mut state, NOW, &[]);
-        assert!(matches!(&state.valve_lock, ValveLockState::Locked { .. }));
+        match &state.valve_lock {
+            ValveLockState::Locked { reason, .. } => assert_eq!(
+                reason,
+                "70 minutes of effective hot-boiler and burner anomaly"
+            ),
+            _ => panic!("69 + 1 effective hot minutes should lock"),
+        }
         assert!(!state.trv_open_demand);
         assert_eq!(locked.desired_target, Some(5.0));
         assert!(locked
@@ -2959,8 +2990,8 @@ mod tests {
         let snapshot = anomaly_snapshot();
         let mut state = EngineState::default();
         state.valve_lock = ValveLockState::Suspecting {
-            anomaly_since_ms: NOW - 14 * MINUTE_MS,
-            accumulated_hot_ms: 14 * MINUTE_MS,
+            anomaly_since_ms: NOW - 34 * MINUTE_MS,
+            accumulated_hot_ms: 34 * MINUTE_MS,
             last_hot_boiler_ms: Some(NOW - MINUTE_MS),
             last_recovery_ms: None,
         };
@@ -2969,7 +3000,7 @@ mod tests {
         match &state.valve_lock {
             ValveLockState::AutoRecovering {
                 accumulated_hot_ms, ..
-            } => assert_eq!(*accumulated_hot_ms, 15 * MINUTE_MS),
+            } => assert_eq!(*accumulated_hot_ms, 35 * MINUTE_MS),
             _ => panic!("expected the persisted hot time to reach recovery"),
         }
     }
@@ -3738,8 +3769,8 @@ mod tests {
         let t0 = NOW;
         let mut state = EngineState {
             valve_lock: ValveLockState::Suspecting {
-                anomaly_since_ms: t0 - 20 * MINUTE_MS,
-                accumulated_hot_ms: 15 * MINUTE_MS,
+                anomaly_since_ms: t0 - 40 * MINUTE_MS,
+                accumulated_hot_ms: 35 * MINUTE_MS,
                 last_hot_boiler_ms: Some(t0 - MINUTE_MS),
                 last_recovery_ms: Some(t0 - 30 * MINUTE_MS),
             },
@@ -3762,8 +3793,8 @@ mod tests {
         let t0 = NOW;
         let mut state = EngineState {
             valve_lock: ValveLockState::Suspecting {
-                anomaly_since_ms: t0 - 20 * MINUTE_MS,
-                accumulated_hot_ms: 15 * MINUTE_MS,
+                anomaly_since_ms: t0 - 40 * MINUTE_MS,
+                accumulated_hot_ms: 35 * MINUTE_MS,
                 last_hot_boiler_ms: Some(t0 - MINUTE_MS),
                 last_recovery_ms: Some(t0 - 60 * MINUTE_MS),
             },
@@ -3787,8 +3818,8 @@ mod tests {
         let t0 = NOW;
         let mut state = EngineState {
             valve_lock: ValveLockState::Suspecting {
-                anomaly_since_ms: t0 - 20 * MINUTE_MS,
-                accumulated_hot_ms: 15 * MINUTE_MS,
+                anomaly_since_ms: t0 - 40 * MINUTE_MS,
+                accumulated_hot_ms: 35 * MINUTE_MS,
                 last_hot_boiler_ms: Some(t0 - MINUTE_MS),
                 last_recovery_ms: Some(t0 - 30 * MINUTE_MS),
             },
@@ -5268,7 +5299,7 @@ mod tests {
 
     /// Builds a state whose `temp_samples` are exactly `samples`. Window and
     /// threshold literals in these tests are deliberately independent of the
-    /// production constants (`30 * MINUTE_MS`, `0.5`) so that a mutated
+    /// production constants (`30 * MINUTE_MS`, `0.4`) so that a mutated
     /// constant cannot move the goalposts.
     fn rising_state(samples: &[(&str, i64, f64)]) -> EngineState {
         let mut state = EngineState::default();
@@ -5336,17 +5367,51 @@ mod tests {
         assert!(bedroom_is_rising(&wrong_key_earlier, 14.0, NOW));
     }
 
-    /// Threshold boundary: exactly +0.5 °C counts (`>=`), +0.49 °C does not;
+    /// Threshold boundary: exactly +0.4 °C counts (`>=`), +0.39 °C does not;
     /// a flat or cooling room never counts.
     #[test]
     fn bedroom_is_rising_threshold_boundary() {
         let state = rising_state(&[("chambre", NOW - 5 * MINUTE_MS, 13.5)]);
-        // 14.0 - 13.5 == 0.5 exactly (both values exactly representable).
-        assert!(bedroom_is_rising(&state, 14.0, NOW));
-        assert!(!bedroom_is_rising(&state, 13.99, NOW));
+        // 13.9 - 13.5 == 0.4 >= ANOMALY_MIN_RISE_C (0.4).
+        assert!(bedroom_is_rising(&state, 13.9, NOW));
+        assert!(!bedroom_is_rising(&state, 13.89, NOW));
         assert!(bedroom_is_rising(&state, 14.25, NOW));
         assert!(!bedroom_is_rising(&state, 13.5, NOW));
         assert!(!bedroom_is_rising(&state, 13.4, NOW));
+    }
+
+    /// IEEE-754 regression: real Aqara +0.4 °C pairs subtract to
+    /// 0.3999999999999986 < 0.4_f64 in f64. Without `ANOMALY_RISE_EPSILON_C`
+    /// the guard silently rejects ~40 % of genuine +0.4 °C rises. These
+    /// pairs must all read as rising; a +0.39 °C rise must not.
+    #[test]
+    fn bedroom_is_rising_handles_ieee754_0_4_c_pairs() {
+        for (anchor, current) in [
+            (13.8_f64, 14.2_f64),
+            (16.0, 16.4),
+            (16.6, 17.0),
+            (16.8, 17.2),
+            (17.0, 17.4),
+        ] {
+            let state = rising_state(&[("chambre", NOW - 5 * MINUTE_MS, anchor)]);
+            assert!(
+                bedroom_is_rising(&state, current, NOW),
+                "{anchor} -> {current} (+0.4 °C) must read as rising"
+            );
+        }
+        // +0.39 °C is below the threshold even with the epsilon.
+        let state = rising_state(&[("chambre", NOW - 5 * MINUTE_MS, 16.0)]);
+        assert!(!bedroom_is_rising(&state, 16.39, NOW));
+
+        // Exact boundary: `current - anchor == 0.4 - 1e-9` must still count
+        // (`>=`), killing any `>=` -> `>` mutant on the relaxed threshold.
+        // Using anchor = 0.0 makes the subtraction exact in f64.
+        let boundary = 0.4_f64 - 1e-9_f64;
+        let state = rising_state(&[("chambre", NOW - 5 * MINUTE_MS, 0.0)]);
+        assert!(
+            bedroom_is_rising(&state, boundary, NOW),
+            "exact threshold boundary must count (>=, not >)"
+        );
     }
 
     /// The anchor is the EARLIEST valid sample, not the minimum temperature:
@@ -5391,13 +5456,13 @@ mod tests {
 
     /// Dec 28 incident replay: empty-house cold start, bedroom
     /// 13.6 → 14.0 → 15.0 → 15.8 °C across 09:00–09:45 UTC (still rising at
-    /// 10:00), boiler ≥ 32 °C, pump on, TRV set 25 °C, TRV internal sensor
-    /// below the 18 °C floor the whole time. Every other anomaly-shape
-    /// condition holds at every tick, so without the cold-start guard the
-    /// shape would accumulate hot time and falsely lock the valve (the
-    /// incident fired at 09:39). With the guard the ≥ 0.5 °C net rise over
-    /// the last 30 min suppresses the shape: the state stays `Normal` at
-    /// every tick and the radiator is never cut to 5 °C.
+    /// 10:00), boiler ≥ 32 °C, burner on, pump on, TRV set 25 °C, TRV
+    /// internal sensor below the 18 °C floor the whole time. Every other
+    /// anomaly-shape condition holds at every tick, so without the
+    /// cold-start guard the shape would accumulate hot time and falsely lock
+    /// the valve (the incident fired at 09:39). With the guard the ≥ 0.4 °C
+    /// net rise over the last 30 min suppresses the shape: the state stays
+    /// `Normal` at every tick and the radiator is never cut to 5 °C.
     #[test]
     fn cold_start_rising_bedroom_never_locks_the_valve() {
         let t0900 = utc_ms(2026, 12, 28, 9, 0);
@@ -5436,11 +5501,11 @@ mod tests {
     }
 
     /// Control replay: a flat-then-cooling bedroom (13.6 → 13.4 °C) shows no
-    /// rise, so the guard stays inactive and the valve still locks after 35
-    /// minutes of effective hot-boiler anomaly — the guard must not neuter
-    /// the safety.
+    /// rise, so the guard stays inactive and the valve still locks after 70
+    /// minutes of effective hot-boiler-and-burner anomaly — the guard must
+    /// not neuter the safety.
     #[test]
-    fn flat_or_cooling_bedroom_still_locks_after_35_minutes() {
+    fn flat_or_cooling_bedroom_still_locks_after_70_minutes() {
         let t0900 = utc_ms(2026, 12, 28, 9, 0);
         let mut state = EngineState::default();
         let mut lock_decision = None;
@@ -5463,5 +5528,403 @@ mod tests {
         assert!(decision.alerts.iter().any(|alert| {
             alert.key == "trv_valve_locked" && alert.severity == Severity::Critical
         }));
+    }
+
+    // --- Incident 01–02/01/2027: valve_lock false positives (16/16) ----------
+    // All boundary literals below are hard-coded (60_000 ms/min, 900_000 ms
+    // cold reset, 2_100_000 ms recovery, 4_200_000 ms lock, 32.0 °C boiler,
+    // 0.4 °C rise) so a mutated constant cannot move the goalposts.
+
+    /// Kleene logic: a hot boiler with the burner definitively off is NOT an
+    /// effective hot anomaly — `full` stays false and the state stays Normal.
+    #[test]
+    fn anomaly_full_requires_burner_on() {
+        let mut snap = anomaly_snapshot();
+        snap.boiler_temperature = valid(40.0);
+        snap.burner = valid(false);
+        let mut state = EngineState::default();
+        let decision = evaluate_anomaly(&snap, &mut state, NOW, &[]);
+        assert!(!decision.anomaly_active);
+        assert!(matches!(state.valve_lock, ValveLockState::Normal));
+    }
+
+    /// Kleene logic: a hot boiler with an unavailable burner yields
+    /// `hot = None` — from `Normal` the state stays `Normal`; from
+    /// `Suspecting` the counter pauses (no increment, no reset) even past
+    /// the 15-minute cold-reset threshold.
+    #[test]
+    fn anomaly_hot_is_none_when_burner_unavailable_and_boiler_hot() {
+        let mut snap = anomaly_snapshot();
+        snap.boiler_temperature = valid(40.0);
+        snap.burner = SensorReading::Unavailable;
+
+        // From Normal: hot = None => full = false => stays Normal.
+        let mut state = EngineState::default();
+        let decision = evaluate_anomaly(&snap, &mut state, NOW, &[]);
+        assert!(!decision.anomaly_active);
+        assert!(matches!(state.valve_lock, ValveLockState::Normal));
+
+        // From Suspecting: hot = None pauses the counter — no increment and
+        // no reset, even when the pause exceeds 15 minutes (900_000 ms).
+        let mut state = EngineState {
+            valve_lock: ValveLockState::Suspecting {
+                anomaly_since_ms: NOW - 600_000,
+                accumulated_hot_ms: 600_000,
+                last_hot_boiler_ms: Some(NOW - 60_000),
+                last_recovery_ms: None,
+            },
+            trv_last_eval_ms: Some(NOW - 60_000),
+            ..EngineState::default()
+        };
+        let _ = evaluate_anomaly(&snap, &mut state, NOW, &[]);
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(*accumulated_hot_ms, 600_000),
+            other => panic!("expected Suspecting, got {other:?}"),
+        }
+        // 20 minutes later (well past the 15 min cold-reset threshold):
+        // still paused, still no reset.
+        let _ = evaluate_anomaly(&snap, &mut state, NOW + 20 * 60_000, &[]);
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(*accumulated_hot_ms, 600_000),
+            other => panic!("expected Suspecting, got {other:?}"),
+        }
+    }
+
+    /// Kleene logic: an unavailable boiler with the burner definitively off
+    /// yields `hot = Some(false)` — the cold/off reset applies: retained
+    /// under 15 minutes, reset to zero at 15 minutes continuous.
+    #[test]
+    fn anomaly_hot_is_false_when_burner_off_and_boiler_unavailable() {
+        let mut snap = anomaly_snapshot();
+        snap.boiler_temperature = SensorReading::Unavailable;
+        snap.burner = valid(false);
+        let mut state = EngineState {
+            valve_lock: ValveLockState::Suspecting {
+                anomaly_since_ms: NOW - 600_000,
+                accumulated_hot_ms: 600_000,
+                last_hot_boiler_ms: Some(NOW),
+                last_recovery_ms: None,
+            },
+            trv_last_eval_ms: Some(NOW),
+            ..EngineState::default()
+        };
+        // 14m59s of continuous burner-off: retained.
+        let _ = evaluate_anomaly(&snap, &mut state, NOW + 899_000, &[]);
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(*accumulated_hot_ms, 600_000),
+            other => panic!("expected Suspecting, got {other:?}"),
+        }
+        // 15m00s: reset to zero.
+        let _ = evaluate_anomaly(&snap, &mut state, NOW + 900_000, &[]);
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(*accumulated_hot_ms, 0),
+            other => panic!("expected Suspecting, got {other:?}"),
+        }
+    }
+
+    /// Burner off (with a hot boiler) for exactly 15 minutes resets the
+    /// effective hot time: retained at 14m59s (899_000 ms), reset at 15m00s
+    /// (900_000 ms). Hard literals kill any `<`/`<=` mutant on
+    /// `COLD_RESET_MS`.
+    #[test]
+    fn burner_off_for_fifteen_minutes_resets_effective_hot_time() {
+        let mut snap = anomaly_snapshot();
+        snap.boiler_temperature = valid(40.0);
+        snap.burner = valid(false);
+        let mut state = EngineState {
+            valve_lock: ValveLockState::Suspecting {
+                anomaly_since_ms: NOW - 600_000,
+                accumulated_hot_ms: 600_000,
+                last_hot_boiler_ms: Some(NOW),
+                last_recovery_ms: None,
+            },
+            trv_last_eval_ms: Some(NOW),
+            ..EngineState::default()
+        };
+        let _ = evaluate_anomaly(&snap, &mut state, NOW + 899_000, &[]);
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(*accumulated_hot_ms, 600_000, "14m59s must retain"),
+            other => panic!("expected Suspecting, got {other:?}"),
+        }
+        let _ = evaluate_anomaly(&snap, &mut state, NOW + 900_000, &[]);
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(*accumulated_hot_ms, 0, "15m00s must reset"),
+            other => panic!("expected Suspecting, got {other:?}"),
+        }
+    }
+
+    /// Burner short-cycling (3 min ON / 4 min OFF) with an 11 min OFF gap on
+    /// a hot boiler: OFF gaps shorter than 15 min retain the accumulated hot
+    /// time with zero inflation, and continuous ON eventually locks at
+    /// 70 min (4_200_000 ms) on a flat bedroom.
+    #[test]
+    fn burner_cycling_with_11_min_off_gap_still_accumulates() {
+        let mut snap = anomaly_snapshot();
+        snap.boiler_temperature = valid(40.0);
+        let mut state = EngineState::default();
+        let t0 = NOW;
+
+        // 3 min ON → Suspecting, accumulated = 3 min.
+        snap.burner = valid(true);
+        let _ = evaluate_anomaly(&snap, &mut state, t0, &[]);
+        let _ = evaluate_anomaly(&snap, &mut state, t0 + 3 * 60_000, &[]);
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(*accumulated_hot_ms, 3 * 60_000),
+            other => panic!("expected Suspecting, got {other:?}"),
+        }
+
+        // 4 min OFF → retained (4 < 15), zero inflation.
+        snap.burner = valid(false);
+        let _ = evaluate_anomaly(&snap, &mut state, t0 + 7 * 60_000, &[]);
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(*accumulated_hot_ms, 3 * 60_000, "OFF gap must not inflate"),
+            other => panic!("expected Suspecting, got {other:?}"),
+        }
+
+        // 11 min OFF gap (last hot was t0+3min; at t0+14min the gap is
+        // 11 min < 15 min) → still retained.
+        let _ = evaluate_anomaly(&snap, &mut state, t0 + 14 * 60_000, &[]);
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(
+                *accumulated_hot_ms,
+                3 * 60_000,
+                "11 min OFF gap must retain"
+            ),
+            other => panic!("expected Suspecting, got {other:?}"),
+        }
+
+        // Burner back ON → accumulation resumes from the retained value.
+        snap.burner = valid(true);
+        let _ = evaluate_anomaly(&snap, &mut state, t0 + 17 * 60_000, &[]);
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(
+                *accumulated_hot_ms,
+                6 * 60_000,
+                "ON resumes from retained value"
+            ),
+            other => panic!("expected Suspecting, got {other:?}"),
+        }
+
+        // Continuous ON from 6 min → AutoRecovering at 35 min (resumes
+        // 20 s later, second recovery blocked by the 1 h interval), then
+        // locks at 70 min total.
+        let mut locked = false;
+        for minute in 18..200 {
+            let now_ms = t0 + minute * 60_000;
+            let _ = evaluate_anomaly(&snap, &mut state, now_ms, &[]);
+            if matches!(&state.valve_lock, ValveLockState::Locked { .. }) {
+                locked = true;
+                break;
+            }
+        }
+        assert!(locked, "continuous ON must eventually lock at 70 min");
+    }
+
+    /// Incident 02/01/2027 05:42 replay: 30 min burner OFF post-DHW on a
+    /// residual hot boiler (≥ 40 °C), then only 11.6 min ON across
+    /// 2 min / 9 min / 0.6 min bursts. The 30 min OFF resets any prior
+    /// accumulation (≥ 15 min) and 11.6 min ON never reaches the 35 min
+    /// recovery threshold — zero AutoRecovering, zero Locked, zero 5 °C
+    /// pulse.
+    #[test]
+    fn replay_jan02_0542_post_dhw_pause_does_not_lock() {
+        let mut snap = anomaly_snapshot();
+        snap.boiler_temperature = valid(40.0);
+        let mut state = EngineState::default();
+        let t0 = NOW;
+
+        // 30 min burner OFF post-DHW: from Normal this never even enters
+        // Suspecting (full = false because burner is off).
+        snap.burner = valid(false);
+        for minute in 0..30 {
+            let decision = evaluate_anomaly(&snap, &mut state, t0 + minute * 60_000, &[]);
+            assert!(!decision.anomaly_active, "OFF minute {minute}");
+            assert!(matches!(state.valve_lock, ValveLockState::Normal));
+        }
+
+        // 11.6 min ON across 2 min / 9 min / 0.6 min bursts — well under the
+        // 35 min recovery threshold (2_100_000 ms).
+        snap.burner = valid(true);
+        let bursts = [2.0_f64, 9.0, 0.6];
+        let mut elapsed_ms = 30 * 60_000_i64;
+        for burst_min in bursts {
+            let burst_ms = (burst_min * 60_000.0) as i64;
+            let steps = (burst_ms / 60_000).max(1);
+            for step in 0..steps {
+                let now_ms = t0 + elapsed_ms + step * 60_000;
+                let decision = evaluate_anomaly(&snap, &mut state, now_ms, &[]);
+                assert!(
+                    !matches!(state.valve_lock, ValveLockState::AutoRecovering { .. }),
+                    "never AutoRecovering at {now_ms}"
+                );
+                assert!(
+                    !matches!(state.valve_lock, ValveLockState::Locked { .. }),
+                    "never Locked at {now_ms}"
+                );
+                assert!(!has_target(&decision, 5.0), "no 5 °C pulse at {now_ms}");
+            }
+            elapsed_ms += burst_ms;
+        }
+        // Total ON = 11.6 min = 696_000 ms < 2_100_000 ms recovery threshold.
+        assert!(elapsed_ms - 30 * 60_000 < 2_100_000);
+    }
+
+    /// Incident 02/01/2027 16:35 replay: only 6.3 min burner ON across 3
+    /// bursts while the chambre rises 12.4 → 12.6 → 12.8 → 13.0 °C. The
+    /// rising-bedroom guard (≥ 0.4 °C over 30 min) suppresses the anomaly
+    /// shape — zero 5 °C pulse, returns to Normal.
+    #[test]
+    fn replay_jan02_1635_short_cycling_does_not_pulse() {
+        let mut snap = anomaly_snapshot();
+        snap.boiler_temperature = valid(40.0);
+        snap.burner = valid(true);
+        let mut state = EngineState::default();
+        let t0 = NOW;
+
+        // Chambre rising: 12.4 → 12.6 → 12.8 → 13.0 °C across the bursts.
+        // Each step is +0.2 °C; over the 30 min window the net rise reaches
+        // +0.6 °C ≥ 0.4 °C, so the cold-start guard suppresses the shape.
+        let ticks = [
+            (0_i64, 12.4_f64),
+            (2 * 60_000, 12.6),
+            (4 * 60_000, 12.8),
+            (6 * 60_000 + 18_000, 13.0),
+        ];
+        for (offset_ms, bedroom) in ticks {
+            let now_ms = t0 + offset_ms;
+            snap.bedroom_temperature = valid(bedroom);
+            snap.trv_current_temperature = valid(bedroom + 1.0);
+            state.record_temp_sample(TempSample::new("chambre", now_ms, bedroom));
+            let decision = evaluate_anomaly(&snap, &mut state, now_ms, &[]);
+            assert!(
+                !has_target(&decision, 5.0),
+                "no 5 °C pulse at offset {offset_ms}"
+            );
+            assert!(
+                !matches!(state.valve_lock, ValveLockState::Locked { .. }),
+                "never Locked at offset {offset_ms}"
+            );
+        }
+        // 6.3 min ON total — far below the 35 min recovery threshold.
+        assert!(matches!(state.valve_lock, ValveLockState::Normal));
+    }
+
+    /// Incident worst cases 01/01/2027 21:00 and 02/01/2027 04:21 replay:
+    /// 28.6 min and 29.7 min of sliding rising(0.4 °C) bedroom — the
+    /// cold-start guard (≥ 0.4 °C over 30 min) suppresses the anomaly shape
+    /// throughout — zero 5 °C pulse, zero Locked.
+    #[test]
+    fn replay_jan01_2100_and_jan02_0421_worst_cases_do_not_pulse() {
+        for (label, total_min) in [("01-01 21:00", 28.6_f64), ("01-02 04:21", 29.7_f64)] {
+            let mut snap = anomaly_snapshot();
+            snap.boiler_temperature = valid(40.0);
+            snap.burner = valid(true);
+            let mut state = EngineState::default();
+            let t0 = NOW;
+
+            // Sliding rising bedroom: +0.4 °C spread across the window so
+            // that at every tick the earliest sample in the 30 min window
+            // shows a net rise ≥ 0.4 °C.
+            let steps = (total_min * 2.0) as i64; // one tick per 30 s
+            for step in 0..=steps {
+                let offset_ms = step * 30_000;
+                let progress = step as f64 / steps as f64;
+                let bedroom = 12.0 + 0.4 * progress + 0.4; // always ≥ +0.4 vs anchor
+                snap.bedroom_temperature = valid(bedroom);
+                snap.trv_current_temperature = valid(bedroom + 1.0);
+                state.record_temp_sample(TempSample::new("chambre", t0 + offset_ms, bedroom));
+                let decision = evaluate_anomaly(&snap, &mut state, t0 + offset_ms, &[]);
+                assert!(
+                    !has_target(&decision, 5.0),
+                    "{label}: no 5 °C pulse at step {step}"
+                );
+                assert!(
+                    !matches!(state.valve_lock, ValveLockState::Locked { .. }),
+                    "{label}: never Locked at step {step}"
+                );
+            }
+        }
+    }
+
+    /// Auto-recovery grants a 35 min window to prove warming: after
+    /// `AutoRecovering` triggers at 35 min burner ON (2_100_000 ms) and
+    /// resumes at 25 °C, a +0.4 °C bedroom rise over the following minutes
+    /// trips the cold-start guard and returns the state to `Normal` — the
+    /// total ON time stays under 70 min (4_200_000 ms), so `Locked` is
+    /// never reached.
+    #[test]
+    fn auto_recovery_grants_35_minutes_to_prove_warming() {
+        let mut snap = anomaly_snapshot();
+        snap.boiler_temperature = valid(40.0);
+        snap.burner = valid(true);
+        let mut state = EngineState::default();
+        let t0 = NOW;
+
+        // 35 min continuous ON on a flat bedroom → AutoRecovering.
+        let _ = evaluate_anomaly(&snap, &mut state, t0, &[]);
+        let recovery_ms = t0 + 35 * 60_000;
+        let decision = evaluate_anomaly(&snap, &mut state, recovery_ms, &[]);
+        assert!(
+            matches!(state.valve_lock, ValveLockState::AutoRecovering { .. }),
+            "35 min ON must trigger AutoRecovering"
+        );
+        assert!(has_target(&decision, 5.0));
+
+        // Resume 20 s later at 25 °C → back to Suspecting with 35 min kept.
+        let resume_ms = recovery_ms + 20_000;
+        let decision = evaluate_anomaly(&snap, &mut state, resume_ms, &[]);
+        assert!(has_target(&decision, 25.0));
+        match &state.valve_lock {
+            ValveLockState::Suspecting {
+                accumulated_hot_ms, ..
+            } => assert_eq!(*accumulated_hot_ms, 35 * 60_000),
+            other => panic!("expected Suspecting after resume, got {other:?}"),
+        }
+
+        // The bedroom now warms: record an anchor sample at the resume
+        // temperature, then step up by the real-world +0.4 °C (16.0 → 16.4).
+        // Without the IEEE-754 epsilon this pair subtracts to
+        // 0.3999999999999986 < 0.4_f64 and the guard would stay blind; with
+        // `ANOMALY_RISE_EPSILON_C` it correctly trips the rising guard
+        // (≥ 0.4 °C over 30 min) → Normal, well before the 70 min lock.
+        let anchor_ms = resume_ms + 60_000;
+        snap.bedroom_temperature = valid(16.0);
+        state.record_temp_sample(TempSample::new("chambre", anchor_ms, 16.0));
+        let _ = evaluate_anomaly(&snap, &mut state, anchor_ms, &[]);
+
+        // +0.4 °C step 5 min later: rise from the anchor = 0.4 (modulo f64).
+        let warm_ms = anchor_ms + 5 * 60_000;
+        snap.bedroom_temperature = valid(16.4);
+        snap.trv_current_temperature = valid(17.4);
+        state.record_temp_sample(TempSample::new("chambre", warm_ms, 16.4));
+        let decision = evaluate_anomaly(&snap, &mut state, warm_ms, &[]);
+        assert!(
+            matches!(state.valve_lock, ValveLockState::Normal),
+            "rising bedroom must clear the suspicion"
+        );
+        assert!(!has_target(&decision, 5.0));
+
+        // Total ON time: 35 min + ~6 min = ~41 min < 70 min — never Locked.
+        assert!(!matches!(state.valve_lock, ValveLockState::Locked { .. }));
     }
 }
