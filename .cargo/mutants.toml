@@ -28,22 +28,24 @@ exclude_re = [
   "tracing::",
   # Formatting implementations only: Debug/Display produce no domain behavior.
   "impl .*(Debug|Display) for",
-  # Lot 2 triage (heating.rs:311, was 209 before Lot 3): the `if full && inertia ==
+  # Lot 2 triage (heating.rs:318, was 311 before the 01/01 forced-absence
+  # auto-clear, was 209 before Lot 3): the `if full && inertia ==
   # "inertia_blocked_short_cycle"` condition only gates a tracing::warn! log
   # line (the warn! itself is already excluded via `tracing::`); mutating the
   # condition changes log output only, never a decision, command or state.
   # Genuinely equivalent, logging-only mutants. Line-anchored on purpose: if
-  # production lines above 311 ever shift, these mutants reappear as missed
+  # production lines above 318 ever shift, these mutants reappear as missed
   # (fail-visible) instead of silently excluding unrelated mutants.
-  'src/domain/heating\.rs:311:(13|24):',
-  # Lot 2 triage (heating.rs:1071, was 1070 before Lot 5, was 918 before Lot 3): `None if demands.frost => VICARE_FLOOR_C`
+  'src/domain/heating\.rs:318:(13|24):',
+  # Lot 2 triage (heating.rs:1079, was 1071 before the 01/01 forced-absence
+  # auto-clear, was 1070 before Lot 5, was 918 before Lot 3): `None if demands.frost => VICARE_FLOOR_C`
   # with the guard mutated to `true` is unreachable. calculate_vicare_target
   # enters the any_demand branch only when a room demands heat, and with both
   # targets None a demand is possible only via frost (room_demand) or an
   # inertia start (which requires a salon target) — so demands.frost is always
   # true on that arm and the mutated guard never changes behavior.
   # Genuinely equivalent mutant; the guard->false sibling remains tested.
-  'src/domain/heating\.rs:1071:21: replace match guard demands\.frost with true',
+  'src/domain/heating\.rs:1079:21: replace match guard demands\.frost with true',
   # Lot 2 triage (trv.rs:122, was 124 before the 30/12 fixed-limits revert, was
   # 115 before the 29/12 puits anti-yoyo, was 111 before the 28/12 cold-start
   # guard, was 92 before Lot 4): TrvDecision::empty() builds

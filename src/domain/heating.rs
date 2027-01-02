@@ -44,6 +44,7 @@ const TARGET_EPSILON_C: f64 = 0.05;
 const UNAVAILABLE: &str = "unavailable";
 const VICARE_MODE_CHANGE_MIRROR_ENTITY: &str = "input_datetime.vicare_last_mode_change";
 const HOUSE_EMPTY_SINCE_MIRROR_ENTITY: &str = "input_datetime.house_empty_since";
+const ABSENCE_FORCED_ENTITY: &str = "input_boolean.chauffage_mode_absence_forcee";
 
 /// Explainability reason for one heating pass (Lot 3).
 ///
@@ -239,6 +240,12 @@ pub fn evaluate_with_thermal(
     context: &ThermalContext,
 ) -> HeatingDecision {
     let lot2 = context.mode != ThermalControlMode::Shadow;
+    // Capture the return-home edge before `update_presence` advances
+    // `state.last_zone_home` to the current count: the forced-absence
+    // auto-clear below must see the genuine `0 -> >0` transition, never the
+    // already-updated value.
+    let returned_home = state.last_zone_home == Some(0)
+        && matches!(snapshot.zone_home.valid().copied(), Some(count) if count > 0);
     let presence = update_presence(
         snapshot,
         state,
@@ -365,6 +372,7 @@ pub fn evaluate_with_thermal(
         both_lost,
         inertia_stop_active,
         cooldown,
+        returned_home,
     );
     let alerts = build_sensor_alerts(sensor_loss, both_lost, state, now_ms);
     // Lot 3: explainability reason, computed in the same pass as
@@ -1305,6 +1313,7 @@ fn build_commands(
     both_lost: bool,
     inertia_stop_active: bool,
     cooldown: CooldownStatus,
+    returned_home: bool,
 ) -> Vec<Command> {
     let mut commands = Vec::new();
     if let Some(desired) = desired_mode {
@@ -1355,6 +1364,9 @@ fn build_commands(
         commands.push(command);
     }
     if let Some(command) = mirror_house_empty_since_command(snapshot, state) {
+        commands.push(command);
+    }
+    if let Some(command) = clear_forced_absence_command(snapshot, returned_home) {
         commands.push(command);
     }
     commands
@@ -1409,6 +1421,32 @@ fn mirror_house_empty_since_command(
             value: HelperValue::Timestamp(timestamp_ms),
         },
         "mirror house departure timestamp for rollback",
+    ))
+}
+
+/// Auto-clear the forced-absence helper on an observed `0 -> >0` return home
+/// (incident 2027-01-01: the house stayed stuck in forced absence — 16 °C
+/// salon / 14 °C chambre — for 2 h 21 min until a manual reset).
+///
+/// Emits only on a genuine empty-to-occupied edge (`previous_home == Some(0)`
+/// with a current count `> 0`) while the helper still reads `Valid(true)`.
+/// A helper turned `on` manually while still at home (`previous_home` `None`
+/// or `Some(> 0)`) must stay `on`, and a cold boot (`previous_home == None`)
+/// never clears. The presence evaluation itself is untouched: on the return
+/// tick the tier is still `ForcedAway` (the snapshot still reads `on`), and
+/// the house exits forced absence on the next tick once HA echoes the
+/// cleared helper. `SetHelper` carries no ViCare cost and no confirmation.
+fn clear_forced_absence_command(snapshot: &WorldSnapshot, returned_home: bool) -> Option<Command> {
+    if !returned_home || snapshot.absence_forced.valid().copied() != Some(true) {
+        return None;
+    }
+    Some(Command::new(
+        ControlDomain::Heating,
+        CommandAction::SetHelper {
+            entity_id: ABSENCE_FORCED_ENTITY.to_owned(),
+            value: HelperValue::Bool(false),
+        },
+        "auto-clear forced absence on return home",
     ))
 }
 
@@ -1656,7 +1694,8 @@ mod tests {
     use super::evaluate;
     use crate::domain::model::{EngineState, WorldSnapshot};
     use crate::domain::types::{
-        AbsenceTier, CommandAction, Confirmation, SensorReading, VicareMode,
+        AbsenceTier, CommandAction, Confirmation, ControlDomain, HelperValue, SensorReading,
+        VicareMode,
     };
 
     fn valid<T>(value: T) -> SensorReading<T> {
@@ -1704,6 +1743,22 @@ mod tests {
             .commands
             .iter()
             .filter(|command| matches!(command.action, CommandAction::SetVicareMode(_)))
+            .collect()
+    }
+
+    fn forced_absence_clear_commands(
+        decision: &super::HeatingDecision,
+    ) -> Vec<&crate::domain::types::Command> {
+        decision
+            .commands
+            .iter()
+            .filter(|command| {
+                matches!(
+                    &command.action,
+                    CommandAction::SetHelper { entity_id, .. }
+                        if entity_id == super::ABSENCE_FORCED_ENTITY
+                )
+            })
             .collect()
     }
 
@@ -1958,6 +2013,116 @@ mod tests {
         let _ = evaluate(&snapshot, &mut state, now, false, false);
 
         assert_eq!(state.house_empty_since_ms, None);
+    }
+
+    #[test]
+    fn return_home_auto_clears_the_forced_absence_helper() {
+        let now = day_ms();
+        let mut snapshot = snapshot();
+        snapshot.zone_home = valid(1);
+        snapshot.absence_forced = valid(true);
+        let mut state = EngineState {
+            last_zone_home: Some(0),
+            ..EngineState::default()
+        };
+
+        let decision = evaluate(&snapshot, &mut state, now, false, false);
+
+        let clears = forced_absence_clear_commands(&decision);
+        assert_eq!(clears.len(), 1);
+        assert_eq!(clears[0].domain, ControlDomain::Heating);
+        assert_eq!(
+            clears[0].action,
+            CommandAction::SetHelper {
+                entity_id: super::ABSENCE_FORCED_ENTITY.to_owned(),
+                value: HelperValue::Bool(false),
+            }
+        );
+        assert_eq!(clears[0].reason, "auto-clear forced absence on return home");
+        assert_eq!(clears[0].confirmation, None);
+        assert_eq!(clears[0].vicare_cost(), 0);
+
+        // Any occupant count > 0 is a return, not just exactly one.
+        let mut snapshot_two = snapshot.clone();
+        snapshot_two.zone_home = valid(2);
+        let mut state_two = EngineState {
+            last_zone_home: Some(0),
+            ..EngineState::default()
+        };
+        let decision_two = evaluate(&snapshot_two, &mut state_two, now, false, false);
+        assert_eq!(forced_absence_clear_commands(&decision_two).len(), 1);
+
+        // Once the helper has been cleared, later ticks emit nothing.
+        snapshot.absence_forced = valid(false);
+        let next = evaluate(&snapshot, &mut state, now + 60_000, false, false);
+        assert!(forced_absence_clear_commands(&next).is_empty());
+    }
+
+    #[test]
+    fn forced_absence_clear_requires_a_genuine_return_edge() {
+        let now = day_ms();
+        let mut home = snapshot();
+        home.zone_home = valid(1);
+        home.absence_forced = valid(true);
+
+        // Helper turned `on` manually while still at home (1 -> 1): it must
+        // stay `on` — no return edge occurred.
+        let mut state = EngineState {
+            last_zone_home: Some(1),
+            ..EngineState::default()
+        };
+        let decision = evaluate(&home, &mut state, now, false, false);
+        assert!(forced_absence_clear_commands(&decision).is_empty());
+
+        // Cold boot: no previous count observed, never clear.
+        let mut state = EngineState::default();
+        let decision = evaluate(&home, &mut state, now, false, false);
+        assert!(forced_absence_clear_commands(&decision).is_empty());
+
+        // Still away (0 -> 0): no return edge.
+        let mut away = snapshot();
+        away.zone_home = valid(0);
+        away.absence_forced = valid(true);
+        let mut state = EngineState {
+            last_zone_home: Some(0),
+            ..EngineState::default()
+        };
+        let decision = evaluate(&away, &mut state, now, false, false);
+        assert!(forced_absence_clear_commands(&decision).is_empty());
+
+        // Current count unreadable: fail closed, no edge detected.
+        let mut unreadable = snapshot();
+        unreadable.zone_home = SensorReading::Unavailable;
+        unreadable.absence_forced = valid(true);
+        let mut state = EngineState {
+            last_zone_home: Some(0),
+            ..EngineState::default()
+        };
+        let decision = evaluate(&unreadable, &mut state, now, false, false);
+        assert!(forced_absence_clear_commands(&decision).is_empty());
+    }
+
+    #[test]
+    fn forced_absence_clear_requires_the_helper_still_on() {
+        let now = day_ms();
+        for reading in [
+            valid(false),
+            SensorReading::Unavailable,
+            SensorReading::Unknown,
+        ] {
+            let mut snapshot = snapshot();
+            snapshot.zone_home = valid(1);
+            snapshot.absence_forced = reading.clone();
+            let mut state = EngineState {
+                last_zone_home: Some(0),
+                ..EngineState::default()
+            };
+            let decision = evaluate(&snapshot, &mut state, now, false, false);
+            assert!(
+                forced_absence_clear_commands(&decision).is_empty(),
+                "absence_forced = {reading:?} must not emit a clear"
+            );
+        }
     }
 
     #[test]

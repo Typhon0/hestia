@@ -31,6 +31,20 @@ cette page dans le même commit.** Les seuils ci-dessous reflètent le code
   - `≥ 4 h` : salon **16 °C**, chambre **14 °C**
     (`input_number.heating_chambre_away`, décision 14,0 °C) ;
   - absence **forcée** : salon 16 °C, chambre 14 °C, ECS coupée (10 °C) ;
+    **auto-effacement au retour** (incident 01/01/2027 — maison restée bloquée
+    en absence forcée **2 h 21 min** jusqu'à un reset manuel) : sur la
+    transition observée `zone.home` **0 → >0** (`state.last_zone_home ==
+    Some(0)` capturé **avant** sa mise à jour par `update_presence`, et compte
+    courant `Valid` `> 0`), si `input_boolean.chauffage_mode_absence_forcee`
+    est encore `Valid(true)`, `heating.rs` émet `SetHelper(ABSENCE_FORCED_ENTITY,
+    Bool(false))` (domaine `heating`, **coût ViCare 0**, sans confirmation) ;
+    l'évaluation de présence est **inchangée** — le tick du retour reste en
+    tier `ForcedAway` (le snapshot lit encore `on`) et la maison sort de
+    l'absence forcée au tick suivant, une fois le helper relu `off`. **Jamais
+    d'effacement** si le helper a été activé manuellement **maison présente**
+    (`previous_home` `None` — boot à froid — ou `Some(> 0)`), si le compte
+    courant est `0` ou invalide (`Unavailable`/`Unknown`), ou si le helper
+    n'est pas `Valid(true)` ;
   - **préchauffage** : fenêtre retour prévu **[-2 h, +3 h]**, déclenché 3 h
     avant le retour (`input_datetime.chauffage_retour_prevu`) ; en mode
     `schedule`/`full` (Lot 2), la borne haute devient le préchauffage

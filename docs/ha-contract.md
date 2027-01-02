@@ -29,7 +29,7 @@ appel effectué par les tests locaux.
 | **Pièces / TRV** | `sensor.thermo_1_temperature` et `sensor.thermo_1_battery` (chambre), `sensor.thermo_2_temperature` et `sensor.thermo_2_battery` (salon), `climate.thermostat1` (state, attrs `temperature`, `current_temperature`), `sensor.thermostat1_voltage`, `sensor.thermostat1_battery`, `binary_sensor.thermostat1_calibrated`, `binary_sensor.thermostat1_valve_alarm`, `select.thermostat1_sensor`, `number.thermostat1_external_temperature_input`, `switch.thermostat1_window_detection` |
 | **Présence / plannings** | `zone.home`, `schedule.schedule_chauffage_salon`, `schedule.schedule_chauffage_chambre`, `input_datetime.chauffage_retour_prevu`, `input_datetime.house_empty_since` |
 | **Gazpar** | `sensor.gazpar_card` (attr `daily`), `sensor.gazpar_temperature`, `sensor.gaz_kwh_jour`, `sensor.gaz_kwh_mois`, `sensor.gaz_kwh_annee` |
-| **Helpers UI** | `input_number.heating_chambre_sleep/eco/away`, `input_number.heating_salon_day/evening/night/away/away_short`, `input_number.gaz_price_kwh`, `input_number.dju_base_temperature`, `input_number.gaz_converter_factor_kwh_m3`, `input_boolean.chauffage_mode_absence_forcee` (lecture seule), `input_boolean.ecs_coupure_weekend_absent`, `input_boolean.heating_curve_autotuning_enabled`, `input_boolean.ecs_rattrapage_legionelle`, `input_boolean.ecs_rattrapage_matinal_requis`, `input_datetime.thermostat1_last_set`, `input_datetime.heating_curve_last_shift_change`, `input_datetime.heating_curve_last_slope_change` |
+| **Helpers UI** | `input_number.heating_chambre_sleep/eco/away`, `input_number.heating_salon_day/evening/night/away/away_short`, `input_number.gaz_price_kwh`, `input_number.dju_base_temperature`, `input_number.gaz_converter_factor_kwh_m3`, `input_boolean.chauffage_mode_absence_forcee` (écrit uniquement à l'auto-effacement au retour `zone.home` 0 → >0, §3), `input_boolean.ecs_coupure_weekend_absent`, `input_boolean.heating_curve_autotuning_enabled`, `input_boolean.ecs_rattrapage_legionelle`, `input_boolean.ecs_rattrapage_matinal_requis`, `input_datetime.thermostat1_last_set`, `input_datetime.heating_curve_last_shift_change`, `input_datetime.heating_curve_last_slope_change` |
 | **Watchdog / miroirs** | `input_boolean.hestia_degraded_mode`, `input_boolean.hestia_watchdog_active`, `input_boolean.securite_vanne_chambre_bloquee` (repli legacy : `input_boolean.security_valve_locked`), `input_datetime.vicare_last_mode_change` |
 | **Solaire & météo (Lot 1)** | `sun.sun` (attr `elevation`), entité `weather.*` configurée par `HESTIA_WEATHER_ENTITY` (state → condition, attr `cloud_coverage` ; pourcentages normalisés à l'usage). Le domaine `weather.*` est accepté en entrée WS (lecture seule, jamais auto-publié) mais seul l'entity_id configuré est décodé |
 | **Humidité pièces (DIN 4108-2, optionnel)** | Entités configurées par `HESTIA_CHAMBRE_HUMIDITY_ENTITY` (défaut `sensor.thermo_1_humidity`) et `HESTIA_SALON_HUMIDITY_ENTITY` (défaut `sensor.thermo_2_humidity`) ; variable **absente = activée** avec le défaut, **vide `""` = pièce désactivée**. Les entity_ids configurés passent le filtre WS `state_changed` et le resync **dynamiquement** (jamais hardcodés dans la whitelist) ; une entité absente de HA reste `Unknown` sans erreur |
@@ -65,6 +65,7 @@ zéro ou en valeur par défaut silencieuse.
 | `input_number.set_value` | `input_number.gaz_converter_factor_kwh_m3` | seulement si facteur GRDF `> 9,0` et différent (domaine `gas_factor`) | 0 |
 | `input_datetime.set_datetime` | `input_datetime.hestia_heartbeat` | **toutes les 60 s via WS** (même canal que les commandes → anti-split-brain) | 0 |
 | `input_boolean.turn_on` / `input_boolean.turn_off` | `input_boolean.ecs_rattrapage_legionelle`, `input_boolean.ecs_rattrapage_matinal_requis` | flags de rattrapage ECS persistés et relus pour resynchronisation (domaine `ecs`) | 0 |
+| `input_boolean.turn_off` | `input_boolean.chauffage_mode_absence_forcee` | **auto-effacement de l'absence forcée au retour** (incident 01/01/2027) : uniquement sur la transition observée `zone.home` **0 → >0** (`last_zone_home == Some(0)` avant mise à jour + compte courant `> 0`) et helper encore `Valid(true)` ; jamais si le helper a été activé manuellement maison présente (`previous_home` `None` ou `Some(> 0)`, boot à froid inclus), ni si la lecture du helper ou du compte est invalide (domaine `heating`, une seule écriture par retour) | 0 |
 | `input_datetime.set_datetime` / `input_boolean.turn_*` | `input_datetime.vicare_last_mode_change`, `input_boolean.securite_vanne_chambre_bloquee` | **miroirs de rollback** (domaine `mirror`) : cooldown ViCare monotone plus récent que le helper, puis absence de renvoi après convergence ; vrai verrou TRV ; zéro écriture en shadow | 0 |
 | `timer.start` / `timer.cancel` | `timer.hot_water_boost` | **miroir visuel Lovelace uniquement** — jamais écouté comme déclencheur | 0 |
 | `notify.*` (multi-canal) | `HESTIA_NOTIFY_SERVICES`, Discord, Telegram | routage par sévérité ; muets iPhone/Telegram en shadow ; anti-spam | 0 |
@@ -100,8 +101,16 @@ interruptions détaillés dans [domain-rules.md](domain-rules.md) §2 ;
 pendant l'exercice la fenêtre d'apprentissage thermique chambre est
 marquée `disturbed` (§8).
 
-`input_boolean.chauffage_mode_absence_forcee` est **lu mais jamais écrit** par
-`hestiad` ; sa remise à zéro reste côté HA. `input_boolean.hestia_takeover_active`
+`input_boolean.chauffage_mode_absence_forcee` est lu en permanence et **écrit
+par `hestiad` dans un seul cas** : l'auto-effacement au retour à la maison —
+sur la transition observée `zone.home` **0 → >0**, si le helper est encore
+`on`, le domaine `heating` émet `input_boolean.turn_off` (incident 01/01/2027 :
+maison restée bloquée en absence forcée 2 h 21 min jusqu'à un reset manuel) ;
+la maison sort de l'absence forcée au tick suivant, une fois le helper relu
+`off`. Jamais d'écriture si le helper a été activé **manuellement maison
+présente** (`zone.home` précédent `None` ou `> 0` — boot à froid inclus) ni si
+la lecture du helper ou du compte de présence est invalide. En dehors de ce
+cas, sa remise à zéro reste côté HA. `input_boolean.hestia_takeover_active`
 est également une bascule HA hors périmètre du décodeur.
 
 **Exclusion watchdog** : si `input_boolean.hestia_degraded_mode == on`,
